@@ -38,9 +38,11 @@ from fractions import Fraction
 from typing import Any, Mapping
 
 from music21 import clef, duration, instrument, metadata, meter, note, pitch, stream, tempo, tie
+from music21.exceptions21 import Music21Exception
 from music21.midi.percussion import PercussionMapper
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 
+from ..adapters.base import StageError
 from ..domain import validate_score
 from .timing import ms_to_quarters, tempos_from_score
 
@@ -61,14 +63,24 @@ def _position(ms: int, tempos) -> Fraction:
 
 
 def _duration(length: Fraction) -> duration.Duration:
-    """A duration of exactly ``length`` quarters that MusicXML can name."""
+    """A duration of exactly ``length`` quarters that music21 can always export.
+
+    A plain named value (optionally single-dotted, no tuplet) is used as is.
+    Anything else is one quarter note with the explicit exact tuplet ratio
+    ``denominator:numerator``. music21's own choice for such lengths (nested
+    or 2048th-based tuplets, complex durations) cannot be written to MusicXML,
+    so it is never used.
+    """
+    if not isinstance(length, Fraction) or length <= 0:
+        raise ValueError("MusicXML durations must be positive Fractions of a quarter note")
     d = duration.Duration(length)
-    if d.type in _NAMED and all(t.durationActual.type in _NAMED for t in d.tuplets) and d.quarterLength == length:
+    if d.type in _NAMED and not d.tuplets and d.dots <= 1 and Fraction(d.quarterLength) == length:
         return d
     d = duration.Duration("quarter")
     d.appendTuplet(duration.Tuplet(numberNotesActual=length.denominator, numberNotesNormal=length.numerator,
                                    durationActual="quarter", durationNormal="quarter"))
-    assert d.quarterLength == length
+    if Fraction(d.quarterLength) != length:
+        raise ValueError(f"cannot represent a duration of {length} quarters exactly")
     return d
 
 
@@ -176,7 +188,11 @@ def score_to_musicxml_bytes(score: Mapping[str, Any]) -> bytes:
             part.append(measure)
         out.insert(0, part)
 
-    data = GeneralObjectExporter(out).parse()
+    try:
+        data = GeneralObjectExporter(out).parse()
+    except Music21Exception:
+        # Safety net: music21's messages may carry internals; report a fixed one.
+        raise StageError("invalid_output", "The score could not be exported as MusicXML", False) from None
     data = _DATE.sub(b"", data)
     ids: dict[bytes, bytes] = {}
     counters = {b"P": 0, b"I": 0}
@@ -189,7 +205,12 @@ def score_to_musicxml_bytes(score: Mapping[str, Any]) -> bytes:
         return ids[key]
 
     data = _ID.sub(renumber, data)
-    return _map_drums(data, drum_sounds) if drum_sounds else data
+    if not drum_sounds:
+        return data
+    try:
+        return _map_drums(data, drum_sounds)
+    except (ValueError, ET.ParseError):
+        raise StageError("invalid_output", "The MusicXML drum instruments could not be mapped", False) from None
 
 
 def _drum_name(midi: int) -> str:
