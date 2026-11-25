@@ -7,7 +7,10 @@ the domain rules, then builds a music21 ``Score``:
 * one ``Part`` per *unmuted* track (muted tracks never sound in exports),
   named after the track, with GM instrument metadata from its program and
   channel. Drum tracks hold ``Unpitched`` notes whose display pitch is the
-  stored MIDI pitch (36 displays as C2) and a percussion clef;
+  stored MIDI pitch (36 displays as C2) and a percussion clef; each drum note
+  also references a per-pitch instrument whose ``midi-unpitched`` is the MIDI
+  pitch + 1, so its sound (e.g. 42, which displays like 41) is kept
+  (:func:`_map_drums`);
 * positions are the exact quarter-note positions of the canonical
   milliseconds on the canonical tempo map
   (:func:`~karaoke_worker.score.timing.ms_to_quarters`), with no musical grid:
@@ -30,10 +33,12 @@ from __future__ import annotations
 
 import math
 import re
+import xml.etree.ElementTree as ET
 from fractions import Fraction
 from typing import Any, Mapping
 
 from music21 import clef, duration, instrument, metadata, meter, note, pitch, stream, tempo, tie
+from music21.midi.percussion import PercussionMapper
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 
 from ..domain import validate_score
@@ -103,7 +108,8 @@ def _voices(spans: list[tuple[Fraction, Fraction, int]]) -> list[list[tuple[Frac
     return voices or [[]]
 
 
-def _measure_voice(track, voice, m_start: Fraction, number: int) -> stream.Voice:
+def _measure_voice(track, voice, m_start: Fraction, number: int, sounds: list[int]) -> stream.Voice:
+    """One measure of one voice; appends the MIDI pitch of every written note piece to ``sounds``."""
     v = stream.Voice(id=str(number))
     m_end = m_start + MEASURE
     cursor = m_start
@@ -118,6 +124,7 @@ def _measure_voice(track, voice, m_start: Fraction, number: int) -> stream.Voice
         if start < m_start or end > m_end:
             n.tie = tie.Tie("continue" if start < m_start and end > m_end else "stop" if start < m_start else "start")
         v.append(n)
+        sounds.append(midi)
         cursor = piece_end
     if cursor < m_end:
         v.append(note.Rest(duration=_duration(m_end - cursor)))
@@ -145,6 +152,7 @@ def score_to_musicxml_bytes(score: Mapping[str, Any]) -> bytes:
 
     out = stream.Score()
     out.metadata = metadata.Metadata(title=TITLE)
+    drum_sounds: dict[int, dict[tuple[str, str], list[int]]] = {}
     for index, (track, voices) in enumerate(layouts):
         part = stream.Part()
         part.partName = track["name"]
@@ -161,7 +169,10 @@ def score_to_musicxml_bytes(score: Mapping[str, Any]) -> bytes:
                     if m_start <= position < m_start + MEASURE:
                         measure.insert(position - m_start, tempo.MetronomeMark(number=bpm, referent="quarter"))
             for number, voice in enumerate(voices, start=1):
-                measure.insert(0, _measure_voice(track, voice, m_start, number))
+                sounds: list[int] = []
+                measure.insert(0, _measure_voice(track, voice, m_start, number, sounds))
+                if track["kind"] == "drums":
+                    drum_sounds.setdefault(index, {})[(str(m + 1), str(number))] = sounds
             part.append(measure)
         out.insert(0, part)
 
@@ -177,4 +188,62 @@ def score_to_musicxml_bytes(score: Mapping[str, Any]) -> bytes:
             ids[key] = b'id="' + match.group(1) + str(counters[match.group(1)]).encode() + b'"'
         return ids[key]
 
-    return _ID.sub(renumber, data)
+    data = _ID.sub(renumber, data)
+    return _map_drums(data, drum_sounds) if drum_sounds else data
+
+
+def _drum_name(midi: int) -> str:
+    try:
+        return PercussionMapper().midiPitchToInstrument(midi).instrumentName or f"Percussion {midi}"
+    except Exception:  # pitches without a GM percussion name
+        return f"Percussion {midi}"
+
+
+def _map_drums(data: bytes, drum_sounds: dict[int, dict[tuple[str, str], list[int]]]) -> bytes:
+    """Give every drum note its MIDI sound: one score-instrument + midi-instrument
+    (channel 10, ``midi-unpitched`` = MIDI pitch + 1, MusicXML counts 1..128)
+    per distinct pitch of a drum part, and an ``<instrument id>`` on each note.
+    music21 writes neither, so the exported XML is rewritten here; staff
+    display and timing are untouched."""
+    doctype = re.search(rb"<!DOCTYPE[^>]*>", data)
+    root = ET.fromstring(data)
+    part_ids = [sp.get("id") for sp in root.iter("score-part")]
+    parts = {p.get("id"): p for p in root.findall("part")}
+    for index, sounds in drum_sounds.items():
+        part_id = part_ids[index]
+        score_part = next(sp for sp in root.iter("score-part") if sp.get("id") == part_id)
+        pitches = sorted({m for seq in sounds.values() for m in seq})
+        ids = {m: f"{part_id}-I{m + 1}" for m in pitches}
+        children = list(score_part)
+        old = [c for c in children if c.tag in ("score-instrument", "midi-instrument")]
+        at = children.index(old[0]) if old else len(children)
+        for c in old:
+            score_part.remove(c)
+        for offset, m in enumerate(pitches):
+            si = ET.Element("score-instrument", id=ids[m])
+            ET.SubElement(si, "instrument-name").text = _drum_name(m)
+            score_part.insert(at + offset, si)
+        for m in pitches:
+            mi = ET.SubElement(score_part, "midi-instrument", id=ids[m])
+            ET.SubElement(mi, "midi-channel").text = "10"
+            ET.SubElement(mi, "midi-unpitched").text = str(m + 1)
+        remaining = {key: list(seq) for key, seq in sounds.items()}
+        for measure in parts[part_id].findall("measure"):
+            for n in measure.findall("note"):
+                if n.find("rest") is not None:
+                    continue
+                queue = remaining.get((measure.get("number"), n.findtext("voice") or "1"))  # single voices are unnumbered
+                if not queue:
+                    raise ValueError("MusicXML drum notes do not match the exported score")
+                for old_ref in n.findall("instrument"):
+                    n.remove(old_ref)
+                kids = list(n)
+                pos = kids.index(n.find("duration")) + 1
+                while pos < len(kids) and kids[pos].tag == "tie":
+                    pos += 1
+                n.insert(pos, ET.Element("instrument", id=ids[queue.pop(0)]))
+        if any(remaining.values()):
+            raise ValueError("MusicXML drum notes do not match the exported score")
+    ET.indent(root, space="  ")
+    head = b'<?xml version="1.0" encoding="utf-8"?>\n' + (doctype.group(0) + b"\n" if doctype else b"")
+    return head + ET.tostring(root, encoding="utf-8", xml_declaration=False) + b"\n"

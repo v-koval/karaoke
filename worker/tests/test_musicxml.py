@@ -126,3 +126,61 @@ def test_musicxml_tempo_marks_sit_at_exact_tempo_change_positions():
 
 def test_off_grid_musicxml_is_deterministic():
     assert score_to_musicxml_bytes(off_grid_score()) == score_to_musicxml_bytes(off_grid_score())
+
+
+# ---- drum sounds (midi-unpitched) ----
+
+import xml.etree.ElementTree as ET  # noqa: E402
+
+
+def drum_score():
+    score = sample_score()
+    score["tracks"] = [
+        track("Keys", [note("k", 60, 0, 500)], channel=0),
+        # 42 crosses the 2000 ms barline (120 bpm) and is written as two tied pieces.
+        track("Drums", [note("d36", 36, 0, 80), note("d42", 42, 500, 80), note("d45", 45, 1000, 80),
+                        note("d38", 38, 1500, 80), note("d42b", 42, 1900, 400)], kind="drums", channel=9),
+    ]
+    return score
+
+
+def _drum_xml(data):
+    root = ET.fromstring(data)
+    part_ids = [p.get("id") for p in root.iter("score-part")]
+    drums_id = part_ids[1]
+    score_part = [p for p in root.iter("score-part") if p.get("id") == drums_id][0]
+    unpitched = {}
+    for mi in score_part.iter("midi-instrument"):
+        assert mi.findtext("midi-channel") == "10"
+        unpitched[mi.get("id")] = int(mi.findtext("midi-unpitched"))
+    part = [p for p in root.iter("part") if p.get("id") == drums_id][0]
+    refs = [n.find("instrument").get("id") for n in part.iter("note") if n.find("rest") is None]
+    return root, score_part, unpitched, refs
+
+
+def test_drum_notes_reference_instruments_with_midi_unpitched():
+    root, score_part, unpitched, refs = _drum_xml(score_to_musicxml_bytes(drum_score()))
+    assert [unpitched[r] - 1 for r in refs] == [36, 42, 45, 38, 42, 42]  # midi-unpitched is MIDI pitch + 1
+    assert sorted(v - 1 for v in unpitched.values()) == [36, 38, 42, 45]
+    assert {si.get("id") for si in score_part.iter("score-instrument")} == set(unpitched)
+    ids = [e.get("id") for e in root.iter() if e.tag in ("score-part", "score-instrument")]
+    assert len(ids) == len(set(ids))
+
+
+def test_drum_display_and_timing_unchanged_by_instrument_mapping():
+    score = drum_score()
+    parsed = _parse(score_to_musicxml_bytes(score))
+    drums = _sounding(parsed.parts[1])
+    assert [n.displayStep + str(n.displayOctave) for n in sorted(drums, key=lambda n: n.offset)] == ["C2", "F2", "A2", "D2", "F2"]
+    assert [float(n.offset) for n in sorted(drums, key=lambda n: n.offset)] == [0.0, 1.0, 2.0, 3.0, 3.8]
+
+
+def test_drum_mapping_is_deterministic():
+    assert score_to_musicxml_bytes(drum_score()) == score_to_musicxml_bytes(drum_score())
+
+
+def test_overlapping_drums_in_several_voices_keep_their_sounds():
+    score = drum_score()
+    score["tracks"][1]["notes"] = [note("a", 36, 0, 500), note("b", 42, 0, 250), note("c", 45, 100, 80), note("d", 38, 300, 80)]
+    _, _, unpitched, refs = _drum_xml(score_to_musicxml_bytes(score))
+    assert sorted(unpitched[r] - 1 for r in refs) == [36, 38, 42, 45]
