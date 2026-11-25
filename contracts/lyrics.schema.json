@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/lyrics.schema.json",
+  "type": "object",
+  "required": ["schema_version", "duration_ms", "language", "lines"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "language": {"enum": ["ru", "en"]},
+    "lines": {"type": "array", "items": {"$ref": "#/$defs/line"}}
+  },
+  "$defs": {
+    "word": {
+      "type": "object", "required": ["text", "start_ms", "end_ms", "confidence"], "additionalProperties": false,
+      "properties": {
+        "text": {"type": "string"},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "end_ms": {"type": "integer", "minimum": 1},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "line": {
+      "type": "object", "required": ["id", "text", "start_ms", "end_ms", "confidence", "words"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "text": {"type": "string"},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "end_ms": {"type": "integer", "minimum": 1},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "words": {"type": "array", "items": {"$ref": "#/$defs/word"}}
+      }
+    }
+  }
+}

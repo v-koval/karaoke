@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/visualizer.schema.json",
+  "type": "object",
+  "required": ["schema_version", "theme", "background", "foreground", "show_wave"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "theme": {"enum": ["dark", "light"]},
+    "background": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "foreground": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "show_wave": {"type": "boolean"},
+    "cover_asset": {"type": "string", "format": "uuid"}
+  }
+}

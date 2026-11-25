@@ -1,0 +1,46 @@
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/score.schema.json",
+  "type": "object",
+  "required": ["schema_version", "duration_ms", "ppq", "tempos", "tracks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "ppq": {"const": 480},
+    "tempos": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/tempo"}},
+    "tracks": {"type": "array", "items": {"$ref": "#/$defs/track"}}
+  },
+  "$defs": {
+    "tempo": {
+      "type": "object", "required": ["time_ms", "bpm"], "additionalProperties": false,
+      "properties": {"time_ms": {"type": "integer", "minimum": 0}, "bpm": {"type": "number", "exclusiveMinimum": 0}}
+    },
+    "note": {
+      "type": "object", "required": ["id", "pitch", "start_ms", "duration_ms", "velocity"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "pitch": {"type": "integer", "minimum": 0, "maximum": 127},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "duration_ms": {"type": "integer", "minimum": 1},
+        "velocity": {"type": "integer", "minimum": 1, "maximum": 127}
+      }
+    },
+    "track": {
+      "type": "object",
+      "required": ["id", "name", "kind", "channel", "program", "volume", "pan", "muted", "notes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "name": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["pitched", "drums"]},
+        "channel": {"type": "integer", "minimum": 0, "maximum": 15},
+        "program": {"type": "integer", "minimum": 0, "maximum": 127},
+        "volume": {"type": "integer", "minimum": 0, "maximum": 127},
+        "pan": {"type": "integer", "minimum": 0, "maximum": 127},
+        "muted": {"type": "boolean"},
+        "notes": {"type": "array", "items": {"$ref": "#/$defs/note"}}
+      }
+    }
+  }
+}
