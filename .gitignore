@@ -1,1 +1,16 @@
 .worktrees/
+
+.env
+.data/
+.dist/
+node_modules/
+dist/
+coverage/
+__pycache__/
+.pytest_cache/
+.venv/
+*.wav
+*.flac
+*.mp4
+*.sf2
+!web/e2e/fixtures/.gitkeep

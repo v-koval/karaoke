@@ -1,0 +1,32 @@
+[project]
+name = "karaoke-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "httpx>=0.28,<1",
+  "jsonschema>=4.23,<5",
+  "mido>=1.3,<2",
+  "music21>=9.3,<10",
+  "numpy>=1.26,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7"]
+media = [
+  "demucs>=4.0,<5",
+  "faster-whisper>=1.1,<2",
+  "basic-pitch>=0.3,<1",
+  "librosa>=0.11,<1",
+  "pretty-midi>=0.2,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["worker/tests"]
+markers = ["slow: real CPU model or media integration"]
+
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["karaoke_worker"]

@@ -1,0 +1,27 @@
+# Karaoke
+
+CPU-only, single-venue karaoke system (Go API, Python ML worker, PostgreSQL, MinIO, React).
+
+## Prerequisites
+
+- Docker
+- Go 1.24
+- Python 3.11
+- uv
+- Node 22
+- FFmpeg
+- FluidSynth
+
+## Getting started
+
+```sh
+cp .env.example .env
+make up      # starts PostgreSQL and MinIO
+make test    # runs Go, worker and web tests
+make down    # stops local services
+```
+
+## Warnings
+
+- Real models (Demucs, Whisper, Basic Pitch) are CPU-intensive and slow. Tests marked `slow` run them; the default `make test-worker` skips them.
+- `deploy/docker-compose.yml` is for local development only. Its credentials (`karaoke`, `karaoke-local-only`) and the sample `WORKER_TOKEN` in `.env.example` are not production secrets.
