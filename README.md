@@ -71,7 +71,28 @@ uv run --locked --directory worker pytest tests/test_whisper.py -m slow -q -s
 
 The production's `language` (set by the operator, `ru` or `en`) is copied into the pipeline job parameters when the source upload completes and is passed to Whisper as the recognition language, so lyrics do not depend on Whisper's language detection (which `tiny` gets wrong on synthetic Russian speech, e.g. `da`/`sv`). Jobs without the parameter auto-detect and fail with `unsupported_language` unless Russian or English is detected. Zero-length Whisper words are merged with a neighbouring word (warning `word_timing_merged`); cancellation and the time limit are checked between Whisper segments only.
 
-Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `WHISPER_MODEL` (default `small`; the job parameter `whisper_model` takes precedence), `KARAOKE_WHISPER_CPU_THREADS` (default the CPU count, at most 8), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WHISPER_TIMEOUT_S` (3600), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory). Audio is transcribed in-process; only the first load of a model reaches the network (the Hugging Face hub).
+### Score drafts (Basic Pitch, librosa, MIDI, MusicXML)
+
+`transcribe_score` builds the editable score draft: one initial tempo from `working.wav` (librosa, rounded to 3 decimals, clamped to 20–400 bpm), Basic Pitch run separately on the bass, other and vocals stems (vocals become a muted "Vocal melody (reference)" track that never sounds in exports), and drum onsets as channel-9 kicks (pitch 36, 80 ms). It uploads `score.json` (the canonical source of truth), `score.mid` (PPQ 480) and `score.musicxml` under `productions/{id}/working/transcribe_score/{input_hash}/`. Empty stems give valid empty tracks with warning `notes_empty`. When the job completes, the API reads `score.json` and the lyrics stage's `lyrics.json` (at most 16 MiB each) and makes them the production's current draft revision (revision 1, or a child "Automatic draft from new source" when a new source produces different content; identical content is not duplicated), then sets the production to `needs_editing`.
+
+The fast suite mocks the Basic Pitch CLI at the `run_bounded` boundary and runs the real librosa analysis on generated clicks. Basic Pitch itself (TensorFlow) is Linux-only; its slow test runs in a throwaway Linux container, never in the host `.venv` (the worktree is mounted read-only and copied without `.venv`; Torch/CUDA/Demucs are skipped because this test does not need them; nothing persists after `--rm`):
+
+```sh
+docker run --rm -v "$PWD:/src:ro" python:3.11-slim-bookworm sh -c '
+  set -eu; pip install -q uv==0.8.22; mkdir /work
+  tar -C /src --exclude=worker/.venv --exclude=__pycache__ -cf - worker contracts | tar -C /work -xf -
+  cd /work/worker
+  skip=""; for p in torch torchaudio demucs triton cuda-bindings cuda-pathfinder cuda-toolkit nvidia-cublas nvidia-cuda-cccl \
+    nvidia-cuda-cupti nvidia-cuda-nvrtc nvidia-cuda-runtime nvidia-cudnn-cu13 nvidia-cufft nvidia-cufile nvidia-cusolver \
+    nvidia-cusparse nvidia-cusparselt-cu13 nvidia-nccl-cu13 nvidia-nvjitlink nvidia-nvshmem-cu13 nvidia-nvtx; do
+    skip="$skip --no-install-package $p"; done
+  uv sync --locked --extra dev --extra media $skip
+  .venv/bin/python -m pytest tests/test_basic_pitch.py -m slow -q -s'
+```
+
+On a generated C-major sine scale (8 notes of 0.5 s) Basic Pitch 0.4.0 found all 8 pitches with onsets within 20 ms; the Basic Pitch call took 31–47 s on 12 CPUs (mostly TensorFlow start-up) and the whole command above about 200 s from a cold start (image pull plus a 2-minute locked install). The test asserts only structure and timing bounds (and at least one note), never an exact transcription. On Linux the lock pins NumPy 1.26 and setuptools < 81 for Basic Pitch's TensorFlow 2.14 and resampy; other platforms are unaffected.
+
+Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `WHISPER_MODEL` (default `small`; the job parameter `whisper_model` takes precedence), `KARAOKE_WHISPER_CPU_THREADS` (default the CPU count, at most 8), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WHISPER_TIMEOUT_S` (3600), `KARAOKE_BASIC_PITCH_TIMEOUT_S` (1800, per stem), `KARAOKE_OTHER_PROGRAM` (General MIDI program 0–127 of the "Other" score track, default 0), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory). Audio is transcribed in-process; only the first load of a model reaches the network (the Hugging Face hub).
 
 ## Object storage
 

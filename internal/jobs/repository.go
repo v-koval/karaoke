@@ -324,7 +324,8 @@ type next struct {
 	Input     json.RawMessage
 }
 
-func (r *Repository) complete(ctx context.Context, id string, in CompleteInput, ingest func(leased, json.RawMessage) (ingestMeta, error), plan func(leased) (*next, error)) error {
+func (r *Repository) complete(ctx context.Context, id string, in CompleteInput, ingest func(leased, json.RawMessage) (ingestMeta, error),
+	plan func(leased) (*next, error), draft *revisionDraft) error {
 	return r.withLease(ctx, id, in.LeaseToken, func(tx pgx.Tx, l leased) error {
 		if l.Kind == "ingest" {
 			meta, err := ingest(l, in.Output)
@@ -362,12 +363,74 @@ ON CONFLICT DO NOTHING`, l.ProductionID, l.RevisionID, n.Kind, n.InputHash, []by
 			}
 		}
 		if l.Kind == "transcribe_score" {
-			// Initial revision creation is wired in by the revisions task.
+			if draft == nil {
+				return errInvalidScoreOutput
+			}
+			if err := attachDraftRevision(ctx, tx, l.ProductionID, *draft); err != nil {
+				return err
+			}
 			_, err = tx.Exec(ctx, `UPDATE productions SET status = 'needs_editing', last_error = NULL, updated_at = now()
 WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
 		}
 		return err
 	})
+}
+
+// DefaultVisualizer is the visualizer document of automatic draft revisions.
+const DefaultVisualizer = `{"schema_version":1,"theme":"dark","background":"#101828","foreground":"#F4F4F5","show_wave":true}`
+
+const (
+	initialDraftSummary = "Automatic draft"
+	newSourceSummary    = "Automatic draft from new source"
+)
+
+// attachDraftRevision makes the score/lyrics draft the production's current
+// revision inside the completion transaction (the production row is locked):
+//   - no current revision: revision 1 (number 1, version 1, no parent/base);
+//   - the current revision already holds the same score and lyrics (jsonb
+//     equality, e.g. identical media re-attached): nothing changes;
+//   - otherwise: a new child of the current revision with the next number and
+//     version and base_version = the parent's version. Existing revisions,
+//     edits included, are never modified.
+//
+// Draft revisions are authored by the production's creator, with the default
+// visualizer and empty settings.
+func attachDraftRevision(ctx context.Context, tx pgx.Tx, productionID string, d revisionDraft) error {
+	var owner string
+	var current *string
+	if err := tx.QueryRow(ctx, `SELECT created_by::text, current_revision_id::text FROM productions WHERE id = $1::uuid`, productionID).
+		Scan(&owner, &current); err != nil {
+		return err
+	}
+	var id string
+	if current == nil {
+		if err := tx.QueryRow(ctx, `
+INSERT INTO revisions (production_id, number, version, score, lyrics, visualizer, settings, change_summary, created_by)
+VALUES ($1::uuid, 1, 1, $2::jsonb, $3::jsonb, $4::jsonb, '{}'::jsonb, $5, $6::uuid)
+RETURNING id::text`, productionID, string(d.Score), string(d.Lyrics), DefaultVisualizer, initialDraftSummary, owner).Scan(&id); err != nil {
+			return err
+		}
+	} else {
+		var same bool
+		if err := tx.QueryRow(ctx, `SELECT score = $2::jsonb AND lyrics = $3::jsonb FROM revisions WHERE id = $1::uuid`,
+			*current, string(d.Score), string(d.Lyrics)).Scan(&same); err != nil {
+			return err
+		}
+		if same {
+			return nil
+		}
+		if err := tx.QueryRow(ctx, `
+INSERT INTO revisions (production_id, parent_id, number, version, base_version, score, lyrics, visualizer, settings, change_summary, created_by)
+SELECT $1::uuid, p.id, m.number + 1, m.version + 1, p.version, $3::jsonb, $4::jsonb, $5::jsonb, '{}'::jsonb, $6, $7::uuid
+FROM revisions p,
+     (SELECT max(number) AS number, max(version) AS version FROM revisions WHERE production_id = $1::uuid) m
+WHERE p.id = $2::uuid
+RETURNING id::text`, productionID, *current, string(d.Score), string(d.Lyrics), DefaultVisualizer, newSourceSummary, owner).Scan(&id); err != nil {
+			return err
+		}
+	}
+	_, err := tx.Exec(ctx, `UPDATE productions SET current_revision_id = $2::uuid, updated_at = now() WHERE id = $1::uuid`, productionID, id)
+	return err
 }
 
 // persistIngest stores the probed duration on the production, and duration,

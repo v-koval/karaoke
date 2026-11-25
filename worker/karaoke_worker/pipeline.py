@@ -1,4 +1,4 @@
-"""Stage orchestration for the CPU pipeline: ``ingest`` and ``separate``.
+"""Stage orchestration for the CPU pipeline: ingest, separate, lyrics and score.
 
 Each job runs in its own temporary workspace (removed even on failure):
 
@@ -9,6 +9,19 @@ Each job runs in its own temporary workspace (removed even on failure):
 * ``separate`` downloads ``input.ingest.working_wav`` (hash-checked), runs CPU
   Demucs and completes with ``{"vocals", "drums", "bass", "other": <artifact>,
   "model"}``.
+* ``transcribe_lyrics`` runs faster-whisper on the vocals stem (see
+  :mod:`karaoke_worker.lyrics`) and uploads ``lyrics.json``.
+* ``transcribe_score`` downloads (hash-checked) ``working.wav`` and the four
+  stems, estimates one initial tempo from ``working.wav`` (librosa), runs
+  Basic Pitch separately on bass, other and vocals (vocals become a muted
+  reference melody), turns drum onsets into channel-9 kicks, builds the
+  score contract v1 (:mod:`karaoke_worker.score.builder`) and uploads
+  ``score.json`` (kind ``score``), ``score.mid`` (``midi``) and
+  ``score.musicxml`` (``musicxml``). Output: ``{"score", "midi",
+  "musicxml": <artifact>, "tempo_bpm", "track_count", "note_count",
+  "model", "warnings"}``; ``model`` records the Basic Pitch and librosa
+  versions, the Other program and the builder version, and reuse requires
+  all of them to match (never reused when Basic Pitch is not installed).
 
 An artifact is ``{"kind", "storage_key", "mime", "size_bytes", "sha256"}``.
 Keys are deterministic: ``productions/{production}/working/{stage}/
@@ -33,21 +46,26 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from functools import partial
+from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from . import lyrics
-from .adapters import demucs, ffmpeg, whisper
+from .adapters import basic_pitch, demucs, ffmpeg, rhythm, whisper
 from .adapters.base import StageError
 from .api_client import StorageError
 from .contracts import contract_json_dumps
 from .main import Handler, HandlerResult, JobContext
+from .score import builder
 
 log = logging.getLogger("karaoke_worker.pipeline")
 
 MANIFEST_NAME = "stage.json"
 MANIFEST_VERSION = 1
 LYRICS_NAME = "lyrics.json"
+SCORE_BUILDER_VERSION = 1
+SCORE_STEMS = ("bass", "other", "vocals")  # transcribed by Basic Pitch; drums come from onsets
+SCORE_MIMES = {"score": "application/json", "midi": "audio/midi", "musicxml": "application/vnd.recordare.musicxml+xml"}
 ARTIFACT_KEYS = ("kind", "storage_key", "mime", "size_bytes", "sha256")
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -67,6 +85,8 @@ class Settings:
     whisper_model: str = whisper.DEFAULT_MODEL
     whisper_cpu_threads: int = max(1, min(8, os.cpu_count() or 1))
     whisper_timeout: float = 3600.0
+    basic_pitch_timeout: float = 1800.0
+    other_program: int = 0  # GM program of the "Other" score track
     workspace_root: Path | None = None  # None: the system temporary directory
 
     @classmethod
@@ -93,6 +113,9 @@ class Settings:
             whisper.validate_model(whisper_model)
         except StageError:
             raise SystemExit("WHISPER_MODEL must be a faster-whisper model size name") from None
+        other_program = env.get("KARAOKE_OTHER_PROGRAM") or "0"
+        if not re.fullmatch(r"[0-9]{1,3}", other_program) or int(other_program) > 127:
+            raise SystemExit("KARAOKE_OTHER_PROGRAM must be a General MIDI program number 0-127")
         root = env.get("KARAOKE_WORKSPACE_DIR")
         return cls(
             max_duration_ms=positive("MAX_DURATION_MS", cls.max_duration_ms, int),
@@ -103,6 +126,8 @@ class Settings:
             whisper_model=whisper_model,
             whisper_cpu_threads=positive("KARAOKE_WHISPER_CPU_THREADS", cls.whisper_cpu_threads, int),
             whisper_timeout=positive("KARAOKE_WHISPER_TIMEOUT_S", cls.whisper_timeout, float),
+            basic_pitch_timeout=positive("KARAOKE_BASIC_PITCH_TIMEOUT_S", cls.basic_pitch_timeout, float),
+            other_program=int(other_program),
             workspace_root=Path(root) if root else None,
         )
 
@@ -365,6 +390,82 @@ def _transcribe_lyrics(transcriber: Any, stage: _Stage) -> HandlerResult:
     return stage.finish(output, [asset], warnings)
 
 
+def rhythm_version() -> str | None:
+    """The installed librosa version (tempo and onset detection), or None."""
+    try:
+        return metadata.version("librosa")
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def _score_model(settings: Settings) -> dict[str, Any]:
+    """Everything besides the input that decides the score: tool versions and layout."""
+    return {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "other_program": settings.other_program,
+            "score_builder": SCORE_BUILDER_VERSION}
+
+
+def _verified(stage: _Stage, artifact: Mapping[str, Any], filename: str, what: str) -> Path:
+    local = stage.download(artifact["storage_key"], stage.ws / filename)
+    if file_digest(local) != (artifact["sha256"], artifact["size_bytes"]):
+        raise StageError("input_integrity", f"The {what} does not match its recorded SHA-256", False)
+    return local
+
+
+def _transcribe_score(stage: _Stage) -> HandlerResult:
+    job, settings = stage.job, stage.settings
+    ingest_out, separate_out = job.input.get("ingest"), job.input.get("separate")
+    if not (isinstance(ingest_out, Mapping) and isinstance(separate_out, Mapping)):
+        raise StageError("invalid_input", "transcribe_score input needs ingest and separate outputs", False)
+    duration_ms = ingest_out.get("duration_ms")
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise StageError("invalid_input", "transcribe_score input has no positive ingest duration_ms", False)
+    inputs = {"working": ingest_out.get("working_wav"), **{name: separate_out.get(name) for name in demucs.STEMS}}
+    for name, artifact in inputs.items():
+        if not (_is_artifact(artifact) and _safe_working_key(artifact["storage_key"], job.production_id)):
+            raise StageError("invalid_input", f"transcribe_score input has no valid {name} artifact", False)
+    model = _score_model(settings)
+    local = {name: _verified(stage, artifact, f"{name}.wav", "working audio" if name == "working" else f"{name} stem")
+             for name, artifact in inputs.items()}
+    stage.checkpoint(10)
+
+    warnings: list[dict] = []
+    tempo_bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
+    warnings += tempo_warnings
+    stage.checkpoint(20)
+    stem_notes: dict[str, list[dict]] = {}
+    for i, name in enumerate(SCORE_STEMS):
+        notes, stem_warnings = basic_pitch.transcribe_notes(local[name], stage.ws / "basic_pitch" / name, duration_ms=duration_ms,
+                                                            timeout=settings.basic_pitch_timeout, cancel_event=stage.ctx.lease_lost)
+        stage.ctx.check()
+        stem_notes[name] = notes
+        warnings += [{"code": w["code"], "message": f"{name} stem: {w['message']}"} for w in stem_warnings]
+        stage.checkpoint(30 + 15 * i)
+    stem_notes["drums"] = rhythm.drum_notes(local["drums"], duration_ms=duration_ms)
+    stage.ctx.check()
+    try:
+        score, score_warnings = builder.build_score(seed=job.input_hash, duration_ms=duration_ms, tempo_bpm=tempo_bpm,
+                                                    stem_notes=stem_notes, other_program=settings.other_program)
+        paths = builder.write_exports(score, stage.ws / "exports")
+    except ValueError:
+        raise StageError("invalid_output", "The transcribed score does not satisfy the score contract", False) from None
+    warnings += score_warnings
+
+    artifacts = [stage.upload(builder.EXPORT_NAMES[kind], paths[kind], SCORE_MIMES[kind], kind) for kind in ("score", "midi", "musicxml")]
+    stage.checkpoint(90, artifacts)  # warnings go only with completion, so they are recorded once
+    output = {"score": artifacts[0], "midi": artifacts[1], "musicxml": artifacts[2], "tempo_bpm": tempo_bpm,
+              "track_count": len(score["tracks"]), "note_count": sum(len(t["notes"]) for t in score["tracks"]),
+              "model": model, "warnings": warnings}
+    return stage.finish(output, artifacts, warnings)
+
+
+def _score_expect(job: Any, settings: Settings) -> dict[str, Any] | None:
+    """Stored scores are reused only for the same tool versions and layout; never without Basic Pitch."""
+    model = _score_model(settings)
+    if model["basic_pitch"] is None:
+        return None
+    return {"model": model}
+
+
 def _separate_expect(job: Any, settings: Settings) -> dict[str, Any]:
     return {"model": demucs.validate_model(job.parameters.get("demucs_model") or settings.demucs_model)}
 
@@ -391,4 +492,5 @@ def make_handlers(settings: Settings, transcriber: Any = None) -> dict[str, Hand
         "separate": partial(_run, "separate", _separate, settings, expect=_separate_expect),
         "transcribe_lyrics": partial(_run, "transcribe_lyrics", partial(_transcribe_lyrics, transcriber), settings,
                                      expect=_lyrics_expect),
+        "transcribe_score": partial(_run, "transcribe_score", _transcribe_score, settings, expect=_score_expect),
     }

@@ -340,3 +340,55 @@ func TestS3ConditionalGetAndCopy(t *testing.T) {
 		t.Fatalf("invalid key: %v", err)
 	}
 }
+
+// ReadSmall reads whole small objects (worker JSON drafts) with a hard cap.
+func TestS3ReadSmall(t *testing.T) {
+	cfg := testConfig(t)
+	ctx := context.Background()
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureBucket(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := "test/storage/" + randHex(6) + "/score.json"
+	t.Cleanup(func() { _ = s.Delete(context.Background(), key) })
+	body := []byte(`{"schema_version":1,"name":"Привет"}`)
+	req, err := s.PresignPut(ctx, Internal, key, "application/json", int64(len(body)), time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := put(t, req, body); code != 200 {
+		t.Fatalf("put %d", code)
+	}
+	got, err := s.ReadSmall(ctx, key, int64(len(body)))
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("read %q %v", got, err)
+	}
+	if _, err := s.ReadSmall(ctx, key, int64(len(body))-1); !errors.Is(err, ErrTooLarge) {
+		t.Fatalf("over cap: want ErrTooLarge, got %v", err)
+	}
+	if _, err := s.ReadSmall(ctx, key+".missing", 1024); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing: want ErrNotFound, got %v", err)
+	}
+	if _, err := s.ReadSmall(ctx, "../x", 1024); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("invalid key: %v", err)
+	}
+	if _, err := s.ReadSmall(ctx, key, 0); err == nil {
+		t.Fatal("non-positive cap must fail")
+	}
+}
+
+func TestReadSmallUnavailableIsTransient(t *testing.T) {
+	s, err := New(Config{Endpoint: "http://127.0.0.1:1", Region: "us-east-1", Bucket: "b", AccessKey: "k", SecretKey: "super-secret-value"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = s.ReadSmall(ctx, "a/b.json", 10)
+	if err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, ErrTooLarge) || strings.Contains(err.Error(), "super-secret-value") {
+		t.Fatalf("unreachable storage: %v", err)
+	}
+}

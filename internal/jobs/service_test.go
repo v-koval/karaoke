@@ -33,6 +33,37 @@ type signCall struct {
 type fakeSigner struct {
 	mu    sync.Mutex
 	calls []signCall
+	// objects backs ReadSmall (worker drafts read on score completion);
+	// readErr, when set, simulates a transient storage failure.
+	objects map[string][]byte
+	readErr error
+	reads   []string
+}
+
+func (f *fakeSigner) ReadSmall(_ context.Context, key string, max int64) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.reads = append(f.reads, key)
+	if f.readErr != nil {
+		return nil, f.readErr
+	}
+	b, ok := f.objects[key]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	if int64(len(b)) > max {
+		return nil, storage.ErrTooLarge
+	}
+	return append([]byte(nil), b...), nil
+}
+
+func (f *fakeSigner) putObject(key string, b []byte) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.objects == nil {
+		f.objects = map[string][]byte{}
+	}
+	f.objects[key] = b
 }
 
 func (f *fakeSigner) PresignGet(_ context.Context, aud storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error) {
@@ -72,7 +103,7 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(func() {
 		// Every test leaves an empty queue for the next one.
 		for _, q := range []string{
-			`DELETE FROM assets`, `DELETE FROM jobs`,
+			`DELETE FROM assets`, `DELETE FROM jobs`, `UPDATE productions SET current_revision_id = NULL`, `DELETE FROM revisions`,
 			`UPDATE productions SET source_id = NULL`, `DELETE FROM sources`, `DELETE FROM source_uploads`,
 			`DELETE FROM deletion_tasks`, `DELETE FROM productions`, `DELETE FROM users`,
 		} {
@@ -212,12 +243,22 @@ func ingestOutput(productionID, hash string, durationMS int) json.RawMessage {
 	return b
 }
 
-// stageOutput is a valid completion body for kind.
-func stageOutput(p prod, kind string) json.RawMessage {
-	if kind == "ingest" {
+// stageOutput is a valid completion body for the claimed job c. Lyrics and
+// score stages store their JSON drafts in the fake object store, so the
+// transcribe_score completion can read them into the initial revision.
+func (e *env) stageOutput(t *testing.T, p prod, c Claim) json.RawMessage {
+	t.Helper()
+	switch c.Kind {
+	case "ingest":
 		return ingestOutput(p.ID, p.SHA, 2000)
+	case "transcribe_lyrics":
+		b, _ := json.Marshal(map[string]any{"lyrics": e.storeDraft(p.ID, "lyrics", "transcribe_lyrics/"+c.InputHash+"/lyrics.json", testLyrics("Hello")),
+			"language": "en", "line_count": 1})
+		return b
+	case "transcribe_score":
+		return e.scoreOutput(p.ID, c.InputHash, testScore(60))
 	}
-	return json.RawMessage(`{"stage":"` + kind + `"}`)
+	return json.RawMessage(`{"stage":"` + c.Kind + `"}`)
 }
 
 func (e *env) claim(t *testing.T) Claim {
@@ -756,7 +797,7 @@ func TestPipelineStagesChainToNeedsEditing(t *testing.T) {
 			t.Fatal(err)
 		}
 		hashes = append(hashes, h)
-		if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: stageOutput(p, kind)}); err != nil {
+		if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: e.stageOutput(t, p, c)}); err != nil {
 			t.Fatal(err)
 		}
 		st, _ := e.productionStatus(t, p.ID)

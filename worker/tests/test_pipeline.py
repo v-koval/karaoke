@@ -324,10 +324,11 @@ def test_separate_model_parameter_is_used(client, settings, ingested, fake_separ
 # ---- registration ----
 
 
-def test_default_handlers_register_ingest_separate_and_lyrics_but_not_score():
-    assert sorted(default_handlers()) == ["ingest", "separate", "transcribe_lyrics"]
-    assert Dispatcher(None, default_handlers()).supported_kinds == ["ingest", "separate", "transcribe_lyrics"]
-    assert "transcribe_score" not in default_handlers()
+def test_default_handlers_register_pipeline_stages_but_not_render():
+    kinds = ["ingest", "separate", "transcribe_lyrics", "transcribe_score"]
+    assert sorted(default_handlers()) == kinds
+    assert Dispatcher(None, default_handlers()).supported_kinds == kinds
+    assert "render_preview" not in default_handlers() and "render_package" not in default_handlers()
 
 
 def test_settings_from_env():
@@ -632,3 +633,231 @@ def test_asr_warnings_are_reported_once_for_fresh_and_reused_runs(client, storag
     _, reused = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=params), transcriber=fake)
     assert len(fake.calls) == 1
     assert _reported_codes(storage.checkpoints[before:], reused) == ["low_confidence"]
+
+
+# ---- transcribe_score ----
+
+SCORE_HASH = "a1" * 32
+BP_NOTES = {
+    b"RIFF bass": [{"pitch": 40, "start_ms": 0, "duration_ms": 500, "velocity": 90}],
+    b"RIFF other": [{"pitch": 64, "start_ms": 250, "duration_ms": 250, "velocity": 70},
+                    {"pitch": 60, "start_ms": 0, "duration_ms": 1000, "velocity": 60}],
+    b"RIFF vocals": [{"pitch": 72, "start_ms": 100, "duration_ms": 900, "velocity": 80}],
+}
+
+
+class FakeBasicPitch:
+    def __init__(self, notes=None, warnings=None):
+        self.notes = BP_NOTES if notes is None else notes
+        self.warnings = warnings or {}
+        self.calls = []
+
+    def __call__(self, stem, out_dir, *, duration_ms, timeout, cancel_event):
+        data = Path(stem).read_bytes()
+        assert not Path(out_dir).exists() or not any(Path(out_dir).iterdir())
+        self.calls.append(dict(bytes=data, out_dir=Path(out_dir), duration_ms=duration_ms, timeout=timeout, cancel_event=cancel_event))
+        return [dict(n) for n in self.notes.get(data, [])], list(self.warnings.get(data, []))
+
+
+class FakeRhythm:
+    def __init__(self, bpm=128.0, tempo_warnings=(), drums=None):
+        self.bpm, self.tempo_warnings = bpm, list(tempo_warnings)
+        self.drums = [{"pitch": 36, "start_ms": 0, "duration_ms": 80, "velocity": 127}] if drums is None else drums
+        self.tempo_calls, self.drum_calls = [], []
+
+    def estimate_tempo(self, path):
+        self.tempo_calls.append(Path(path).read_bytes())
+        return self.bpm, list(self.tempo_warnings)
+
+    def drum_notes(self, path, *, duration_ms):
+        self.drum_calls.append((Path(path).read_bytes(), duration_ms))
+        return [dict(n) for n in self.drums]
+
+
+@pytest.fixture
+def fake_bp(monkeypatch):
+    f = FakeBasicPitch()
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.transcribe_notes", f)
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.version", lambda: "0.4.0")
+    return f
+
+
+@pytest.fixture
+def fake_rhythm(monkeypatch):
+    f = FakeRhythm()
+    monkeypatch.setattr("karaoke_worker.adapters.rhythm.estimate_tempo", f.estimate_tempo)
+    monkeypatch.setattr("karaoke_worker.adapters.rhythm.drum_notes", f.drum_notes)
+    return f
+
+
+def score_job(separated, duration_ms=2000, input_hash=SCORE_HASH, parameters=None):
+    wav, sep = separated
+    lyrics_out = {"lyrics": {"kind": "lyrics", "storage_key": f"productions/{PROD}/working/transcribe_lyrics/{LYR_HASH}/lyrics.json",
+                             "mime": "application/json", "size_bytes": 2, "sha256": "0" * 64}, "language": "ru"}
+    return make_job("transcribe_score", input_hash=input_hash,
+                    input={"source_key": SOURCE_KEY, "ingest": {"working_wav": wav, "duration_ms": duration_ms}, "separate": sep,
+                           "transcribe_lyrics": lyrics_out},
+                    parameters=parameters if parameters is not None else {"demucs_model": "htdemucs", "whisper_model": "small"})
+
+
+def test_transcribe_score_builds_score_and_uploads_three_exports(client, storage, settings, separated, fake_bp, fake_rhythm):
+    from karaoke_worker.domain import validate_score
+    before = len(storage.checkpoints)
+    ctx, result = run("transcribe_score", client, settings, score_job(separated))
+
+    assert sorted(c["bytes"] for c in fake_bp.calls) == [b"RIFF bass", b"RIFF other", b"RIFF vocals"]
+    assert all(c["duration_ms"] == 2000 and c["cancel_event"] is ctx.lease_lost and c["timeout"] == settings.basic_pitch_timeout
+               for c in fake_bp.calls)
+    assert len({c["out_dir"] for c in fake_bp.calls}) == 3
+    assert fake_rhythm.tempo_calls == [b"RIFF normalized"] and fake_rhythm.drum_calls == [(b"RIFF drums", 2000)]
+
+    prefix = f"productions/{PROD}/working/transcribe_score/{SCORE_HASH}/"
+    expected = {"score": ("score.json", "application/json"), "midi": ("score.mid", "audio/midi"),
+                "musicxml": ("score.musicxml", "application/vnd.recordare.musicxml+xml")}
+    for kind, (name, mime) in expected.items():
+        body = storage.objects[prefix + name]
+        asset = {"kind": kind, "storage_key": prefix + name, "mime": mime, "size_bytes": len(body), "sha256": sha(body)}
+        assert result.output[kind] == asset and asset in result.assets
+
+    score = json.loads(storage.objects[prefix + "score.json"].decode("utf-8"))
+    validate_score(score)
+    assert score["duration_ms"] == 2000 and score["tempos"] == [{"time_ms": 0, "bpm": 128.0}]
+    names = [(t["name"], t["muted"], len(t["notes"])) for t in score["tracks"]]
+    assert names == [("Bass", False, 1), ("Other", False, 2), ("Drums", False, 1), ("Vocal melody (reference)", True, 1)]
+    assert result.output["tempo_bpm"] == 128.0 and result.output["track_count"] == 4 and result.output["note_count"] == 5
+    assert result.output["model"] == {"basic_pitch": "0.4.0", "other_program": 0, "score_builder": 1,
+                                      "librosa": pipeline.rhythm_version()}
+    assert result.output["warnings"] == [] and result.warnings == []
+    assert all(cp["warnings"] == [] for cp in storage.checkpoints[before:])
+    assert any(result.output["score"] in cp["assets"] for cp in storage.checkpoints[before:])
+    assert list(settings.workspace_root.iterdir()) == []
+    contract_json_dumps(result.output)
+
+
+def test_transcribe_score_ids_derive_from_input_hash(client, storage, settings, separated, fake_bp, fake_rhythm):
+    from karaoke_worker.score.builder import note_id, track_id
+    run("transcribe_score", client, settings, score_job(separated))
+    score = json.loads(storage.objects[f"productions/{PROD}/working/transcribe_score/{SCORE_HASH}/score.json"])
+    assert score["tracks"][0]["id"] == track_id(SCORE_HASH, "bass")
+    assert score["tracks"][1]["notes"][0]["id"] == note_id(SCORE_HASH, "other", 0)
+    assert score["tracks"][1]["notes"][0]["pitch"] == 60  # sorted by start before ids
+
+
+def test_transcribe_score_other_program_setting(client, storage, settings, separated, fake_bp, fake_rhythm):
+    import dataclasses
+    run("transcribe_score", client, dataclasses.replace(settings, other_program=48), score_job(separated))
+    score = json.loads(storage.objects[f"productions/{PROD}/working/transcribe_score/{SCORE_HASH}/score.json"])
+    assert score["tracks"][1]["program"] == 48
+
+
+def test_empty_transcription_is_a_valid_draft_with_warnings(client, storage, settings, separated, monkeypatch, fake_rhythm):
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.transcribe_notes", FakeBasicPitch(notes={}))
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.version", lambda: "0.4.0")
+    fake_rhythm.drums = []
+    fake_rhythm.tempo_warnings = [{"code": "tempo_default", "message": "No usable tempo"}]
+    _, result = run("transcribe_score", client, settings, score_job(separated))
+    assert result.output["note_count"] == 0 and result.output["track_count"] == 4
+    assert [w["code"] for w in result.warnings] == ["tempo_default"] + ["notes_empty"] * 4
+    assert result.output["warnings"] == result.warnings
+
+
+def test_adapter_warnings_are_reported_once_for_fresh_and_reused_runs(client, storage, settings, separated, monkeypatch, fake_rhythm):
+    fake = FakeBasicPitch(warnings={b"RIFF bass": [{"code": "notes_rejected", "message": "1 note dropped"}]})
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.transcribe_notes", fake)
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.version", lambda: "0.4.0")
+    before = len(storage.checkpoints)
+    _, fresh = run("transcribe_score", client, settings, score_job(separated))
+    assert _reported_codes(storage.checkpoints[before:], fresh) == ["notes_rejected"]
+    before = len(storage.checkpoints)
+    _, reused = run("transcribe_score", client, settings, score_job(separated))
+    assert len(fake.calls) == 3  # no new Basic Pitch runs
+    assert _reported_codes(storage.checkpoints[before:], reused) == ["notes_rejected"]
+    assert reused.output == fresh.output
+
+
+def test_score_reuse_requires_same_basic_pitch_version_and_program(client, storage, settings, separated, fake_bp, fake_rhythm, monkeypatch):
+    import dataclasses
+    run("transcribe_score", client, settings, score_job(separated))
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.version", lambda: "0.4.1")
+    run("transcribe_score", client, settings, score_job(separated))
+    assert len(fake_bp.calls) == 6
+    run("transcribe_score", client, dataclasses.replace(settings, other_program=5), score_job(separated))
+    assert len(fake_bp.calls) == 9
+    run("transcribe_score", client, dataclasses.replace(settings, other_program=5), score_job(separated))
+    assert len(fake_bp.calls) == 9
+
+
+def test_score_reuse_rejects_tampered_artifact(client, storage, settings, separated, fake_bp, fake_rhythm):
+    run("transcribe_score", client, settings, score_job(separated))
+    storage.objects[f"productions/{PROD}/working/transcribe_score/{SCORE_HASH}/score.mid"] = b"tampered"
+    run("transcribe_score", client, settings, score_job(separated))
+    assert len(fake_bp.calls) == 6
+
+
+def test_score_never_reuses_without_basic_pitch(client, storage, settings, separated, fake_bp, fake_rhythm, monkeypatch):
+    run("transcribe_score", client, settings, score_job(separated))
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.version", lambda: None)
+    run("transcribe_score", client, settings, score_job(separated))
+    assert len(fake_bp.calls) == 6
+
+
+def test_transcribe_score_rejects_stem_with_wrong_hash(client, storage, settings, separated, fake_bp, fake_rhythm):
+    _, sep = separated
+    storage.objects[sep["bass"]["storage_key"]] = b"changed"
+    with pytest.raises(StageError) as info:
+        run("transcribe_score", client, settings, score_job(separated))
+    assert info.value.code == "input_integrity" and fake_bp.calls == []
+    assert not any("transcribe_score" in k for k in storage.puts)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda i: i["separate"].pop("other"),
+    lambda i: i["separate"].pop("drums"),
+    lambda i: i["ingest"].pop("working_wav"),
+    lambda i: i["ingest"].update(duration_ms=0),
+    lambda i: i["ingest"].update(duration_ms=True),
+    lambda i: i["separate"].update(bass=dict(i["separate"]["bass"], storage_key=f"productions/{PROD}/../x/bass.wav")),
+    lambda i: i["separate"].update(vocals=dict(i["separate"]["vocals"], storage_key="productions/00000000-0000-0000-0000-000000000000/working/x/vocals.wav")),
+])
+def test_transcribe_score_rejects_invalid_input(client, settings, separated, fake_bp, fake_rhythm, mutate):
+    job = score_job(separated)
+    job.input["separate"] = dict(job.input["separate"])
+    job.input["ingest"] = dict(job.input["ingest"])
+    mutate(job.input)
+    with pytest.raises(StageError) as info:
+        run("transcribe_score", client, settings, job)
+    assert info.value.code == "invalid_input" and fake_bp.calls == []
+
+
+def test_transcribe_score_propagates_basic_pitch_errors(client, storage, settings, separated, fake_rhythm, monkeypatch):
+    def missing(*a, **k):
+        raise StageError("tool_unavailable", "Basic Pitch is not installed", False)
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.transcribe_notes", missing)
+    with pytest.raises(StageError) as info:
+        run("transcribe_score", client, settings, score_job(separated))
+    assert info.value.code == "tool_unavailable"
+    assert list(settings.workspace_root.iterdir()) == []
+
+
+def test_lost_lease_stops_score_before_upload(client, storage, settings, separated, fake_rhythm, monkeypatch):
+    handler = pipeline.make_handlers(settings, transcriber=object())["transcribe_score"]
+    ctx = JobContext(job=score_job(separated), client=client)
+
+    def lose(*a, **k):
+        ctx.lease_lost.set()
+        return [], []
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.transcribe_notes", lose)
+    monkeypatch.setattr("karaoke_worker.adapters.basic_pitch.version", lambda: "0.4.0")
+    with pytest.raises(LeaseLost):
+        handler(ctx)
+    assert not any("transcribe_score" in k for k in storage.puts)
+
+
+def test_settings_score_from_env():
+    s = Settings.from_env({"KARAOKE_OTHER_PROGRAM": "48", "KARAOKE_BASIC_PITCH_TIMEOUT_S": "60"})
+    assert (s.other_program, s.basic_pitch_timeout) == (48, 60.0)
+    assert Settings().other_program == 0
+    for env in ({"KARAOKE_OTHER_PROGRAM": "128"}, {"KARAOKE_OTHER_PROGRAM": "-1"}, {"KARAOKE_OTHER_PROGRAM": "x"},
+                {"KARAOKE_BASIC_PITCH_TIMEOUT_S": "0"}):
+        with pytest.raises(SystemExit):
+            Settings.from_env(env)

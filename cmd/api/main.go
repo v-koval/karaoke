@@ -94,7 +94,7 @@ func run() error {
 		log.Printf("api: bootstrap admin account created")
 	}
 
-	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS})
+	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth:        authSvc,
 		Productions: productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes}),

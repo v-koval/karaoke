@@ -3,8 +3,8 @@
 // Two presigning clients share one bucket: the internal client signs with
 // S3Endpoint (API and worker traffic) and the public client signs with
 // S3PublicEndpoint (browser URLs). Signed URLs are never rewritten afterwards,
-// because changing the host invalidates the signature. Head, Get (hashing) and
-// Delete always use the internal client.
+// because changing the host invalidates the signature. Head, Get (hashing),
+// ReadSmall and Delete always use the internal client.
 package storage
 
 import (
@@ -31,6 +31,8 @@ var (
 	ErrInvalidKey = errors.New("storage: invalid object key")
 	// ErrPreconditionFailed means the object no longer matches the expected ETag.
 	ErrPreconditionFailed = errors.New("storage: object changed (precondition failed)")
+	// ErrTooLarge means ReadSmall found an object larger than its cap.
+	ErrTooLarge = errors.New("storage: object exceeds the read limit")
 )
 
 // Audience selects which endpoint a presigned URL is signed for.
@@ -303,6 +305,39 @@ func (s *S3) StreamSHA256(ctx context.Context, key, ifMatch string) (Digest, err
 		return Digest{}, fmt.Errorf("storage: read object: %w", err)
 	}
 	return Digest{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}, nil
+}
+
+// ReadSmall reads a whole small object (e.g. a worker JSON draft) through the
+// internal client, refusing objects larger than max bytes with ErrTooLarge
+// without reading more than max+1 bytes. The body is always closed, and ctx
+// bounds the request. Missing objects are ErrNotFound; any other failure is a
+// (transient) storage error.
+func (s *S3) ReadSmall(ctx context.Context, key string, max int64) ([]byte, error) {
+	if err := ValidateKey(key); err != nil {
+		return nil, err
+	}
+	if max <= 0 {
+		return nil, errors.New("storage: read limit must be positive")
+	}
+	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	if err != nil {
+		if isNotFound(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("storage: get: %w", err)
+	}
+	defer out.Body.Close()
+	if out.ContentLength != nil && *out.ContentLength > max {
+		return nil, ErrTooLarge
+	}
+	b, err := io.ReadAll(io.LimitReader(out.Body, max+1))
+	if err != nil {
+		return nil, fmt.Errorf("storage: read object: %w", err)
+	}
+	if int64(len(b)) > max {
+		return nil, ErrTooLarge
+	}
+	return b, nil
 }
 
 func copySource(bucket, key string) string {

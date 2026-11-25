@@ -236,7 +236,7 @@ func TestStaleRetryAfterIdenticalReattachIsRejected(t *testing.T) {
 		if j.Kind != kind {
 			t.Fatalf("claimed %s, want %s", j.Kind, kind)
 		}
-		if err := f.svc.Complete(ctx, j.ID, CompleteInput{LeaseToken: j.LeaseToken, Output: stageOutput(prod{ID: p.ID, SHA: sha(string(body))}, kind)}); err != nil {
+		if err := f.svc.Complete(ctx, j.ID, CompleteInput{LeaseToken: j.LeaseToken, Output: f.stageOutput(t, prod{ID: p.ID, SHA: sha(string(body))}, j)}); err != nil {
 			t.Fatal(err)
 		}
 	}

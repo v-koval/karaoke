@@ -27,6 +27,22 @@ type Signer interface {
 	PresignGet(ctx context.Context, aud storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error)
 }
 
+// ObjectReader reads small worker artifacts (the score and lyrics JSON drafts)
+// through the internal storage client; *storage.S3 implements it.
+type ObjectReader interface {
+	ReadSmall(ctx context.Context, key string, max int64) ([]byte, error)
+}
+
+// DraftValidator checks the score and lyrics documents that become a draft
+// revision. The default accepts any JSON object (the worker validated both
+// against the contracts); full Go schema and semantic validation plugs in
+// here without changing the completion flow. Return an *Error (e.g. code
+// invalid_output) for a 422.
+type DraftValidator func(score, lyrics json.RawMessage) error
+
+// DefaultMaxDraftBytes caps each JSON draft read on score completion.
+const DefaultMaxDraftBytes = 16 << 20
+
 type Options struct {
 	// LeaseDuration defaults to LeaseDuration (15 minutes).
 	LeaseDuration time.Duration
@@ -35,6 +51,14 @@ type Options struct {
 	// MaxDurationMS bounds the duration an ingest completion may report; it
 	// defaults to DefaultMaxDurationMS.
 	MaxDurationMS int64
+	// MaxDraftBytes caps each score/lyrics JSON draft read on score
+	// completion; it defaults to DefaultMaxDraftBytes.
+	MaxDraftBytes int64
+	// Objects reads drafts; when nil, the signer is used if it implements
+	// ObjectReader.
+	Objects ObjectReader
+	// ValidateDraft defaults to accepting JSON objects (see DraftValidator).
+	ValidateDraft DraftValidator
 }
 
 type Service struct {
@@ -54,6 +78,17 @@ func NewService(repo *Repository, signer Signer, opts Options) *Service {
 	}
 	if opts.MaxDurationMS <= 0 {
 		opts.MaxDurationMS = DefaultMaxDurationMS
+	}
+	if opts.MaxDraftBytes <= 0 {
+		opts.MaxDraftBytes = DefaultMaxDraftBytes
+	}
+	if opts.Objects == nil {
+		if r, ok := signer.(ObjectReader); ok {
+			opts.Objects = r
+		}
+	}
+	if opts.ValidateDraft == nil {
+		opts.ValidateDraft = func(json.RawMessage, json.RawMessage) error { return nil }
 	}
 	return &Service{repo: repo, signer: signer, opts: opts}
 }
@@ -292,9 +327,109 @@ func (s *Service) Complete(ctx context.Context, id string, in CompleteInput) err
 		return err
 	}
 	id = strings.ToLower(id)
-	return s.withProduction(ctx, id, in.LeaseToken, in.Assets, func() error {
-		return s.repo.complete(ctx, id, in, s.ingestMetadata, func(l leased) (*next, error) { return nextJob(l, in.Output) })
-	})
+	// The lease is verified (and the kind learned) before any storage read,
+	// and verified again inside the completion transaction.
+	l, err := s.repo.leaseView(ctx, id, in.LeaseToken)
+	if err != nil {
+		return err
+	}
+	if err := checkAssets(l.ProductionID, in.Assets); err != nil {
+		return err
+	}
+	var draft *revisionDraft
+	if l.Kind == "transcribe_score" {
+		if draft, err = s.loadDraft(ctx, l, in.Output); err != nil {
+			return err
+		}
+	}
+	return s.repo.complete(ctx, id, in, s.ingestMetadata, func(l leased) (*next, error) { return nextJob(l, in.Output) }, draft)
+}
+
+// revisionDraft is the score and lyrics a transcribe_score completion turns
+// into a draft revision.
+type revisionDraft struct {
+	Score  json.RawMessage
+	Lyrics json.RawMessage
+}
+
+var errInvalidScoreOutput = invalid("invalid_output",
+	"transcribe_score output needs score, midi and musicxml artifacts under this job's transcribe_score working prefix")
+
+// loadDraft validates a transcribe_score output of the leased job l and reads
+// the score (output.score) and lyrics (input.transcribe_lyrics.lyrics) drafts
+// from storage. Malformed outputs, missing objects, and contents that do not
+// match their recorded size/SHA-256 or are not UTF-8 JSON objects are
+// invalid_output (422); any other storage failure is returned as an internal
+// error (500), so the worker's retryable failure path applies.
+func (s *Service) loadDraft(ctx context.Context, l leased, output json.RawMessage) (*revisionDraft, error) {
+	var out struct {
+		Score    *AssetInput `json:"score"`
+		MIDI     *AssetInput `json:"midi"`
+		MusicXML *AssetInput `json:"musicxml"`
+	}
+	if err := json.Unmarshal(output, &out); err != nil {
+		return nil, errInvalidScoreOutput
+	}
+	prefix := WorkingPrefix(l.ProductionID) + "transcribe_score/" + l.InputHash + "/"
+	for _, x := range []struct {
+		kind string
+		a    *AssetInput
+	}{{"score", out.Score}, {"midi", out.MIDI}, {"musicxml", out.MusicXML}} {
+		if x.a == nil || x.a.Kind != x.kind || !underPrefix(x.a.StorageKey, prefix) || checkAssets(l.ProductionID, []AssetInput{*x.a}) != nil {
+			return nil, errInvalidScoreOutput
+		}
+	}
+	var in struct {
+		Stage *struct {
+			Lyrics *AssetInput `json:"lyrics"`
+		} `json:"transcribe_lyrics"`
+	}
+	_ = json.Unmarshal(l.Input, &in)
+	if in.Stage == nil || in.Stage.Lyrics == nil || in.Stage.Lyrics.Kind != "lyrics" ||
+		!underPrefix(in.Stage.Lyrics.StorageKey, WorkingPrefix(l.ProductionID)+"transcribe_lyrics/") ||
+		checkAssets(l.ProductionID, []AssetInput{*in.Stage.Lyrics}) != nil {
+		return nil, invalid("invalid_output", "transcribe_score input has no transcribe_lyrics lyrics artifact")
+	}
+	score, err := s.readDraft(ctx, "score", *out.Score)
+	if err != nil {
+		return nil, err
+	}
+	lyrics, err := s.readDraft(ctx, "lyrics", *in.Stage.Lyrics)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.opts.ValidateDraft(score, lyrics); err != nil {
+		return nil, err
+	}
+	return &revisionDraft{Score: score, Lyrics: lyrics}, nil
+}
+
+// readDraft reads one JSON draft artifact, at most MaxDraftBytes.
+func (s *Service) readDraft(ctx context.Context, what string, a AssetInput) (json.RawMessage, error) {
+	if s.opts.Objects == nil {
+		return nil, errors.New("jobs: no object reader configured for score drafts")
+	}
+	if a.SizeBytes > s.opts.MaxDraftBytes {
+		return nil, invalid("invalid_output", what+" draft is larger than the allowed size")
+	}
+	b, err := s.opts.Objects.ReadSmall(ctx, a.StorageKey, s.opts.MaxDraftBytes)
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		return nil, invalid("invalid_output", what+" draft object does not exist")
+	case errors.Is(err, storage.ErrTooLarge):
+		return nil, invalid("invalid_output", what+" draft is larger than the allowed size")
+	case err != nil:
+		return nil, fmt.Errorf("jobs: read %s draft: %w", what, err)
+	}
+	sum := sha256.Sum256(b)
+	if int64(len(b)) != a.SizeBytes || hex.EncodeToString(sum[:]) != a.SHA256 {
+		return nil, invalid("invalid_output", what+" draft does not match its recorded size and SHA-256")
+	}
+	trimmed := bytes.TrimSpace(b)
+	if !utf8.Valid(b) || len(trimmed) == 0 || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return nil, invalid("invalid_output", what+" draft must be a UTF-8 JSON object")
+	}
+	return json.RawMessage(trimmed), nil
 }
 
 // ingestMeta is what an ingest completion persists on the production and its

@@ -1,0 +1,105 @@
+import json
+import uuid
+
+import pytest
+
+from karaoke_worker.domain import validate_score
+from karaoke_worker.score import builder
+from karaoke_worker.score.midi import midi_bytes_to_score
+
+SEED = "ab" * 32
+
+
+def n(pitch, start, dur, vel=80):
+    return {"pitch": pitch, "start_ms": start, "duration_ms": dur, "velocity": vel}
+
+
+def drafts(other_program=0, **notes):
+    return {
+        "bass": notes.get("bass", [n(40, 0, 500), n(43, 500, 500)]),
+        "other": notes.get("other", [n(60, 0, 1000, 70)]),
+        "vocals": notes.get("vocals", [n(72, 100, 400, 90)]),
+        "drums": notes.get("drums", [n(36, 0, 80, 127), n(36, 500, 80, 60)]),
+    }
+
+
+def build(**kw):
+    args = dict(seed=SEED, duration_ms=2000, tempo_bpm=123.457, stem_notes=drafts(), other_program=0)
+    args.update(kw)
+    return builder.build_score(**args)
+
+
+def test_builds_valid_score_v1_with_fixed_track_layout():
+    score, warnings = build()
+    validate_score(score)
+    assert (score["schema_version"], score["duration_ms"], score["ppq"]) == (1, 2000, 480)
+    assert score["tempos"] == [{"time_ms": 0, "bpm": 123.457}]
+    tracks = {t["name"]: t for t in score["tracks"]}
+    assert [t["name"] for t in score["tracks"]] == ["Bass", "Other", "Drums", "Vocal melody (reference)"]
+    bass, other, drums, vocals = (tracks[k] for k in ("Bass", "Other", "Drums", "Vocal melody (reference)"))
+    assert (bass["kind"], bass["program"], bass["muted"]) == ("pitched", 33, False)
+    assert (other["program"], other["muted"]) == (0, False)
+    assert (drums["kind"], drums["channel"], drums["muted"]) == ("drums", 9, False)
+    assert vocals["muted"] is True and vocals["kind"] == "pitched" and vocals["notes"][0]["pitch"] == 72
+    assert len({t["channel"] for t in score["tracks"]}) == 4
+    assert warnings == []
+
+
+def test_other_program_is_configurable():
+    score, _ = build(other_program=48)
+    assert score["tracks"][1]["program"] == 48
+
+
+def test_ids_are_deterministic_uuid5_of_seed_and_stable_index():
+    a, _ = build()
+    b, _ = build()
+    assert a == b
+    c, _ = build(seed="cd" * 32)
+    ids = lambda s: [t["id"] for t in s["tracks"]] + [x["id"] for t in s["tracks"] for x in t["notes"]]
+    assert set(ids(a)).isdisjoint(ids(c))
+    for i in ids(a):
+        assert uuid.UUID(i).version == 5 and i == i.lower()
+    assert a["tracks"][0]["id"] == builder.track_id(SEED, "bass")
+    assert a["tracks"][0]["notes"][1]["id"] == builder.note_id(SEED, "bass", 1)
+
+
+def test_notes_are_sorted_before_ids_are_assigned():
+    shuffled, _ = build(stem_notes=drafts(bass=[n(43, 500, 500), n(40, 0, 500)]))
+    ordered, _ = build()
+    assert shuffled == ordered
+
+
+def test_empty_stems_keep_valid_empty_tracks_with_warning():
+    score, warnings = build(stem_notes=drafts(bass=[], drums=[], other=[], vocals=[]))
+    validate_score(score)
+    assert len(score["tracks"]) == 4 and all(t["notes"] == [] for t in score["tracks"])
+    assert [w["code"] for w in warnings] == ["notes_empty"] * 4
+
+
+def test_invalid_input_is_rejected_by_domain_validation():
+    with pytest.raises(ValueError):
+        build(stem_notes=drafts(bass=[n(40, 1900, 500)]))
+    with pytest.raises(ValueError):
+        build(tempo_bpm=500.0)
+    with pytest.raises(ValueError):
+        build(other_program=128)
+
+
+def test_write_exports_creates_json_midi_and_musicxml(tmp_path):
+    score, _ = build()
+    paths = builder.write_exports(score, tmp_path)
+    assert {k: p.name for k, p in paths.items()} == {"score": "score.json", "midi": "score.mid", "musicxml": "score.musicxml"}
+    raw = paths["score"].read_bytes()
+    assert json.loads(raw.decode("utf-8")) == score
+    back = midi_bytes_to_score(paths["midi"].read_bytes(), duration_ms=2000)
+    assert sum(len(t["notes"]) for t in back["tracks"]) == 2 + 1 + 2  # muted vocals not in MIDI
+    assert paths["musicxml"].read_bytes().startswith(b"<?xml")
+    again = builder.write_exports(score, tmp_path / "again")
+    assert all(paths[k].read_bytes() == again[k].read_bytes() for k in paths)
+
+
+def test_json_export_rejects_nan(tmp_path):
+    score, _ = build()
+    score["tempos"][0]["bpm"] = float("nan")
+    with pytest.raises(ValueError):
+        builder.write_exports(score, tmp_path)

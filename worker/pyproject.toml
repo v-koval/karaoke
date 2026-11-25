@@ -18,6 +18,14 @@ media = [
   # Basic Pitch needs TensorFlow (tensorflow-io-gcs-filesystem has Linux wheels
   # only), so it is installed in the Linux worker image, not on native Windows.
   "basic-pitch>=0.3,<1; sys_platform == 'linux'",
+  # basic-pitch pins TensorFlow 2.14 on Python 3.11, whose binary extensions
+  # are built against NumPy 1.x and fail to import under NumPy 2, so Linux
+  # pins NumPy 1.26; other platforms (no Basic Pitch) keep NumPy 2.
+  "numpy>=1.26,<2; sys_platform == 'linux'",
+  "numpy>=2,<3; sys_platform != 'linux'",
+  # Basic Pitch imports resampy 0.4, which needs pkg_resources (removed from
+  # setuptools 81+).
+  "setuptools>=70,<81; sys_platform == 'linux'",
   "librosa>=0.11,<1",
   "pretty-midi>=0.2,<1",
 ]
