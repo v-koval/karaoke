@@ -244,7 +244,7 @@ describe('RevisionProvider autosave', () => {
     expect(result.current.auth.state.status).toBe('anonymous')
   })
 
-  it('cancels pending autosave and aborts requests on unmount', async () => {
+  it('lets an in-flight save settle after unmount and drops only unsent edits', async () => {
     const first = deferred()
     const { result, fetchMock, unmount } = await loaded(baseRoutes({ [POST1]: () => first.promise }))
     act(() => result.current.dispatch(velocity(10)))
@@ -253,10 +253,102 @@ describe('RevisionProvider autosave', () => {
     act(() => result.current.dispatch(velocity(11)))
     const errors = vi.spyOn(console, 'error')
     unmount()
-    expect(init.signal?.aborted).toBe(true)
-    first.reject(new DOMException('aborted', 'AbortError'))
+    expect(init.signal?.aborted).not.toBe(true)
+    first.resolve(created())
     await settle(2000)
+    // The pending (unsent) edit was discarded with the editor: the navigation
+    // blocker is what guarantees it was saved or explicitly discarded first.
     expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(1)
+    expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV2}/children`)).toHaveLength(0)
     expect(errors).not.toHaveBeenCalled()
+  })
+})
+
+describe('RevisionProvider saveNow', () => {
+  it('resolves at once when nothing is unsaved', async () => {
+    const { result, fetchMock } = await loaded()
+    await act(async () => {
+      await result.current.saveNow()
+    })
+    expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(0)
+  })
+
+  it('saves pending edits immediately without waiting for the debounce', async () => {
+    const { result, fetchMock } = await loaded(baseRoutes({ [POST1]: () => created() }))
+    act(() => result.current.dispatch(velocity(10)))
+    let done = false
+    act(() => {
+      void result.current.saveNow().then(() => {
+        done = true
+      })
+    })
+    await settle()
+    expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(1)
+    expect(done).toBe(true)
+    expect(result.current.dirty).toBe(false)
+  })
+
+  it('waits for edits made during an in-flight save to be saved too', async () => {
+    const first = deferred()
+    const second = deferred()
+    const { result, fetchMock } = await loaded(baseRoutes({ [POST1]: () => first.promise, [POST2]: () => second.promise }))
+    act(() => result.current.dispatch(velocity(10)))
+    await settle(500)
+    act(() => result.current.dispatch(velocity(20)))
+    let done = false
+    act(() => {
+      void result.current.saveNow().then(() => {
+        done = true
+      })
+    })
+    first.resolve(created())
+    await settle()
+    expect(done).toBe(false)
+    const posts = callsTo(fetchMock, 'POST', `/v1/revisions/${REV2}/children`)
+    expect(posts).toHaveLength(1)
+    expect(body(posts[0]).score.tracks[0].notes[0].velocity).toBe(20)
+    second.resolve(created({ id: REV3, number: 3, version: 3 }))
+    await settle()
+    expect(done).toBe(true)
+  })
+
+  it.each([
+    ['conflict', { status: 409, body: { code: 'version_conflict', message: 'x', current_revision_id: REV1, current_version: 2 } }],
+    ['invalid', { status: 422, body: { code: 'validation_failed', message: 'x', fields: [] } }],
+    ['error', { status: 500, body: { code: 'internal_error', message: 'x' } }],
+  ] as const)('rejects on %s instead of pretending to save', async (state, reply) => {
+    const { result } = await loaded(baseRoutes({ [POST1]: reply }))
+    act(() => result.current.dispatch(velocity(10)))
+    let failure: unknown
+    act(() => {
+      result.current.saveNow().catch((e: unknown) => {
+        failure = e
+      })
+    })
+    await settle()
+    expect(failure).toBeInstanceOf(Error)
+    expect(result.current.save.state).toBe(state)
+    expect(result.current.dirty).toBe(true)
+  })
+
+  it('rejects offline and when already in conflict', async () => {
+    const { result } = await loaded(baseRoutes({
+      [POST1]: [() => Promise.reject(new TypeError('offline')), { status: 409, body: { code: 'version_conflict', message: 'x', current_revision_id: REV1, current_version: 2 } }],
+    }))
+    act(() => result.current.dispatch(velocity(10)))
+    const failures: unknown[] = []
+    act(() => {
+      result.current.saveNow().catch((e: unknown) => failures.push(e))
+    })
+    await settle()
+    expect(result.current.save.state).toBe('offline')
+    act(() => result.current.retry())
+    await settle()
+    expect(result.current.save.state).toBe('conflict')
+    act(() => {
+      result.current.saveNow().catch((e: unknown) => failures.push(e))
+    })
+    await settle()
+    expect(failures.map((f) => (f as { state: string }).state)).toEqual(['offline', 'conflict'])
   })
 })

@@ -50,12 +50,25 @@ export interface RevisionContextValue {
   /** True while local edits are not yet stored in a revision. */
   dirty: boolean
   dispatch(action: ScoreAction): void
+  /**
+   * Saves every local edit now, including edits made while a save is in
+   * flight, and resolves once all are stored. Rejects with SaveFailedError
+   * (conflict, offline, invalid, error) instead of pretending to succeed.
+   */
+  saveNow(): Promise<void>
   /** Saves now after an offline/error/invalid state; does nothing on conflict. */
   retry(): void
   /** Discards local edits and loads the production's current revision; rejects if that fails. */
   reloadFromServer(): Promise<void>
   /** Downloads the local documents as a UTF-8 JSON file. */
   downloadLocalCopy(): void
+}
+
+export class SaveFailedError extends Error {
+  constructor(public state: SaveState) {
+    super(`save failed: ${state}`)
+    this.name = 'SaveFailedError'
+  }
 }
 
 export const AUTOSAVE_DELAY_MS = 500
@@ -104,7 +117,17 @@ export function RevisionProvider({
     inFlight: null as AbortController | null,
     timer: null as ReturnType<typeof setTimeout> | null,
     conflict: false,
+    /** saveNow() callers waiting for every edit to be stored. */
+    waiters: [] as { resolve(): void; reject(err: Error): void }[],
   })
+
+  const settleWaiters = (failure?: SaveState) => {
+    const waiters = m.current.waiters.splice(0)
+    for (const w of waiters) {
+      if (failure) w.reject(new SaveFailedError(failure))
+      else w.resolve()
+    }
+  }
 
   const clearTimer = () => {
     if (m.current.timer !== null) clearTimeout(m.current.timer)
@@ -152,6 +175,7 @@ export function RevisionProvider({
     const local = validateScore(score)
     if (local.length > 0) {
       setSave({ state: 'invalid', fieldErrors: local })
+      settleWaiters('invalid')
       return
     }
     const seq = s.editSeq
@@ -172,16 +196,21 @@ export function RevisionProvider({
         setRevision(s.revision)
         if (s.editSeq !== s.savedSeq) {
           setSave({ state: 'pending', fieldErrors: [] })
-          schedule()
+          // Someone is waiting (save and exit): save the rest right away.
+          if (s.waiters.length > 0) flushRef.current()
+          else schedule()
         } else {
           setSave(SAVED)
           setDirty(false)
+          settleWaiters()
         }
       },
       (err: unknown) => {
         if (s.disposed || s.inFlight !== ctrl || isAbort(err)) return
         s.inFlight = null
+        let failure: SaveState
         if (err instanceof ApiError && err.status === 409) {
+          failure = 'conflict'
           s.conflict = true
           const d = err.details
           setSave({
@@ -193,13 +222,17 @@ export function RevisionProvider({
             },
           })
         } else if (err instanceof ApiError && err.status === 0) {
+          failure = 'offline'
           setSave({ state: 'offline', fieldErrors: [] })
         } else if (err instanceof ApiError && err.status === 422) {
+          failure = 'invalid'
           setSave({ state: 'invalid', fieldErrors: asFieldErrors(err.fields) })
         } else {
+          failure = 'error'
           if (err instanceof ApiError && err.status === 401) expireRef.current?.()
           setSave({ state: 'error', fieldErrors: [] })
         }
+        settleWaiters(failure)
       },
     )
   }
@@ -228,10 +261,11 @@ export function RevisionProvider({
     return () => {
       ctrl.abort()
       s.disposed = true
+      // Unsent edits go with the editor (the navigation blocker makes sure
+      // they were saved or explicitly discarded). An in-flight save is not
+      // aborted: it settles on the server; its result is simply ignored.
       if (s.timer !== null) clearTimeout(s.timer)
       s.timer = null
-      s.inFlight?.abort()
-      s.inFlight = null
     }
   }, [productionId, applyLoaded])
 
@@ -251,6 +285,18 @@ export function RevisionProvider({
     },
     [schedule],
   )
+
+  const saveNow = useCallback((): Promise<void> => {
+    const s = m.current
+    if (s.conflict) return Promise.reject(new SaveFailedError('conflict'))
+    if (!s.history || s.editSeq === s.savedSeq) return Promise.resolve()
+    const done = new Promise<void>((resolve, reject) => s.waiters.push({ resolve, reject }))
+    if (!s.inFlight) {
+      clearTimer()
+      flushRef.current()
+    }
+    return done
+  }, [])
 
   const retry = useCallback(() => {
     const s = m.current
@@ -326,11 +372,12 @@ export function RevisionProvider({
       save,
       dirty,
       dispatch,
+      saveNow,
       retry,
       reloadFromServer,
       downloadLocalCopy,
     }),
-    [productionId, load, revision, history, lyrics, visualizer, save, dirty, dispatch, retry, reloadFromServer, downloadLocalCopy],
+    [productionId, load, revision, history, lyrics, visualizer, save, dirty, dispatch, saveNow, retry, reloadFromServer, downloadLocalCopy],
   )
   return <RevisionContext.Provider value={value}>{children}</RevisionContext.Provider>
 }

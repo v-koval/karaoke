@@ -1,5 +1,5 @@
-import { fireEvent, render, screen, within } from '@testing-library/react'
-import { MemoryRouter, Route, Routes } from 'react-router-dom'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
+import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { settle } from '../test/settle'
 import { callsTo, json, stubFetch, type RouteReply } from '../test/fetchRoutes'
@@ -33,15 +33,25 @@ function stubViewport(width: number) {
   })
 }
 
+// useBlocker needs a data router, like the app's createBrowserRouter.
+function renderEditor() {
+  const router = createMemoryRouter(
+    [
+      { path: '/productions', element: <p>Список постановок</p> },
+      { path: '/productions/:id', element: <p>Карточка постановки</p> },
+      { path: '/productions/:id/editor', element: <EditorPage /> },
+    ],
+    { initialEntries: [`/productions/${PRODUCTION}/editor`] },
+  )
+  render(<RouterProvider router={router} />)
+  return router
+}
+
+let router: ReturnType<typeof renderEditor>
+
 async function open(extra: Record<string, RouteReply | RouteReply[]> = {}) {
   const fetchMock = stubFetch(routes(extra))
-  render(
-    <MemoryRouter initialEntries={[`/productions/${PRODUCTION}/editor`]}>
-      <Routes>
-        <Route path="/productions/:id/editor" element={<EditorPage />} />
-      </Routes>
-    </MemoryRouter>,
-  )
+  router = renderEditor()
   await settle()
   return fetchMock
 }
@@ -73,13 +83,7 @@ afterEach(() => {
 describe('EditorPage states', () => {
   it('shows loading, then the revision and saved status', async () => {
     stubFetch(routes())
-    render(
-      <MemoryRouter initialEntries={[`/productions/${PRODUCTION}/editor`]}>
-        <Routes>
-          <Route path="/productions/:id/editor" element={<EditorPage />} />
-        </Routes>
-      </MemoryRouter>,
-    )
+    renderEditor()
     expect(screen.getByText('Загрузка редактора…')).toBeInTheDocument()
     await settle()
     expect(screen.getByRole('heading', { name: /Калинка/ })).toBeInTheDocument()
@@ -295,5 +299,147 @@ describe('EditorPage save problems', () => {
     fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
     await settle(500)
     expect(screen.getByRole('alert')).toHaveTextContent('$.tracks[0].name: bad name')
+  })
+})
+
+
+function deferred() {
+  let resolve!: (r: Response) => void
+  const promise = new Promise<Response>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+const backLink = () => screen.getByRole('link', { name: /К постановке/ })
+const dialog = () => screen.getByRole('dialog', { name: 'Есть несохранённые изменения' })
+const at = () => router.state.location.pathname
+
+describe('EditorPage navigation protection', () => {
+  it('navigates normally when everything is saved', async () => {
+    await open()
+    fireEvent.click(backLink())
+    await settle()
+    expect(at()).toBe(`/productions/${PRODUCTION}`)
+    expect(screen.getByText('Карточка постановки')).toBeInTheDocument()
+  })
+
+  it('blocks a link while edits are unsaved and lets the user stay', async () => {
+    const fetchMock = await open()
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    fireEvent.click(backLink())
+    await settle()
+    expect(dialog()).toBeInTheDocument()
+    expect(at()).toBe(`/productions/${PRODUCTION}/editor`)
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Остаться' }))
+    await settle()
+    expect(screen.queryByRole('dialog')).toBeNull()
+    expect(screen.getByLabelText('Инструмент (GM)')).toHaveValue('34')
+    await settle(500)
+    expect(callsTo(fetchMock, 'POST', POST_PATH)).toHaveLength(1)
+  })
+
+  it('blocks programmatic navigation too', async () => {
+    await open()
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    await act(async () => {
+      await router.navigate('/productions')
+    })
+    expect(dialog()).toBeInTheDocument()
+    expect(at()).toBe(`/productions/${PRODUCTION}/editor`)
+  })
+
+  it('saves and then leaves', async () => {
+    const fetchMock = await open()
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    fireEvent.click(backLink())
+    await settle()
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Сохранить и выйти' }))
+    await settle()
+    expect(posted(fetchMock).score.tracks[0].program).toBe(34)
+    expect(at()).toBe(`/productions/${PRODUCTION}`)
+  })
+
+  it('waits for the in-flight save and the edits made during it before leaving', async () => {
+    const first = deferred()
+    const second = deferred()
+    const fetchMock = await open({
+      [POST1]: () => first.promise,
+      [`POST /v1/revisions/${REV2}/children`]: () => second.promise,
+    })
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    await settle(500)
+    expect(screen.getByRole('status')).toHaveTextContent('Сохранение…')
+    commit('Панорама (0–127)', '20')
+    fireEvent.click(backLink())
+    await settle()
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Сохранить и выйти' }))
+    await settle()
+    expect(at()).toBe(`/productions/${PRODUCTION}/editor`)
+    first.resolve(json(201, makeRevision({ id: REV2, number: 2, version: 2 })))
+    await settle()
+    expect(at()).toBe(`/productions/${PRODUCTION}/editor`)
+    const later = callsTo(fetchMock, 'POST', `/v1/revisions/${REV2}/children`)
+    expect(later).toHaveLength(1)
+    expect(JSON.parse(String((later[0][1] as RequestInit).body)).score.tracks[0]).toMatchObject({ program: 34, pan: 20 })
+    second.resolve(json(201, makeRevision({ id: REV3, number: 3, version: 3 })))
+    await settle()
+    expect(at()).toBe(`/productions/${PRODUCTION}`)
+  })
+
+  it('does not leave when save and exit fails', async () => {
+    await open({ [POST1]: () => Promise.reject(new TypeError('offline')) })
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    fireEvent.click(backLink())
+    await settle()
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Сохранить и выйти' }))
+    await settle()
+    expect(at()).toBe(`/productions/${PRODUCTION}/editor`)
+    expect(dialog()).toHaveTextContent('Не удалось сохранить')
+    expect(within(dialog()).queryByRole('button', { name: 'Сохранить и выйти' })).toBeNull()
+    expect(within(dialog()).getByRole('button', { name: 'Скачать локальную копию и выйти' })).toBeInTheDocument()
+  })
+
+  it.each([
+    ['conflict', { status: 409, body: { code: 'version_conflict', message: 'x', current_revision_id: REV3, current_version: 5 } }],
+    ['offline', () => Promise.reject(new TypeError('offline'))],
+    ['invalid', { status: 422, body: { code: 'validation_failed', message: 'x', fields: [] } }],
+    ['error', { status: 500, body: { code: 'internal_error', message: 'x' } }],
+  ] as const)('offers download and exit for %s local-only work', async (_state, reply) => {
+    await open({ [POST1]: reply as RouteReply })
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    await settle(500)
+    fireEvent.click(backLink())
+    await settle()
+    expect(within(dialog()).queryByRole('button', { name: 'Сохранить и выйти' })).toBeNull()
+    const blobs: Blob[] = []
+    vi.spyOn(URL, 'createObjectURL').mockImplementation((b) => {
+      blobs.push(b as Blob)
+      return 'blob:x'
+    })
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {})
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Скачать локальную копию и выйти' }))
+    await settle()
+    expect(JSON.parse(await blobs[0].text()).score.tracks[0].program).toBe(34)
+    expect(at()).toBe(`/productions/${PRODUCTION}`)
+  })
+
+  it('leaves without saving only when explicitly chosen, without aborting the in-flight save', async () => {
+    const first = deferred()
+    const fetchMock = await open({ [POST1]: () => first.promise })
+    fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
+    await settle(500)
+    commit('Панорама (0–127)', '20')
+    fireEvent.click(backLink())
+    await settle()
+    fireEvent.click(within(dialog()).getByRole('button', { name: 'Выйти без сохранения' }))
+    await settle()
+    expect(at()).toBe(`/productions/${PRODUCTION}`)
+    const init = callsTo(fetchMock, 'POST', POST_PATH)[0][1] as RequestInit
+    expect(init.signal?.aborted).not.toBe(true)
+    first.resolve(json(201, makeRevision({ id: REV2, number: 2, version: 2 })))
+    await settle(2000)
+    expect(fetchMock.mock.calls.filter((c) => (c[1] as RequestInit | undefined)?.method === 'POST')).toHaveLength(1)
   })
 })

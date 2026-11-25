@@ -249,3 +249,33 @@
 .tempo-add .field-error {
   grid-column: 1 / -1;
 }
+
+.leave-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 10;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.leave-dialog {
+  width: min(100%, 32rem);
+  box-sizing: border-box;
+}
+
+.leave-dialog h2 {
+  margin-top: 0;
+  font-size: 1.125rem;
+}
+
+.leave-dialog .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.leave-dialog .danger {
+  border-color: var(--danger);
+}

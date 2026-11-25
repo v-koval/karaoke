@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type KeyboardEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { getProduction, type Production } from '../api/productions'
+import { LeaveGuard } from './LeaveGuard'
 import { NoteInspector } from './NoteInspector'
 import { PianoRoll } from './PianoRoll'
 import { RevisionProvider, useRevision, type SaveStatus } from './RevisionProvider'
@@ -15,6 +16,7 @@ export function EditorPage() {
   const { id = '' } = useParams()
   return (
     <RevisionProvider key={id} productionId={id}>
+      <LeaveGuard />
       <EditorBody productionId={id} />
     </RevisionProvider>
   )
@@ -52,7 +54,8 @@ function EditorBody({ productionId }: { productionId: string }) {
     return () => ctrl.abort()
   }, [productionId])
 
-  // Warn before leaving with unsaved edits.
+  // Full-page exits (reload, closing the tab) get the browser's prompt;
+  // in-app navigation is held by LeaveGuard.
   useEffect(() => {
     if (!rev.dirty) return
     const onBeforeUnload = (ev: BeforeUnloadEvent) => ev.preventDefault()

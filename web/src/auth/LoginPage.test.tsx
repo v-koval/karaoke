@@ -1,21 +1,14 @@
 import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { MemoryRouter } from 'react-router-dom'
+import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
-import { AppRoutes } from '../App'
-import { AuthProvider } from './AuthProvider'
+import { routes } from '../App'
 import { callsTo, stubFetch } from '../test/fetchRoutes'
 
 const admin = { id: 'u1', email: 'admin@example.com', role: 'admin' }
 
 function renderApp(path = '/login') {
-  return render(
-    <MemoryRouter initialEntries={[path]}>
-      <AuthProvider>
-        <AppRoutes />
-      </AuthProvider>
-    </MemoryRouter>,
-  )
+  return render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [path] })} />)
 }
 
 async function fillAndSubmit(email: string, password: string) {

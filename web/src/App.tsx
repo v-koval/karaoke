@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes } from 'react-router-dom'
+import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, type RouteObject } from 'react-router-dom'
 import { AuthProvider, useAuth } from './auth/AuthProvider'
 import { LoginPage } from './auth/LoginPage'
 import { RequireStaff } from './auth/RequireStaff'
@@ -56,34 +56,40 @@ function Shell() {
   )
 }
 
-export function AppRoutes() {
-  return (
-    <Routes>
-      <Route path="/login" element={<LoginPage />} />
-      <Route
-        element={
+/**
+ * The app's route tree. A data router (createBrowserRouter in the app,
+ * createMemoryRouter in tests) is required: the editor blocks navigation
+ * with useBlocker while it holds unsaved work.
+ */
+export const routes: RouteObject[] = [
+  {
+    element: (
+      <AuthProvider>
+        <Outlet />
+      </AuthProvider>
+    ),
+    children: [
+      { path: '/login', element: <LoginPage /> },
+      {
+        element: (
           <RequireStaff>
             <Shell />
           </RequireStaff>
-        }
-      >
-        <Route path="/productions" element={<ProductionsPage />} />
-        <Route path="/productions/new" element={<UploadPage />} />
-        <Route path="/productions/:id" element={<ProductionPage />} />
-        <Route path="/productions/:id/editor" element={<EditorPage />} />
-      </Route>
-      <Route path="/" element={<Navigate to="/productions" replace />} />
-      <Route path="*" element={<p className="page">Страница не найдена.</p>} />
-    </Routes>
-  )
-}
+        ),
+        children: [
+          { path: '/productions', element: <ProductionsPage /> },
+          { path: '/productions/new', element: <UploadPage /> },
+          { path: '/productions/:id', element: <ProductionPage /> },
+          { path: '/productions/:id/editor', element: <EditorPage /> },
+        ],
+      },
+      { path: '/', element: <Navigate to="/productions" replace /> },
+      { path: '*', element: <p className="page">Страница не найдена.</p> },
+    ],
+  },
+]
 
 export function App() {
-  return (
-    <BrowserRouter>
-      <AuthProvider>
-        <AppRoutes />
-      </AuthProvider>
-    </BrowserRouter>
-  )
+  const [router] = useState(() => createBrowserRouter(routes))
+  return <RouterProvider router={router} />
 }
