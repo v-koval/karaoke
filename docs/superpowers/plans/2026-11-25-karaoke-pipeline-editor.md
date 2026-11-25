@@ -635,7 +635,7 @@ def validate_lyrics(lyrics: dict) -> None:
 - [ ] **Step 5: Verify and commit**
 
 Run: `uv run --locked --directory worker pytest tests/test_domain.py -q`
-Expected: 3 passed.
+Expected: 57 passed.
 
 Run:
 
