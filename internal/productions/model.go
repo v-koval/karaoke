@@ -1,4 +1,4 @@
-// Package productions manages production metadata and direct-to-S3 source uploads.
+// Package productions manages production metadata, direct-to-S3 source uploads and cover images.
 package productions
 
 import (
@@ -97,6 +97,9 @@ type API interface {
 	CompleteUpload(ctx context.Context, actor auth.User, id, key string) (CompleteResult, error)
 	DeleteSource(ctx context.Context, actor auth.User, id string) (DeleteResult, error)
 	SourceURL(ctx context.Context, actor auth.User, id string) (SignedURL, error)
+	RequestCoverUpload(ctx context.Context, actor auth.User, id string, in CoverUploadRequest) (UploadTicket, error)
+	CompleteCoverUpload(ctx context.Context, actor auth.User, id, key string) (CoverResult, error)
+	ListCovers(ctx context.Context, actor auth.User, id string) ([]ListedCover, error)
 }
 
 // Kind classifies service errors for HTTP mapping.

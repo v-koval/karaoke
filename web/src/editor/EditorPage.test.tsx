@@ -88,7 +88,7 @@ describe('EditorPage states', () => {
     await settle()
     expect(screen.getByRole('heading', { name: /Калинка/ })).toBeInTheDocument()
     expect(screen.getByText('Ревизия 1 · версия 1')).toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('Сохранено')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Сохранено')
     expect(screen.getByRole('link', { name: /К постановке/ })).toHaveAttribute('href', `/productions/${PRODUCTION}`)
   })
 
@@ -108,7 +108,7 @@ describe('EditorPage states', () => {
     expect(screen.queryByRole('application')).toBeNull()
     expect(screen.queryByLabelText('Инструмент (GM)')).toBeNull()
     expect(screen.getByText(/Пианоролл доступен на экранах шириной от 768 px/)).toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('Сохранено')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Сохранено')
   })
 })
 
@@ -116,14 +116,14 @@ describe('EditorPage editing', () => {
   it('changes the GM program and autosaves the whole revision', async () => {
     const fetchMock = await open()
     fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
-    expect(screen.getByRole('status')).toHaveTextContent('Есть несохранённые изменения')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Есть несохранённые изменения')
     await settle(500)
     const body = posted(fetchMock)
     expect(body.base_version).toBe(1)
     expect(body.score.tracks[0].program).toBe(34)
     expect(body.lyrics).toEqual(makeRevision().lyrics)
     expect(screen.getByText('Ревизия 2 · версия 2')).toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent('Сохранено')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Сохранено')
   })
 
   it('edits the selected note from the keyboard only', async () => {
@@ -285,11 +285,11 @@ describe('EditorPage save problems', () => {
     })
     fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
     await settle(500)
-    expect(screen.getByRole('status')).toHaveTextContent('Нет связи')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Нет связи')
     fireEvent.click(screen.getByRole('button', { name: 'Повторить сохранение' }))
     await settle()
     expect(callsTo(fetchMock, 'POST', POST_PATH)).toHaveLength(2)
-    expect(screen.getByRole('status')).toHaveTextContent('Сохранено')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Сохранено')
   })
 
   it('lists server validation errors', async () => {
@@ -369,7 +369,7 @@ describe('EditorPage navigation protection', () => {
     })
     fireEvent.change(screen.getByLabelText('Инструмент (GM)'), { target: { value: '34' } })
     await settle(500)
-    expect(screen.getByRole('status')).toHaveTextContent('Сохранение…')
+    expect(screen.getByRole('status', { name: 'Состояние сохранения' })).toHaveTextContent('Сохранение…')
     commit('Панорама (0–127)', '20')
     fireEvent.click(backLink())
     await settle()

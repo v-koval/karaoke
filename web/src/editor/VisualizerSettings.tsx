@@ -1,0 +1,215 @@
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent } from 'react'
+import { ApiError, isAbort } from '../api/client'
+import {
+  completeCoverUpload,
+  COVER_TYPES,
+  listCovers,
+  MAX_COVER_BYTES,
+  putSource,
+  requestCoverUpload,
+  type ListedCover,
+} from '../api/productions'
+import { TextField } from './fields'
+import { COLOR_RE, validateVisualizer } from './lyricsReducer'
+import type { Visualizer } from './types'
+
+export interface VisualizerSettingsProps {
+  productionId: string
+  /** Shown in the preview card. */
+  title: string
+  visualizer: Visualizer
+  onChange(next: Visualizer): void
+}
+
+const COVER_ERRORS: Record<string, string> = {
+  invalid_image: 'Файл не является корректным изображением JPEG или PNG',
+  image_too_large: 'Изображение слишком большое (не больше 8000×8000 пикселей)',
+  content_type_mismatch: 'Тип файла не совпадает с заявленным',
+  size_mismatch: 'Размер загруженного файла не совпадает с заявленным',
+  object_changed: 'Файл изменился во время проверки — загрузите его ещё раз',
+  object_missing: 'Загруженный файл не найден — загрузите его ещё раз',
+  too_large: 'Обложка должна быть не больше 10 МБ',
+}
+
+function coverError(err: unknown): string {
+  if (err instanceof ApiError) {
+    if (err.status === 0) return 'Нет связи с сервером — попробуйте ещё раз'
+    if (err.status === 401) return 'Сессия истекла — войдите снова'
+    return COVER_ERRORS[err.code] ?? err.message
+  }
+  return 'Не удалось загрузить обложку'
+}
+
+const mimeName = (mime: string) => (mime === 'image/png' ? 'PNG' : 'JPEG')
+
+function withoutCover(v: Visualizer): Visualizer {
+  const next = { ...v }
+  delete next.cover_asset
+  return next
+}
+
+/**
+ * Package appearance stored in the revision's visualizer document (autosaved
+ * with the revision): theme, exact #RRGGBB colours, wave visibility and an
+ * optional cover asset uploaded through a server-issued ticket. Without a
+ * cover the renderer generates the default one.
+ */
+export function VisualizerSettings({ productionId, title, visualizer, onChange }: VisualizerSettingsProps) {
+  const fileId = useId()
+  const latest = useRef(visualizer)
+  latest.current = visualizer
+  const [covers, setCovers] = useState<ListedCover[] | null>(null)
+  const [listError, setListError] = useState(false)
+  const [upload, setUpload] = useState<{ state: 'idle' | 'uploading'; percent: number; error: string | null }>({ state: 'idle', percent: 0, error: null })
+  const uploadCtrl = useRef<AbortController | null>(null)
+
+  const loadCovers = useCallback(async (signal?: AbortSignal) => {
+    try {
+      const items = await listCovers(productionId, signal)
+      setCovers(items)
+      setListError(false)
+    } catch (err) {
+      if (!isAbort(err)) setListError(true)
+    }
+  }, [productionId])
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    void loadCovers(ctrl.signal)
+    return () => {
+      ctrl.abort()
+      uploadCtrl.current?.abort()
+    }
+  }, [loadCovers])
+
+  const set = (patch: Partial<Visualizer>) => onChange({ ...latest.current, ...patch })
+  const errors = validateVisualizer(visualizer)
+
+  const onFile = async (ev: ChangeEvent<HTMLInputElement>) => {
+    const file = ev.target.files?.[0]
+    ev.target.value = ''
+    if (!file) return
+    if (!(COVER_TYPES as readonly string[]).includes(file.type)) {
+      setUpload({ state: 'idle', percent: 0, error: 'Нужен файл JPEG или PNG' })
+      return
+    }
+    if (file.size <= 0 || file.size > MAX_COVER_BYTES) {
+      setUpload({ state: 'idle', percent: 0, error: 'Обложка должна быть не больше 10 МБ' })
+      return
+    }
+    uploadCtrl.current?.abort()
+    const ctrl = new AbortController()
+    uploadCtrl.current = ctrl
+    setUpload({ state: 'uploading', percent: 0, error: null })
+    try {
+      const ticket = await requestCoverUpload(productionId, { content_type: file.type, size: file.size }, ctrl.signal)
+      await putSource(ticket, file, { signal: ctrl.signal, onProgress: (percent) => setUpload((u) => ({ ...u, percent })) })
+      const res = await completeCoverUpload(productionId, ticket.key, ctrl.signal)
+      await loadCovers(ctrl.signal)
+      setUpload({ state: 'idle', percent: 100, error: null })
+      onChange({ ...latest.current, cover_asset: res.cover.id })
+    } catch (err) {
+      if (isAbort(err)) return
+      setUpload({ state: 'idle', percent: 0, error: coverError(err) })
+    }
+  }
+
+  const selected = visualizer.cover_asset
+  const selectedCover = covers?.find((c) => c.id === selected)
+  return (
+    <div className="visualizer-settings">
+      <fieldset className="theme-choice">
+        <legend>Тема</legend>
+        {(['dark', 'light'] as const).map((theme) => (
+          <label key={theme} className="inline-field">
+            <input type="radio" name={`theme-${fileId}`} checked={visualizer.theme === theme} onChange={() => set({ theme })} />
+            {theme === 'dark' ? 'Тёмная' : 'Светлая'}
+          </label>
+        ))}
+      </fieldset>
+      <div className="color-fields">
+        <ColorField label="Цвет фона" value={visualizer.background} onCommit={(background) => set({ background })} />
+        <ColorField label="Цвет текста" value={visualizer.foreground} onCommit={(foreground) => set({ foreground })} />
+      </div>
+      <label className="inline-field">
+        <input type="checkbox" checked={visualizer.show_wave} onChange={(e) => set({ show_wave: e.target.checked })} />
+        Показывать волну
+      </label>
+
+      <fieldset className="cover-choice">
+        <legend>Обложка</legend>
+        <label className="inline-field">
+          <input type="radio" name={`cover-${fileId}`} checked={!selected} onChange={() => onChange(withoutCover(latest.current))} />
+          Сгенерированная обложка (по умолчанию)
+        </label>
+        {covers?.map((c, i) => (
+          <label key={c.id} className="inline-field">
+            <input type="radio" name={`cover-${fileId}`} checked={selected === c.id} onChange={() => set({ cover_asset: c.id })} />
+            Обложка {i + 1} · {mimeName(c.mime)} · {c.width}×{c.height}
+          </label>
+        ))}
+        {selected && covers && !selectedCover && (
+          <p className="muted">Выбрана обложка {selected}, недоступная для предпросмотра.</p>
+        )}
+        {listError && <p className="field-error">Не удалось загрузить список обложек.</p>}
+        <div className="field">
+          <label htmlFor={fileId}>Загрузить обложку (JPEG или PNG, до 10 МБ)</label>
+          <input id={fileId} type="file" accept="image/jpeg,image/png" onChange={(e) => void onFile(e)} disabled={upload.state === 'uploading'} />
+        </div>
+        {upload.state === 'uploading' && (
+          <p role="status">
+            Загрузка обложки… {upload.percent}%
+          </p>
+        )}
+        {upload.error && (
+          <p className="field-error" role="alert">
+            {upload.error}
+          </p>
+        )}
+      </fieldset>
+
+      <div
+        className={`visualizer-preview theme-${visualizer.theme}`}
+        role="img"
+        aria-label={`Предпросмотр оформления: ${title}`}
+        style={COLOR_RE.test(visualizer.background) && COLOR_RE.test(visualizer.foreground) ? { background: visualizer.background, color: visualizer.foreground } : undefined}
+      >
+        {selectedCover ? <img src={selectedCover.url} alt="" /> : <span className="generated-cover" aria-hidden="true">♪</span>}
+        <span className="preview-title">{title}</span>
+        {visualizer.show_wave && <span className="preview-wave" aria-hidden="true" />}
+      </div>
+      {errors.length > 0 && (
+        <ul className="field-error">
+          {errors.map((e) => (
+            <li key={e.path}>
+              {e.path}: {e.message}
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  )
+}
+
+function ColorField({ label, value, onCommit }: { label: string; value: string; onCommit(v: string): void }) {
+  return (
+    <div className="color-field">
+      <TextField
+        label={`${label} (#RRGGBB)`}
+        value={value}
+        onCommit={(raw) => {
+          const v = raw.trim()
+          if (!COLOR_RE.test(v)) return 'Цвет в формате #RRGGBB, например #1A2B3C'
+          onCommit(v)
+          return null
+        }}
+      />
+      <input
+        type="color"
+        aria-label={`Выбрать: ${label.toLowerCase()}`}
+        value={COLOR_RE.test(value) ? value.toLowerCase() : '#000000'}
+        onChange={(e) => onCommit(e.target.value.toUpperCase())}
+      />
+    </div>
+  )
+}

@@ -80,6 +80,16 @@ func (m *memStore) Copy(_ context.Context, src, dst, _ string) error {
 	return nil
 }
 
+func (m *memStore) Open(_ context.Context, key, _ string) (io.ReadCloser, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.objects[key]
+	if !ok {
+		return nil, storage.ErrNotFound
+	}
+	return io.NopCloser(bytes.NewReader(b)), nil
+}
+
 func (m *memStore) Delete(_ context.Context, key string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()

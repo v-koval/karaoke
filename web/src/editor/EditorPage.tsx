@@ -1,14 +1,20 @@
-import { useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { getProduction, type Production } from '../api/productions'
 import { LeaveGuard } from './LeaveGuard'
+import { LyricsEditor } from './LyricsEditor'
+import { LyricsTimeline } from './LyricsTimeline'
+import { createMediaClock, MediaClockContext } from './mediaClock'
+import { MetadataForm } from './MetadataForm'
 import { NoteInspector } from './NoteInspector'
 import { PianoRoll } from './PianoRoll'
+import { PreviewPanel } from './PreviewPanel'
 import { RevisionProvider, useRevision, type SaveStatus } from './RevisionProvider'
 import { beatLengthAt, copyNotesAction, newId, type NoteRef } from './scoreReducer'
 import { TempoEditor } from './TempoEditor'
 import { TrackPanel } from './TrackPanel'
 import { useMediaQuery } from './useMediaQuery'
+import { VisualizerSettings } from './VisualizerSettings'
 import './editor.css'
 
 /** /productions/:id/editor — loads the current revision and autosaves edits as child revisions. */
@@ -45,6 +51,10 @@ function EditorBody({ productionId }: { productionId: string }) {
   const [rawSelection, setSelection] = useState<NoteRef[]>([])
   const [soloed, setSoloed] = useState<ReadonlySet<string>>(new Set())
   const [reloadError, setReloadError] = useState(false)
+  const [lyricLine, setLyricLine] = useState<string | null>(null)
+  // The single media position shared by the preview, the piano roll playhead and lyric highlighting.
+  const clock = useMemo(() => createMediaClock(), [])
+  const onMetadataSaved = useCallback((p: Production) => setProduction(p), [])
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -126,13 +136,17 @@ function EditorBody({ productionId }: { productionId: string }) {
   const onKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
     if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || isTextTarget(ev.target)) return
     const key = ev.key.toLowerCase()
+    // Inside the lyrics section the shortcuts undo lyrics edits, elsewhere score edits.
+    const inLyrics = (ev.target as HTMLElement).closest?.('.lyrics-section') != null
+    const doUndo = inLyrics ? () => rev.dispatchLyrics({ type: 'history/undo' }) : undo
+    const doRedo = inLyrics ? () => rev.dispatchLyrics({ type: 'history/redo' }) : redo
     if (key === 'z') {
       ev.preventDefault()
-      if (ev.shiftKey) redo()
-      else undo()
+      if (ev.shiftKey) doRedo()
+      else doUndo()
     } else if (key === 'y' && !ev.shiftKey) {
       ev.preventDefault()
-      redo()
+      doRedo()
     }
   }
 
@@ -174,11 +188,14 @@ function EditorBody({ productionId }: { productionId: string }) {
     })
 
   const save = rev.save
+  const lyrics = rev.lyrics
+  const visualizer = rev.visualizer
   return (
+    <MediaClockContext.Provider value={clock}>
     <div className="page editor-page" onKeyDown={onKeyDown}>
       {header}
       <div className="save-bar">
-        <p role="status" aria-live="polite" className={`save-state save-${save.state}`}>
+        <p role="status" aria-live="polite" aria-label="Состояние сохранения" className={`save-state save-${save.state}`}>
           {STATUS_TEXT[save.state]}
         </p>
         {(save.state === 'offline' || save.state === 'error') && (
@@ -213,7 +230,7 @@ function EditorBody({ productionId }: { productionId: string }) {
           <ul>
             {save.fieldErrors.map((f, i) => (
               <li key={i}>
-                {f.path}: {f.message}
+                {f.document ? `${f.document} ` : ''}{f.path}: {f.message}
               </li>
             ))}
           </ul>
@@ -222,8 +239,8 @@ function EditorBody({ productionId }: { productionId: string }) {
 
       {!wide ? (
         <p className="card notice" role="note">
-          Пианоролл доступен на экранах шириной от 768 px (планшет или компьютер). На телефоне можно следить за статусом
-          сохранения; редактирование нот здесь недоступно.
+          Пианоролл доступен на экранах шириной от 768 px (планшет или компьютер). На телефоне доступны текст, тайминг,
+          предпросмотр и оформление; редактирование нот здесь недоступно.
         </p>
       ) : score.tracks.length === 0 ? (
         <p className="card notice">В партитуре нет дорожек.</p>
@@ -281,6 +298,46 @@ function EditorBody({ productionId }: { productionId: string }) {
           </div>
         </div>
       )}
+
+      {lyrics && (
+        <section className="editor-section lyrics-section" aria-labelledby="lyrics-heading">
+          <h2 id="lyrics-heading">Текст и тайминг</h2>
+          <LyricsTimeline lyrics={lyrics} selectedLineId={lyricLine} onSelectLine={setLyricLine} dispatch={rev.dispatchLyrics} />
+          <LyricsEditor
+            lyrics={lyrics}
+            canUndo={!!rev.lyricsHistory?.past.length}
+            canRedo={!!rev.lyricsHistory?.future.length}
+            dispatch={rev.dispatchLyrics}
+            selectedLineId={lyricLine}
+            onSelectLine={(id) => setLyricLine((cur) => (cur === id ? null : id))}
+          />
+        </section>
+      )}
+
+      <section className="editor-section" aria-labelledby="preview-heading">
+        <h2 id="preview-heading">Предпросмотр</h2>
+        <PreviewPanel
+          productionId={productionId}
+          revisionId={rev.latestRevisionId}
+          durationMs={score.duration_ms}
+          dirty={rev.dirty}
+          saveNow={rev.saveNow}
+        />
+      </section>
+
+      <div className="editor-settings">
+        {visualizer && (
+          <section className="editor-section" aria-labelledby="visualizer-heading">
+            <h2 id="visualizer-heading">Оформление</h2>
+            <VisualizerSettings productionId={productionId} title={production?.title ?? ''} visualizer={visualizer} onChange={rev.setVisualizer} />
+          </section>
+        )}
+        <section className="editor-section" aria-labelledby="metadata-heading">
+          <h2 id="metadata-heading">Метаданные постановки</h2>
+          {production ? <MetadataForm production={production} onSaved={onMetadataSaved} /> : <p className="muted">Загрузка метаданных…</p>}
+        </section>
+      </div>
     </div>
+    </MediaClockContext.Provider>
   )
 }

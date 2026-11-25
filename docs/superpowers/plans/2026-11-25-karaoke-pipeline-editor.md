@@ -1948,6 +1948,11 @@ Metadata edits title, artist and ru/en language. Visualizer edits theme, backgro
 
 Run all frontend tests and build. Exercise keyboard-only line/timing editing in Playwright. Expected: PASS and no horizontal page overflow at 360, 768 and 1440 CSS px. Commit with `feat: synchronize lyrics editing and rendered preview`.
 
+**Implemented (actual API and behaviour):**
+- Cover upload (new backend, migration `000006_cover_uploads.sql`): `POST /v1/productions/{id}/cover-upload` `{content_type: image/jpeg|image/png, size ≤ 10 MiB}` → upload ticket (presigned PUT to `cover-uploads/{production}/{ticket}`, signed type/length); `POST /v1/productions/{id}/cover-complete` `{key}` → `{cover, created}` after HEAD size/type check, ETag-conditional read and server-side decode (format must match the ticket, ≤ 8000×8000 px, ≤ 40 MP), ETag-conditional SHA-256 stream and conditional copy to immutable `productions/{production}/covers/{sha256}.{jpg|png}` (assets kind `cover`; identical bytes reuse the asset; consumed tickets answer without rehashing; the upload object is deleted via a durable deletion task); `GET /v1/productions/{id}/covers` lists covers with signed preview URLs. Owner editor/admin only. No PUT is ever signed for the final key.
+- Preview timing rules: one media element; synth `currentTime = relative`, original `currentTime = range start + relative`; switching/seeking keep the relative offset and play state; original playback stops at the range end; the shared media clock (score playhead, active lyric line/word) is written only from `currentTime` on `requestAnimationFrame` while playing and on seek/pause/load; pause on `visibilitychange` to hidden. Only the active `render_preview` job is polled (`GET /v1/jobs?production_id=`), `preview-url` is requested only after success.
+- Provider: lyrics history (100 steps) and visualizer edits in `RevisionProvider`; every save carries all three documents; local validation of score, lyrics and visualizer blocks the save; `registerExternal` lets the metadata form participate in `dirty`, `saveNow()` and the leave guard.
+
 ---
 
 ### Task 15: Publication UI and karaoke package player

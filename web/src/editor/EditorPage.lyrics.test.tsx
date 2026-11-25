@@ -1,0 +1,177 @@
+import { act, fireEvent, render, screen } from '@testing-library/react'
+import { createMemoryRouter, RouterProvider } from 'react-router-dom'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { settle } from '../test/settle'
+import { callsTo, json, stubFetch, type RouteReply } from '../test/fetchRoutes'
+import { EditorPage } from './EditorPage'
+import { stubCanvas } from './testCanvas'
+import { makeRevision, PRODUCTION, REV1, REV2 } from './testFixtures'
+
+const POST1 = `POST /v1/revisions/${REV1}/children`
+const POST_PATH = `/v1/revisions/${REV1}/children`
+const PRODUCTION_PATH = `/v1/productions/${PRODUCTION}`
+const production = (over = {}) => ({
+  id: PRODUCTION, title: 'Калинка', artist: 'Народная', language: 'ru', status: 'needs_editing', created_by: 'u1',
+  source_id: 's1', created_at: '2026-11-25T10:00:00Z', updated_at: '2026-11-25T10:00:00Z', ...over,
+})
+
+const routes = (extra: Record<string, RouteReply | RouteReply[]> = {}) => ({
+  [`GET ${PRODUCTION_PATH}`]: { status: 200, body: production() },
+  [`GET /v1/productions/${PRODUCTION}/revisions`]: { status: 200, body: { items: [makeRevision({}, false)] } },
+  [`GET /v1/revisions/${REV1}`]: { status: 200, body: makeRevision() },
+  [POST1]: () => json(201, makeRevision({ id: REV2, number: 2, version: 2, parent_id: REV1 })),
+  'GET /v1/soundfonts': { status: 200, body: { items: [] } },
+  [`GET /v1/productions/${PRODUCTION}/covers`]: { status: 200, body: { items: [] } },
+  ...extra,
+})
+
+function stubViewport(width: number) {
+  vi.stubGlobal('matchMedia', (query: string) => {
+    const min = /min-width:\s*(\d+)px/.exec(query)
+    return {
+      matches: min ? width >= Number(min[1]) : false,
+      media: query, onchange: null,
+      addEventListener: () => {}, removeEventListener: () => {}, addListener: () => {}, removeListener: () => {}, dispatchEvent: () => false,
+    }
+  })
+}
+
+let router: ReturnType<typeof createMemoryRouter>
+
+async function open(extra: Record<string, RouteReply | RouteReply[]> = {}) {
+  const fetchMock = stubFetch(routes(extra))
+  router = createMemoryRouter(
+    [
+      { path: '/productions/:id', element: <p>Карточка постановки</p> },
+      { path: '/productions/:id/editor', element: <EditorPage /> },
+    ],
+    { initialEntries: [`/productions/${PRODUCTION}/editor`] },
+  )
+  render(<RouterProvider router={router} />)
+  await settle()
+  return fetchMock
+}
+
+function commit(label: string | RegExp, value: string) {
+  const input = screen.getByLabelText(label)
+  fireEvent.change(input, { target: { value } })
+  fireEvent.keyDown(input, { key: 'Enter' })
+}
+
+const body = (call: unknown[]) => JSON.parse(String((call[1] as RequestInit).body))
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  stubCanvas()
+  stubViewport(1280)
+  vi.spyOn(HTMLMediaElement.prototype, 'load').mockImplementation(() => {})
+  vi.spyOn(HTMLMediaElement.prototype, 'pause').mockImplementation(() => {})
+})
+afterEach(() => {
+  vi.useRealTimers()
+})
+
+describe('EditorPage lyrics, settings and preview', () => {
+  it('keeps lyrics, settings and preview available on a phone while the piano roll is hidden', async () => {
+    stubViewport(360)
+    await open()
+    expect(screen.queryByRole('application', { name: /Пианоролл/ })).toBeNull()
+    expect(screen.getByLabelText('Текст строки 1')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Отрендерить фрагмент' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Название')).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Тёмная' })).toBeInTheDocument()
+  })
+
+  it('autosaves lyrics edits made on the page together with the score', async () => {
+    const fetchMock = await open()
+    commit('Текст строки 1', 'Здравствуй')
+    await settle(500)
+    const posts = callsTo(fetchMock, 'POST', POST_PATH)
+    expect(posts).toHaveLength(1)
+    expect(body(posts[0]).lyrics.lines[0].text).toBe('Здравствуй')
+    expect(body(posts[0]).score).toEqual(makeRevision().score)
+  })
+
+  it('autosaves visualizer edits', async () => {
+    const fetchMock = await open()
+    fireEvent.click(screen.getByRole('radio', { name: 'Светлая' }))
+    await settle(500)
+    expect(body(callsTo(fetchMock, 'POST', POST_PATH)[0]).visualizer.theme).toBe('light')
+  })
+
+  it('lists local lyrics validation errors and does not save them', async () => {
+    const bad = makeRevision()
+    bad.lyrics!.lines[0].words[0].end_ms = 900
+    const fetchMock = await open({ [`GET /v1/revisions/${REV1}`]: { status: 200, body: bad } })
+    commit('Текст строки 1', 'Здравствуй')
+    await settle(500)
+    expect(callsTo(fetchMock, 'POST', POST_PATH)).toHaveLength(0)
+    expect(screen.getByText(/\$\.lines\[0\]\.words\[0\]\.end_ms/)).toBeInTheDocument()
+    expect(screen.getByLabelText('Текст строки 1')).toHaveValue('Здравствуй')
+  })
+})
+
+describe('EditorPage metadata', () => {
+  it('saves title, artist and language through PATCH and explains the language snapshot', async () => {
+    const fetchMock = await open({
+      [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ title: 'Калинка-малинка', language: 'en' }) },
+    })
+    expect(screen.getByText(/не переписывает уже распознанный текст/)).toBeInTheDocument()
+    fireEvent.change(screen.getByLabelText('Название'), { target: { value: 'Калинка-малинка' } })
+    fireEvent.change(screen.getByLabelText('Язык исполнения'), { target: { value: 'en' } })
+    expect(screen.getByText('Метаданные не сохранены')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
+    await settle()
+    const patch = callsTo(fetchMock, 'PATCH', PRODUCTION_PATH)
+    expect(body(patch[0])).toEqual({ title: 'Калинка-малинка', artist: 'Народная', language: 'en' })
+    expect(screen.getByText('Метаданные сохранены')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Калинка-малинка')
+  })
+
+  it('shows a refused metadata save', async () => {
+    await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 422, body: { code: 'validation_failed', message: 'title is required' } } })
+    fireEvent.change(screen.getByLabelText('Название'), { target: { value: ' ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
+    await settle()
+    expect(screen.getByRole('alert')).toHaveTextContent('title is required')
+  })
+
+  it('blocks leaving with unsaved metadata and saves it on "save and exit"', async () => {
+    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ artist: 'Хор' }) } })
+    fireEvent.change(screen.getByLabelText('Исполнитель'), { target: { value: 'Хор' } })
+    act(() => {
+      void router.navigate(`/productions/${PRODUCTION}`)
+    })
+    await settle()
+    expect(screen.getByRole('dialog', { name: 'Есть несохранённые изменения' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить и выйти' }))
+    await settle()
+    expect(body(callsTo(fetchMock, 'PATCH', PRODUCTION_PATH)[0])).toMatchObject({ artist: 'Хор' })
+    expect(screen.getByText('Карточка постановки')).toBeInTheDocument()
+  })
+})
+
+describe('EditorPage shared media time', () => {
+  it('drives the piano roll playhead and the active lyric line from the preview media element', async () => {
+    const times = new WeakMap<HTMLMediaElement, number>()
+    vi.spyOn(HTMLMediaElement.prototype, 'currentTime', 'get').mockImplementation(function (this: HTMLMediaElement) {
+      return times.get(this) ?? 0
+    })
+    vi.spyOn(HTMLMediaElement.prototype, 'currentTime', 'set').mockImplementation(function (this: HTMLMediaElement, v: number) {
+      times.set(this, v)
+    })
+    await open({ [`GET /v1/productions/${PRODUCTION}/source-url`]: { status: 200, body: { url: 'http://s3/src.mp3', expires_at: '' } } })
+    fireEvent.change(screen.getByLabelText('Начало фрагмента, с'), { target: { value: '0' } })
+    fireEvent.change(screen.getByLabelText('Конец фрагмента, с'), { target: { value: '4' } })
+    fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+    await settle()
+    act(() => {
+      document.querySelector('audio')!.dispatchEvent(new Event('loadedmetadata'))
+    })
+    fireEvent.change(screen.getByLabelText('Позиция во фрагменте, мс'), { target: { value: '200' } })
+    expect(screen.getByTestId('piano-playhead')).toHaveAttribute('data-ms', '200')
+    expect(screen.getByRole('listitem', { name: /Строка 1/ })).toHaveClass('active')
+    fireEvent.change(screen.getByLabelText('Позиция во фрагменте, мс'), { target: { value: '1500' } })
+    expect(screen.getByRole('listitem', { name: /Строка 1/ })).not.toHaveClass('active')
+  })
+})

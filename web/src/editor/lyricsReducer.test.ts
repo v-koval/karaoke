@@ -1,0 +1,308 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  applyLyricsAction,
+  createLyricsHistory,
+  isLowConfidence,
+  lyricAt,
+  lyricsReducer,
+  mergeLinesAction,
+  splitLineAction,
+  timingBounds,
+  validateLyrics,
+  validateVisualizer,
+  type LyricsAction,
+} from './lyricsReducer'
+import { HISTORY_LIMIT } from './scoreReducer'
+import type { Lyrics, Visualizer } from './types'
+
+const L1 = '219f3c3b-99b0-4970-a1ed-315f1630bb6b'
+const L2 = '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
+const NEW = 'aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeee1'
+
+function lyrics(): Lyrics {
+  return {
+    schema_version: 1,
+    duration_ms: 10000,
+    language: 'ru',
+    lines: [
+      {
+        id: L1, text: 'Раз два три', start_ms: 1000, end_ms: 4000, confidence: 0.9,
+        words: [
+          { text: 'Раз', start_ms: 1000, end_ms: 1800, confidence: 0.9 },
+          { text: 'два', start_ms: 2000, end_ms: 2600, confidence: 0.4 },
+          { text: 'три', start_ms: 3000, end_ms: 3900, confidence: 0.95 },
+        ],
+      },
+      {
+        id: L2, text: 'четыре пять', start_ms: 5000, end_ms: 7000, confidence: 0.3,
+        words: [
+          { text: 'четыре', start_ms: 5000, end_ms: 5900, confidence: 0.8 },
+          { text: 'пять', start_ms: 6000, end_ms: 7000, confidence: 0.7 },
+        ],
+      },
+    ],
+  }
+}
+
+const h0 = () => createLyricsHistory(lyrics())
+const run = (action: LyricsAction, state = h0()) => lyricsReducer(state, action)
+
+afterEach(() => vi.restoreAllMocks())
+
+describe('text edits', () => {
+  it('edits a line text and records one undo step', () => {
+    const next = run({ type: 'line/text', lineId: L1, text: 'Раз, два, три!' })
+    expect(next.present.lines[0].text).toBe('Раз, два, три!')
+    expect(next.present.lines[0].words).toEqual(lyrics().lines[0].words)
+    expect(next.past).toHaveLength(1)
+    expect(next.future).toEqual([])
+  })
+
+  it('edits a word by position and keeps the line text in step when it was the word join', () => {
+    const next = run({ type: 'word/text', lineId: L1, index: 1, text: 'ДВА' })
+    expect(next.present.lines[0].words[1]).toEqual({ text: 'ДВА', start_ms: 2000, end_ms: 2600, confidence: 0.4 })
+    expect(next.present.lines[0].text).toBe('Раз ДВА три')
+  })
+
+  it('leaves a hand-edited line text alone when a word changes', () => {
+    let s = run({ type: 'line/text', lineId: L1, text: 'Раз — два — три' })
+    s = run({ type: 'word/text', lineId: L1, index: 0, text: 'Рас' }, s)
+    expect(s.present.lines[0].text).toBe('Раз — два — три')
+    expect(s.present.lines[0].words[0].text).toBe('Рас')
+  })
+
+  it('changes the lyrics language', () => {
+    expect(run({ type: 'lyrics/language', language: 'en' }).present.language).toBe('en')
+  })
+
+  it('returns the same state for unknown lines, word positions and no-ops', () => {
+    const s = h0()
+    expect(lyricsReducer(s, { type: 'line/text', lineId: NEW, text: 'x' })).toBe(s)
+    expect(lyricsReducer(s, { type: 'word/text', lineId: L1, index: 3, text: 'x' })).toBe(s)
+    expect(lyricsReducer(s, { type: 'word/text', lineId: L1, index: -1, text: 'x' })).toBe(s)
+    expect(lyricsReducer(s, { type: 'line/text', lineId: L1, text: 'Раз два три' })).toBe(s)
+    expect(lyricsReducer(s, { type: 'lyrics/language', language: 'de' as 'ru' })).toBe(s)
+    expect(lyricsReducer(s, { type: 'line/text', lineId: L1, text: 'a\u0000b' })).toBe(s)
+  })
+})
+
+describe('timing edits', () => {
+  it('moves a line boundary inside its neighbours and its words', () => {
+    const next = run({ type: 'line/timing', lineId: L1, startMs: 500, endMs: 4500 })
+    expect(next.present.lines[0]).toMatchObject({ start_ms: 500, end_ms: 4500 })
+  })
+
+  it('rejects overlap with the next line, leaving words outside, start >= end and out-of-duration', () => {
+    const s = h0()
+    const overlap = applyLyricsAction(s, { type: 'line/timing', lineId: L1, endMs: 5200 })
+    expect(overlap.history).toBe(s)
+    expect(overlap.error).toMatch(/следующ/)
+    expect(applyLyricsAction(s, { type: 'line/timing', lineId: L1, endMs: 3500 }).error).toMatch(/слов/)
+    expect(applyLyricsAction(s, { type: 'line/timing', lineId: L2, startMs: 7000 }).error).toBeTruthy()
+    const outside = applyLyricsAction(s, { type: 'line/timing', lineId: L2, endMs: 10001 })
+    expect(outside.history).toBe(s)
+    expect(outside.error).toMatch(/длительност/)
+    expect(applyLyricsAction(s, { type: 'line/timing', lineId: L2, startMs: 3900 }).error).toMatch(/предыдущ/)
+    expect(applyLyricsAction(s, { type: 'line/timing', lineId: L1, startMs: Number.NaN }).history).toBe(s)
+    expect(applyLyricsAction(s, { type: 'line/timing', lineId: L1, startMs: 1.5 }).history).toBe(s)
+  })
+
+  it('edits a word timing by position and rejects overlaps and leaving the line', () => {
+    const next = run({ type: 'word/timing', lineId: L1, index: 1, startMs: 1800, endMs: 3000 })
+    expect(next.present.lines[0].words[1]).toMatchObject({ start_ms: 1800, end_ms: 3000, text: 'два', confidence: 0.4 })
+    const s = h0()
+    expect(applyLyricsAction(s, { type: 'word/timing', lineId: L1, index: 1, startMs: 1700 }).error).toMatch(/предыдущ/)
+    expect(applyLyricsAction(s, { type: 'word/timing', lineId: L1, index: 1, endMs: 3100 }).error).toMatch(/следующ/)
+    expect(applyLyricsAction(s, { type: 'word/timing', lineId: L1, index: 2, endMs: 4100 }).error).toMatch(/строк/)
+    expect(applyLyricsAction(s, { type: 'word/timing', lineId: L1, index: 0, startMs: 900 }).error).toMatch(/строк/)
+    expect(applyLyricsAction(s, { type: 'word/timing', lineId: L1, index: 0, endMs: 1000 }).error).toMatch(/начал/)
+  })
+
+  it('reports the allowed range for drag handles', () => {
+    const l = lyrics()
+    expect(timingBounds(l, { lineId: L1, edge: 'start' })).toEqual({ min: 0, max: 1000 })
+    expect(timingBounds(l, { lineId: L1, edge: 'end' })).toEqual({ min: 3900, max: 5000 })
+    expect(timingBounds(l, { lineId: L2, edge: 'end' })).toEqual({ min: 7000, max: 10000 })
+    expect(timingBounds(l, { lineId: L1, index: 1, edge: 'start' })).toEqual({ min: 1800, max: 2599 })
+    expect(timingBounds(l, { lineId: L1, index: 1, edge: 'end' })).toEqual({ min: 2001, max: 3000 })
+    expect(timingBounds(l, { lineId: L1, index: 2, edge: 'end' })).toEqual({ min: 3001, max: 4000 })
+  })
+})
+
+describe('split and merge', () => {
+  it('splits a line by timing; the new second line gets the given lowercase id', () => {
+    const res = applyLyricsAction(h0(), { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    expect(res.error).toBeUndefined()
+    expect(res.warnings).toEqual([])
+    const [a, b, c] = res.history.present.lines
+    expect(a).toMatchObject({ id: L1, text: 'Раз два', start_ms: 1000, end_ms: 2700, confidence: 0.9 })
+    expect(a.words.map((w) => w.text)).toEqual(['Раз', 'два'])
+    expect(b).toMatchObject({ id: NEW, text: 'три', start_ms: 2700, end_ms: 4000, confidence: 0.9 })
+    expect(b.words).toEqual([{ text: 'три', start_ms: 3000, end_ms: 3900, confidence: 0.95 }])
+    expect(c.id).toBe(L2)
+    expect(validateLyrics(res.history.present)).toEqual([])
+  })
+
+  it('allocates a word that straddles the split point by its midpoint and keeps boundaries valid', () => {
+    const res = applyLyricsAction(h0(), { type: 'line/split', lineId: L1, atMs: 2200, newId: NEW })
+    const [a, b] = res.history.present.lines
+    // "два" 2000–2600 has its midpoint at 2300 > 2200: it goes right; the boundary stays at 2200.
+    expect(a.words.map((w) => w.text)).toEqual(['Раз'])
+    expect(b.words.map((w) => w.text)).toEqual(['два', 'три'])
+    expect(a.end_ms).toBe(2000)
+    expect(b.start_ms).toBe(2000)
+    const res2 = applyLyricsAction(h0(), { type: 'line/split', lineId: L1, atMs: 2400, newId: NEW })
+    const [a2, b2] = res2.history.present.lines
+    expect(a2.words.map((w) => w.text)).toEqual(['Раз', 'два'])
+    expect(a2.end_ms).toBe(2600)
+    expect(b2.start_ms).toBe(2600)
+    expect(validateLyrics(res.history.present)).toEqual([])
+    expect(validateLyrics(res2.history.present)).toEqual([])
+  })
+
+  it('puts untimed words on the left line with a warning', () => {
+    const l = lyrics()
+    l.lines[0].words[2] = { text: 'три', start_ms: 3000, end_ms: 3000, confidence: 0.5 }
+    const res = applyLyricsAction(createLyricsHistory(l), { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    const [a, b] = res.history.present.lines
+    expect(a.words.map((w) => w.text)).toEqual(['Раз', 'два', 'три'])
+    expect(b.words).toEqual([])
+    expect(res.warnings).toHaveLength(1)
+    expect(res.warnings[0]).toMatch(/без корректного времени/)
+  })
+
+  it('refuses a split outside the line, of a line without words, or with a bad or duplicate id', () => {
+    const s = h0()
+    expect(applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 1000, newId: NEW }).history).toBe(s)
+    expect(applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 4000, newId: NEW }).history).toBe(s)
+    expect(applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW.toUpperCase() }).history).toBe(s)
+    expect(applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 2700, newId: L2 }).history).toBe(s)
+    const l = lyrics()
+    l.lines[0].words = []
+    const empty = createLyricsHistory(l)
+    expect(applyLyricsAction(empty, { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW }).history).toBe(empty)
+  })
+
+  it('splitLineAction makes a lowercase crypto.randomUUID id', () => {
+    vi.spyOn(crypto, 'randomUUID').mockReturnValue('AAAAAAAA-BBBB-4CCC-8DDD-EEEEEEEEEEE1' as ReturnType<Crypto['randomUUID']>)
+    expect(splitLineAction(L1, 2700)).toEqual({ type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+  })
+
+  it('merges a line with the next: one space, every word preserved, boundaries spanning both', () => {
+    const next = run(mergeLinesAction(L1))
+    expect(next.present.lines).toHaveLength(1)
+    const [m] = next.present.lines
+    expect(m).toMatchObject({ id: L1, text: 'Раз два три четыре пять', start_ms: 1000, end_ms: 7000, confidence: 0.3 })
+    expect(m.words).toEqual([...lyrics().lines[0].words, ...lyrics().lines[1].words])
+    expect(validateLyrics(next.present)).toEqual([])
+  })
+
+  it('trims around the joining space and refuses to merge the last line', () => {
+    let s = run({ type: 'line/text', lineId: L1, text: 'Раз два три  ' })
+    s = run({ type: 'line/text', lineId: L2, text: ' четыре пять' }, s)
+    expect(run(mergeLinesAction(L1), s).present.lines[0].text).toBe('Раз два три четыре пять')
+    const h = h0()
+    expect(lyricsReducer(h, mergeLinesAction(L2))).toBe(h)
+  })
+
+  it('split then merge restores the words and texts', () => {
+    const split = run({ type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    const merged = run(mergeLinesAction(L1), split)
+    expect(merged.present.lines[0]).toEqual({ ...lyrics().lines[0], confidence: 0.9 })
+  })
+})
+
+describe('history', () => {
+  it('undoes and redoes; a new edit clears redo', () => {
+    let s = run({ type: 'line/text', lineId: L1, text: 'A' })
+    s = run({ type: 'line/text', lineId: L1, text: 'B' }, s)
+    s = run({ type: 'history/undo' }, s)
+    expect(s.present.lines[0].text).toBe('A')
+    s = run({ type: 'history/redo' }, s)
+    expect(s.present.lines[0].text).toBe('B')
+    s = run({ type: 'history/undo' }, s)
+    s = run({ type: 'line/text', lineId: L1, text: 'C' }, s)
+    expect(s.future).toEqual([])
+    const empty = h0()
+    expect(run({ type: 'history/undo' }, empty)).toBe(empty)
+    expect(run({ type: 'history/redo' }, empty)).toBe(empty)
+  })
+
+  it(`keeps at most ${HISTORY_LIMIT} undo steps`, () => {
+    let s = h0()
+    for (let i = 0; i < HISTORY_LIMIT + 5; i++) s = run({ type: 'line/text', lineId: L1, text: `t${i}` }, s)
+    expect(s.past).toHaveLength(HISTORY_LIMIT)
+  })
+
+  it('reset replaces the document and clears history', () => {
+    const s = run({ type: 'history/reset', lyrics: lyrics() }, run({ type: 'line/text', lineId: L1, text: 'A' }))
+    expect(s).toEqual(h0())
+  })
+})
+
+describe('validateLyrics', () => {
+  it('accepts valid lyrics', () => {
+    expect(validateLyrics(lyrics())).toEqual([])
+  })
+
+  it('reports root, ordering, overlap and word placement with canonical paths', () => {
+    const l = lyrics()
+    l.duration_ms = 0
+    l.language = 'de' as 'ru'
+    expect(validateLyrics(l).map((e) => e.path)).toEqual(expect.arrayContaining(['$.duration_ms', '$.language']))
+    const o = lyrics()
+    o.lines[1].start_ms = 3500
+    expect(validateLyrics(o)).toContainEqual(expect.objectContaining({ document: 'lyrics', path: '$.lines[1].start_ms' }))
+    const w = lyrics()
+    w.lines[0].words[1].start_ms = 1700
+    expect(validateLyrics(w).map((e) => e.path)).toContain('$.lines[0].words[1].start_ms')
+    const out = lyrics()
+    out.lines[0].words[2].end_ms = 4100
+    expect(validateLyrics(out).map((e) => e.path)).toContain('$.lines[0].words[2].end_ms')
+    const t = lyrics()
+    t.lines[1].end_ms = 10500
+    expect(validateLyrics(t).map((e) => e.path)).toContain('$.lines[1].end_ms')
+    const c = lyrics()
+    c.lines[0].words[0].confidence = Number.NaN
+    c.lines[1].confidence = 1.5
+    expect(validateLyrics(c).map((e) => e.path)).toEqual(
+      expect.arrayContaining(['$.lines[0].words[0].confidence', '$.lines[1].confidence']))
+    const d = lyrics()
+    d.lines[1].id = L1
+    expect(validateLyrics(d).map((e) => e.path)).toContain('$.lines[1].id')
+    const z = lyrics()
+    z.lines[0].words[0].end_ms = 1000
+    expect(validateLyrics(z).map((e) => e.path)).toContain('$.lines[0].words[0].end_ms')
+  })
+})
+
+describe('validateVisualizer', () => {
+  const vis = (): Visualizer => ({ schema_version: 1, theme: 'dark', background: '#000000', foreground: '#FFFFFF', show_wave: true })
+  it('accepts exact #RRGGBB colours and an optional lowercase cover uuid', () => {
+    expect(validateVisualizer(vis())).toEqual([])
+    expect(validateVisualizer({ ...vis(), cover_asset: NEW })).toEqual([])
+  })
+  it('reports bad theme, colours and cover', () => {
+    const errs = validateVisualizer({ ...vis(), theme: 'neon' as 'dark', background: '#fff', foreground: 'red', cover_asset: 'x' })
+    expect(errs.map((e) => e.path).sort()).toEqual(['$.background', '$.cover_asset', '$.foreground', '$.theme'])
+    expect(errs.every((e) => e.document === 'visualizer')).toBe(true)
+  })
+})
+
+describe('confidence and media time lookup', () => {
+  it('flags confidence below 0.5', () => {
+    expect(isLowConfidence(0.49)).toBe(true)
+    expect(isLowConfidence(0.5)).toBe(false)
+  })
+  it('finds the active line and word for a media time', () => {
+    const l = lyrics()
+    expect(lyricAt(l, 500)).toEqual({ line: -1, word: -1 })
+    expect(lyricAt(l, 1000)).toEqual({ line: 0, word: 0 })
+    expect(lyricAt(l, 1900)).toEqual({ line: 0, word: -1 })
+    expect(lyricAt(l, 3950)).toEqual({ line: 0, word: -1 })
+    expect(lyricAt(l, 4500)).toEqual({ line: -1, word: -1 })
+    expect(lyricAt(l, 6500)).toEqual({ line: 1, word: 1 })
+    expect(lyricAt(l, 7000)).toEqual({ line: -1, word: -1 })
+    expect(lyricAt(l, null)).toEqual({ line: -1, word: -1 })
+  })
+})

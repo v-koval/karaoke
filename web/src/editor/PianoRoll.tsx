@@ -12,6 +12,7 @@ import {
   zoomAt,
   type Viewport,
 } from './geometry'
+import { useMediaTime } from './mediaClock'
 import { beatLengthAt, beatTimes, newId, type NoteRef, type ScoreAction } from './scoreReducer'
 import type { Note, Score } from './types'
 
@@ -390,6 +391,7 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
           onDoubleClick={onDoubleClick}
           onKeyDown={onKeyDown}
         />
+        <Playhead viewport={vp} width={width} />
       </div>
       <p id={hintId} className="muted roll-hint">
         Двойной щелчок — новая нота; перетаскивание — перенос, правый край — длительность; Shift+щелчок — добавить к выделению.
@@ -398,4 +400,13 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
       </p>
     </section>
   )
+}
+
+/** The shared media position (see mediaClock.ts) as a line over the roll; drawn without repainting the canvas. */
+function Playhead({ viewport, width }: { viewport: Viewport; width: number }) {
+  const ms = useMediaTime((t) => t)
+  if (ms === null) return null
+  const x = msToX(ms, viewport)
+  if (x < 0 || x > width) return null
+  return <span className="roll-playhead" data-testid="piano-playhead" data-ms={ms} style={{ transform: `translateX(${x}px)` }} aria-hidden="true" />
 }

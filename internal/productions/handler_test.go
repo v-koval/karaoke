@@ -41,13 +41,14 @@ func (s sessionStore) CreateAdminIfNone(context.Context, string, string) (bool, 
 }
 
 type fakeAPI struct {
-	err      error
-	created  bool
-	pending  bool
-	lastUser auth.User
-	lastKey  string
-	lastUpd  UpdateInput
-	lastReq  UploadRequest
+	err       error
+	created   bool
+	pending   bool
+	lastUser  auth.User
+	lastKey   string
+	lastUpd   UpdateInput
+	lastReq   UploadRequest
+	lastCover CoverUploadRequest
 }
 
 func (f *fakeAPI) Create(_ context.Context, u auth.User, in CreateInput) (Production, error) {
@@ -76,6 +77,17 @@ func (f *fakeAPI) CompleteUpload(_ context.Context, u auth.User, id, key string)
 }
 func (f *fakeAPI) DeleteSource(_ context.Context, u auth.User, id string) (DeleteResult, error) {
 	return DeleteResult{CleanupPending: f.pending}, f.err
+}
+func (f *fakeAPI) RequestCoverUpload(_ context.Context, u auth.User, id string, in CoverUploadRequest) (UploadTicket, error) {
+	f.lastCover = in
+	return UploadTicket{ProductionID: id, Key: "cover-uploads/" + id + "/t", Method: "PUT", URL: "http://s3/c", Headers: map[string]string{"Content-Type": in.ContentType}}, f.err
+}
+func (f *fakeAPI) CompleteCoverUpload(_ context.Context, u auth.User, id, key string) (CoverResult, error) {
+	f.lastKey = key
+	return CoverResult{Cover: Cover{ID: "c1", ProductionID: id, MIME: "image/png", Width: 2, Height: 3}, Created: f.created}, f.err
+}
+func (f *fakeAPI) ListCovers(_ context.Context, u auth.User, id string) ([]ListedCover, error) {
+	return nil, f.err
 }
 func (f *fakeAPI) SourceURL(_ context.Context, u auth.User, id string) (SignedURL, error) {
 	return SignedURL{URL: "http://s3/get"}, f.err
@@ -273,5 +285,43 @@ func TestHandlerSourceURL(t *testing.T) {
 	rec := hs.do("editor", "GET", "/v1/productions/"+pid+"/source-url", "")
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"url":"http://s3/get"`) {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestHandlerCoverRoutes(t *testing.T) {
+	hs := newHarness(t)
+	rec := hs.do("editor", "POST", "/v1/productions/"+pid+"/cover-upload", `{"content_type":"image/png","size":12}`)
+	if rec.Code != 200 || hs.api.lastCover != (CoverUploadRequest{ContentType: "image/png", Size: 12}) || !strings.Contains(rec.Body.String(), `"key":"cover-uploads/`) {
+		t.Fatalf("upload %d %s", rec.Code, rec.Body)
+	}
+	for _, body := range []string{`{"content_type":"image/png","size":"12"}`, `{"filename":"a.png","content_type":"image/png","size":1}`, `{"content_type":"image/png","size":1,"key":"x"}`} {
+		if rec = hs.do("editor", "POST", "/v1/productions/"+pid+"/cover-upload", body); rec.Code != 400 {
+			t.Errorf("%q: %d", body, rec.Code)
+		}
+	}
+	hs.api.created = true
+	rec = hs.do("editor", "POST", "/v1/productions/"+pid+"/cover-complete", `{"key":"cover-uploads/`+pid+`/t"}`)
+	if rec.Code != 201 || hs.api.lastKey != "cover-uploads/"+pid+"/t" || !strings.Contains(rec.Body.String(), `"cover":{"id":"c1"`) || !strings.Contains(rec.Body.String(), `"width":2`) {
+		t.Fatalf("complete %d %s", rec.Code, rec.Body)
+	}
+	hs.api.created = false
+	if rec = hs.do("editor", "POST", "/v1/productions/"+pid+"/cover-complete", `{"key":"k"}`); rec.Code != 200 {
+		t.Fatalf("existing %d", rec.Code)
+	}
+	for _, body := range []string{`{"key":"k","sha256":"00"}`, `{}`, `{"key":""}`} {
+		if rec = hs.do("editor", "POST", "/v1/productions/"+pid+"/cover-complete", body); rec.Code != 400 && rec.Code != 422 {
+			t.Errorf("%q: %d", body, rec.Code)
+		}
+	}
+	rec = hs.do("editor", "GET", "/v1/productions/"+pid+"/covers", "")
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"items":[]}` {
+		t.Fatalf("list %d %s", rec.Code, rec.Body)
+	}
+	if rec = hs.do("", "GET", "/v1/productions/"+pid+"/covers", ""); rec.Code != 401 {
+		t.Fatalf("anonymous %d", rec.Code)
+	}
+	hs.api.err = &Error{Kind: KindInvalid, Code: "invalid_image", Message: "x"}
+	if rec = hs.do("editor", "POST", "/v1/productions/"+pid+"/cover-complete", `{"key":"k"}`); rec.Code != 422 || errCode(t, rec) != "invalid_image" {
+		t.Fatalf("invalid image %d", rec.Code)
 	}
 }

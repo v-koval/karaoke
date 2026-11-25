@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"mime"
 	"path"
@@ -33,6 +34,8 @@ type ObjectStore interface {
 	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
 	StreamSHA256(ctx context.Context, key, ifMatch string) (storage.Digest, error)
 	Copy(ctx context.Context, src, dst, ifMatch string) error
+	// Open streams a whole object, conditional on ifMatch when non-empty.
+	Open(ctx context.Context, key, ifMatch string) (io.ReadCloser, error)
 	Delete(ctx context.Context, key string) error
 }
 

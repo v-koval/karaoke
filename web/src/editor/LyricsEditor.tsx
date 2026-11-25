@@ -1,0 +1,195 @@
+import { useState } from 'react'
+import { NumberField, TextField } from './fields'
+import {
+  isLowConfidence,
+  LANGUAGES,
+  lyricAt,
+  mergeLinesAction,
+  splitLineAction,
+  type LyricsAction,
+  type LyricsResult,
+} from './lyricsReducer'
+import { useMediaTime } from './mediaClock'
+import type { Line, Lyrics } from './types'
+
+export interface LyricsEditorProps {
+  lyrics: Lyrics
+  canUndo: boolean
+  canRedo: boolean
+  dispatch(action: LyricsAction): LyricsResult
+  /** The line whose words are open (also shown in the timeline). */
+  selectedLineId: string | null
+  onSelectLine(lineId: string): void
+}
+
+const LANGUAGE_NAMES: Record<Lyrics['language'], string> = { ru: 'Русский', en: 'English' }
+
+/**
+ * Keyboard-first lyrics editor: controlled line/word text fields and numeric
+ * start/end fields (the accessible alternative to timeline handles). A value
+ * the reducer refuses stays in its field with the reason and is not applied.
+ * Lines and words with confidence below 0.5 are marked in text, not by colour
+ * alone; the line playing at the shared media time is highlighted.
+ */
+export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineId, onSelectLine }: LyricsEditorProps) {
+  const [notice, setNotice] = useState<string | null>(null)
+  const activeLine = useMediaTime((ms) => lyricAt(lyrics, ms).line)
+
+  /** Dispatches and returns the refusal reason for the field that asked. */
+  const run = (action: LyricsAction): string | null => {
+    const res = dispatch(action)
+    if (res.applied) setNotice(res.warnings.length ? res.warnings.join(' ') : null)
+    return res.error ?? null
+  }
+  /** Dispatches from a button; a refusal is shown in the message area. */
+  const act = (action: LyricsAction) => {
+    const res = dispatch(action)
+    setNotice(res.error ?? (res.warnings.length ? res.warnings.join(' ') : null))
+  }
+
+  return (
+    <div className="lyrics-editor">
+      <div className="lyrics-toolbar" role="toolbar" aria-label="Правка текста">
+        <button type="button" onClick={() => act({ type: 'history/undo' })} disabled={!canUndo}>
+          Отменить правку текста
+        </button>
+        <button type="button" onClick={() => act({ type: 'history/redo' })} disabled={!canRedo}>
+          Повторить правку текста
+        </button>
+        <label className="inline-field">
+          Язык текста
+          <select value={lyrics.language} onChange={(e) => act({ type: 'lyrics/language', language: e.target.value as Lyrics['language'] })}>
+            {LANGUAGES.map((l) => (
+              <option key={l} value={l}>
+                {LANGUAGE_NAMES[l]}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <p className="lyrics-notice" role="status" aria-live="polite" aria-label="Сообщения редактора текста">
+        {notice}
+      </p>
+      {lyrics.lines.length === 0 ? (
+        <p className="muted">В тексте нет строк.</p>
+      ) : (
+        <ol className="lyrics-lines">
+          {lyrics.lines.map((line, i) => (
+            <LineRow
+              key={line.id}
+              line={line}
+              number={i + 1}
+              isLast={i === lyrics.lines.length - 1}
+              duration={lyrics.duration_ms}
+              active={i === activeLine}
+              open={line.id === selectedLineId}
+              onToggle={() => onSelectLine(line.id)}
+              run={run}
+              act={act}
+            />
+          ))}
+        </ol>
+      )}
+    </div>
+  )
+}
+
+function LowConfidence() {
+  return <span className="confidence-flag">низкая уверенность</span>
+}
+
+function LineRow({
+  line,
+  number,
+  isLast,
+  duration,
+  active,
+  open,
+  onToggle,
+  run,
+  act,
+}: {
+  line: Line
+  number: number
+  isLast: boolean
+  duration: number
+  active: boolean
+  open: boolean
+  onToggle(): void
+  run(action: LyricsAction): string | null
+  act(action: LyricsAction): void
+}) {
+  const low = isLowConfidence(line.confidence)
+  const wordsId = `words-${line.id}`
+  return (
+    <li
+      className={`lyrics-line${active ? ' active' : ''}${low ? ' low-confidence' : ''}${open ? ' open' : ''}`}
+      aria-label={`Строка ${number}`}
+      aria-current={active ? 'true' : undefined}
+    >
+      <div className="lyrics-line-head">
+        <span className="line-number">{number}</span>
+        {low && <LowConfidence />}
+        <span className="muted confidence">уверенность {Math.round(line.confidence * 100)}%</span>
+      </div>
+      <div className="lyrics-line-fields">
+        <TextField className="line-text" label={`Текст строки ${number}`} value={line.text} onCommit={(text) => run({ type: 'line/text', lineId: line.id, text })} />
+        <NumberField
+          label={`Начало строки ${number}, мс`}
+          value={line.start_ms}
+          min={0}
+          max={duration}
+          onCommit={(v) => run({ type: 'line/timing', lineId: line.id, startMs: v })}
+        />
+        <NumberField
+          label={`Конец строки ${number}, мс`}
+          value={line.end_ms}
+          min={0}
+          max={duration}
+          onCommit={(v) => run({ type: 'line/timing', lineId: line.id, endMs: v })}
+        />
+      </div>
+      <div className="actions">
+        <button type="button" aria-expanded={open} aria-controls={open ? wordsId : undefined} onClick={onToggle}>
+          Слова строки {number}
+        </button>
+        {!isLast && (
+          <button type="button" onClick={() => act(mergeLinesAction(line.id))}>
+            Объединить строку {number} со следующей
+          </button>
+        )}
+      </div>
+      {open && (
+        <fieldset className="lyrics-words" id={wordsId} aria-label={`Слова строки ${number}`}>
+          <legend>Слова строки {number}</legend>
+          {line.words.length === 0 && <p className="muted">В строке нет слов.</p>}
+          {line.words.map((w, k) => (
+            <div key={k} className={`word-row${isLowConfidence(w.confidence) ? ' low-confidence' : ''}`}>
+              <TextField label={`Слово ${k + 1}`} value={w.text} onCommit={(text) => run({ type: 'word/text', lineId: line.id, index: k, text })} />
+              <NumberField
+                label={`Начало слова ${k + 1}, мс`}
+                value={w.start_ms}
+                min={0}
+                max={duration}
+                onCommit={(v) => run({ type: 'word/timing', lineId: line.id, index: k, startMs: v })}
+              />
+              <NumberField
+                label={`Конец слова ${k + 1}, мс`}
+                value={w.end_ms}
+                min={0}
+                max={duration}
+                onCommit={(v) => run({ type: 'word/timing', lineId: line.id, index: k, endMs: v })}
+              />
+              {isLowConfidence(w.confidence) && <LowConfidence />}
+              {k > 0 && (
+                <button type="button" onClick={() => act(splitLineAction(line.id, w.start_ms))}>
+                  Разделить строку перед словом {k + 1}
+                </button>
+              )}
+            </div>
+          ))}
+        </fieldset>
+      )}
+    </li>
+  )
+}

@@ -2,6 +2,15 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { ApiError, isAbort } from '../api/client'
 import { createChildRevision, getRevision, listRevisions, type FieldError, type Revision } from '../api/revisions'
 import { useOptionalAuth } from '../auth/AuthProvider'
+import {
+  applyLyricsAction,
+  createLyricsHistory,
+  validateLyrics,
+  validateVisualizer,
+  type LyricsAction,
+  type LyricsHistory,
+  type LyricsResult,
+} from './lyricsReducer'
 import { createHistory, scoreReducer, validateScore, type ScoreAction, type ScoreHistory } from './scoreReducer'
 import type { Lyrics, Score, Visualizer } from './types'
 
@@ -21,7 +30,15 @@ import type { Lyrics, Score, Visualizer } from './types'
 //     offered. Nothing is ever silently overwritten;
 //   - a network failure keeps the edits ("offline") and retries on retry()
 //     or when the browser reports it is back online;
-//   - 422 exposes the server's field errors; 401 expires the session.
+//   - 422 exposes the server's field errors; 401 expires the session;
+//   - every save carries the complete score, lyrics and visualizer; any of
+//     them failing local validation blocks the save ('invalid') while the
+//     edits stay visible locally.
+//
+// Score and lyrics keep separate undo histories (dispatch / dispatchLyrics
+// with history/undo|redo). Editors with their own save path (production
+// metadata) register through registerExternal so `dirty`, saveNow() and the
+// navigation guard cover them too.
 
 export type LoadState = 'loading' | 'error' | 'no-revision' | 'ready'
 export type SaveState = 'saved' | 'pending' | 'saving' | 'offline' | 'conflict' | 'invalid' | 'error'
@@ -38,18 +55,33 @@ export interface RevisionRef {
   version: number
 }
 
+/** An unsaved edit kept outside the revision documents (e.g. production metadata). */
+export interface ExternalEdit {
+  dirty: boolean
+  /** Stores the edit; rejects when it could not be stored. */
+  save(): Promise<void>
+}
+
 export interface RevisionContextValue {
   productionId: string
   load: LoadState
   revision: RevisionRef | null
   history: ScoreHistory | null
   score: Score | null
+  lyricsHistory: LyricsHistory | null
   lyrics: Lyrics | null
   visualizer: Visualizer | null
   save: SaveStatus
-  /** True while local edits are not yet stored in a revision. */
+  /** True while local edits are not yet stored (in a revision or by a registered external editor). */
   dirty: boolean
   dispatch(action: ScoreAction): void
+  /** Applies a lyrics edit; a refused edit changes nothing and says why. */
+  dispatchLyrics(action: LyricsAction): LyricsResult
+  setVisualizer(visualizer: Visualizer): void
+  /** Registers (or, with null, removes) an unsaved edit that saveNow() and the leave guard must cover. */
+  registerExternal(key: string, edit: ExternalEdit | null): void
+  /** The ID of the newest stored revision, read synchronously (e.g. right after saveNow()). */
+  latestRevisionId(): string | null
   /**
    * Saves every local edit now, including edits made while a save is in
    * flight, and resolves once all are stored. Rejects with SaveFailedError
@@ -77,6 +109,7 @@ export const CHANGE_SUMMARY = 'Автосохранение редактора'
 const RevisionContext = createContext<RevisionContextValue | null>(null)
 
 const SAVED: SaveStatus = { state: 'saved', fieldErrors: [] }
+const EMPTY_LYRICS: Lyrics = { schema_version: 1, duration_ms: 1, language: 'ru', lines: [] }
 
 function asFieldErrors(fields: unknown): FieldError[] {
   if (!Array.isArray(fields)) return []
@@ -100,17 +133,20 @@ export function RevisionProvider({
   const [load, setLoad] = useState<LoadState>('loading')
   const [revision, setRevision] = useState<RevisionRef | null>(null)
   const [history, setHistory] = useState<ScoreHistory | null>(null)
-  const [lyrics, setLyrics] = useState<Lyrics | null>(null)
+  const [lyricsHistory, setLyricsHistory] = useState<LyricsHistory | null>(null)
   const [visualizer, setVisualizer] = useState<Visualizer | null>(null)
   const [save, setSave] = useState<SaveStatus>(SAVED)
-  const [dirty, setDirty] = useState(false)
+  const [docsDirty, setDirty] = useState(false)
+  const [externals, setExternals] = useState<Record<string, ExternalEdit>>({})
+  const externalsRef = useRef(externals)
+  externalsRef.current = externals
 
   // Mutable autosave machinery; refs so callbacks always see the latest.
   const m = useRef({
     disposed: false,
     revision: null as RevisionRef | null,
     history: null as ScoreHistory | null,
-    lyrics: null as Lyrics | null,
+    lyrics: null as LyricsHistory | null,
     visualizer: null as Visualizer | null,
     editSeq: 0,
     savedSeq: 0,
@@ -142,14 +178,14 @@ export function RevisionProvider({
     s.timer = null
     s.revision = { id: rev.id, number: rev.number, version: rev.version }
     s.history = createHistory(rev.score)
-    s.lyrics = rev.lyrics
+    s.lyrics = createLyricsHistory(rev.lyrics)
     s.visualizer = rev.visualizer
     s.editSeq = 0
     s.savedSeq = 0
     s.conflict = false
     setRevision(s.revision)
     setHistory(s.history)
-    setLyrics(rev.lyrics)
+    setLyricsHistory(s.lyrics)
     setVisualizer(rev.visualizer)
     setSave(SAVED)
     setDirty(false)
@@ -169,10 +205,12 @@ export function RevisionProvider({
 
   flushRef.current = () => {
     const s = m.current
-    if (s.disposed || s.conflict || s.inFlight || !s.revision || !s.history) return
+    if (s.disposed || s.conflict || s.inFlight || !s.revision || !s.history || !s.lyrics || !s.visualizer) return
     if (s.editSeq === s.savedSeq) return
     const score = s.history.present
-    const local = validateScore(score)
+    const lyrics = s.lyrics.present
+    const visualizer = s.visualizer
+    const local = [...validateScore(score), ...validateLyrics(lyrics), ...validateVisualizer(visualizer)]
     if (local.length > 0) {
       setSave({ state: 'invalid', fieldErrors: local })
       settleWaiters('invalid')
@@ -185,7 +223,7 @@ export function RevisionProvider({
     setSave({ state: 'saving', fieldErrors: [] })
     createChildRevision(
       base.id,
-      { base_version: base.version, score, lyrics: s.lyrics!, visualizer: s.visualizer!, change_summary: CHANGE_SUMMARY },
+      { base_version: base.version, score, lyrics, visualizer, change_summary: CHANGE_SUMMARY },
       ctrl.signal,
     ).then(
       (rev) => {
@@ -269,6 +307,16 @@ export function RevisionProvider({
     }
   }, [productionId, applyLoaded])
 
+  /** Records one local edit of any document and schedules the autosave. */
+  const edited = useCallback(() => {
+    const s = m.current
+    s.editSeq++
+    setDirty(true)
+    if (s.conflict) return
+    if (!s.inFlight) setSave({ state: 'pending', fieldErrors: [] })
+    schedule()
+  }, [schedule])
+
   const dispatch = useCallback(
     (action: ScoreAction) => {
       const s = m.current
@@ -276,17 +324,55 @@ export function RevisionProvider({
       const next = scoreReducer(s.history, action)
       if (next === s.history) return
       s.history = next
-      s.editSeq++
       setHistory(next)
-      setDirty(true)
-      if (s.conflict) return
-      if (!s.inFlight) setSave({ state: 'pending', fieldErrors: [] })
-      schedule()
+      edited()
     },
-    [schedule],
+    [edited],
   )
 
-  const saveNow = useCallback((): Promise<void> => {
+  const dispatchLyrics = useCallback(
+    (action: LyricsAction): LyricsResult => {
+      const s = m.current
+      if (!s.lyrics || s.disposed) {
+        return { history: s.lyrics ?? createLyricsHistory(EMPTY_LYRICS), applied: false, error: 'Текст ещё не загружен', warnings: [] }
+      }
+      const res = applyLyricsAction(s.lyrics, action)
+      if (!res.applied) return res
+      s.lyrics = res.history
+      setLyricsHistory(res.history)
+      edited()
+      return res
+    },
+    [edited],
+  )
+
+  const setVisualizerDoc = useCallback(
+    (next: Visualizer) => {
+      const s = m.current
+      if (!s.visualizer || s.disposed) return
+      if (JSON.stringify(next) === JSON.stringify(s.visualizer)) return
+      s.visualizer = next
+      setVisualizer(next)
+      edited()
+    },
+    [edited],
+  )
+
+  const latestRevisionId = useCallback(() => m.current.revision?.id ?? null, [])
+
+  const registerExternal = useCallback((key: string, edit: ExternalEdit | null) => {
+    setExternals((prev) => {
+      if (edit === null) {
+        if (!(key in prev)) return prev
+        const next = { ...prev }
+        delete next[key]
+        return next
+      }
+      return { ...prev, [key]: edit }
+    })
+  }, [])
+
+  const saveDocs = useCallback((): Promise<void> => {
     const s = m.current
     if (s.conflict) return Promise.reject(new SaveFailedError('conflict'))
     if (!s.history || s.editSeq === s.savedSeq) return Promise.resolve()
@@ -297,6 +383,11 @@ export function RevisionProvider({
     }
     return done
   }, [])
+
+  const saveNow = useCallback((): Promise<void> => {
+    const pending = Object.values(externalsRef.current).filter((e) => e.dirty)
+    return Promise.all([saveDocs(), ...pending.map((e) => e.save())]).then(() => undefined)
+  }, [saveDocs])
 
   const retry = useCallback(() => {
     const s = m.current
@@ -345,7 +436,7 @@ export function RevisionProvider({
       base_version: s.revision?.version ?? null,
       exported_at: new Date().toISOString(),
       score: s.history.present,
-      lyrics: s.lyrics,
+      lyrics: s.lyrics?.present ?? null,
       visualizer: s.visualizer,
     }
     const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' })
@@ -360,6 +451,7 @@ export function RevisionProvider({
     setTimeout(() => URL.revokeObjectURL(url), 0)
   }, [productionId])
 
+  const dirty = docsDirty || Object.values(externals).some((e) => e.dirty)
   const value = useMemo<RevisionContextValue>(
     () => ({
       productionId,
@@ -367,17 +459,23 @@ export function RevisionProvider({
       revision,
       history,
       score: history?.present ?? null,
-      lyrics,
+      lyricsHistory,
+      lyrics: lyricsHistory?.present ?? null,
       visualizer,
       save,
       dirty,
       dispatch,
+      dispatchLyrics,
+      setVisualizer: setVisualizerDoc,
+      registerExternal,
+      latestRevisionId,
       saveNow,
       retry,
       reloadFromServer,
       downloadLocalCopy,
     }),
-    [productionId, load, revision, history, lyrics, visualizer, save, dirty, dispatch, saveNow, retry, reloadFromServer, downloadLocalCopy],
+    [productionId, load, revision, history, lyricsHistory, visualizer, save, dirty, dispatch, dispatchLyrics, setVisualizerDoc,
+      registerExternal, latestRevisionId, saveNow, retry, reloadFromServer, downloadLocalCopy],
   )
   return <RevisionContext.Provider value={value}>{children}</RevisionContext.Provider>
 }

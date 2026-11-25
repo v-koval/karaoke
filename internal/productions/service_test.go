@@ -104,11 +104,36 @@ UNION SELECT storage_key FROM deletion_tasks WHERE requested_by = ANY($1::uuid[]
 	for _, k := range keys {
 		_ = e.store.Delete(ctx, k)
 	}
+	// Published packages and their assets are immutable (triggers): only those
+	// rows are removed with triggers disabled (which also disables FK
+	// cascades), in their own transaction; everything else cascades normally.
+	if tx, err := e.pool.Begin(ctx); err == nil {
+		ok := true
+		for _, q := range []string{
+			`SET LOCAL session_replication_role = replica`,
+			`DELETE FROM packages WHERE production_id IN (SELECT id FROM productions WHERE created_by = ANY($1::uuid[]))`,
+			`DELETE FROM assets WHERE storage_key LIKE 'packages/%' AND production_id IN (SELECT id FROM productions WHERE created_by = ANY($1::uuid[]))`,
+		} {
+			var args []any
+			if strings.Contains(q, "$1") {
+				args = []any{e.users}
+			}
+			if _, err := tx.Exec(ctx, q, args...); err != nil {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			_ = tx.Commit(ctx)
+		} else {
+			_ = tx.Rollback(ctx)
+		}
+	}
 	for _, q := range []string{
-		`DELETE FROM packages WHERE production_id IN (SELECT id FROM productions WHERE created_by = ANY($1::uuid[]))`,
 		`DELETE FROM deletion_tasks WHERE requested_by = ANY($1::uuid[])`,
 		`UPDATE productions SET source_id = NULL, current_revision_id = NULL, published_revision_id = NULL WHERE created_by = ANY($1::uuid[])`,
 		`DELETE FROM productions WHERE created_by = ANY($1::uuid[])`,
+		`DELETE FROM soundfonts WHERE created_by = ANY($1::uuid[])`,
 		`DELETE FROM users WHERE id = ANY($1::uuid[])`,
 	} {
 		_, _ = e.pool.Exec(ctx, q, e.users)
@@ -570,8 +595,15 @@ VALUES ($1::uuid, 1, 1, '{}', '{}', '{}', $2::uuid) RETURNING id::text`, p.ID, u
 VALUES ($1::uuid, $2::uuid, 'manifest', 'packages/' || $1 || '/manifest.json', 'application/json', 2, repeat('a', 64)) RETURNING id::text`, p.ID, rev).Scan(&assetID); err != nil {
 		t.Fatal(err)
 	}
-	if err := e.pool.QueryRow(ctx, `INSERT INTO packages (production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by)
-VALUES ($1::uuid, $2::uuid, 1, repeat('b', 64), $3::uuid, $4::uuid) RETURNING id::text`, p.ID, rev, assetID, u.ID).Scan(&pkgID); err != nil {
+	var sf string
+	if err := e.pool.QueryRow(ctx, `INSERT INTO soundfonts (name, version, license_text, storage_key, sha256, created_by, size_bytes)
+VALUES ('SF', '1', 'free', 'soundfonts/' || gen_random_uuid() || '/x.sf2', encode(sha256(gen_random_uuid()::text::bytea), 'hex'), $1::uuid, 1)
+RETURNING id::text`, u.ID).Scan(&sf); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.pool.QueryRow(ctx, `INSERT INTO packages (production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by,
+  soundfont_id, duration_ms, manifest)
+VALUES ($1::uuid, $2::uuid, 1, repeat('b', 64), $3::uuid, $4::uuid, $5::uuid, 1000, '{}') RETURNING id::text`, p.ID, rev, assetID, u.ID, sf).Scan(&pkgID); err != nil {
 		t.Fatal(err)
 	}
 	return pkgID, assetID

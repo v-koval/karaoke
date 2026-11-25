@@ -28,6 +28,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /v1/productions/{id}/source-complete", staff(h.sourceComplete))
 	mux.Handle("DELETE /v1/productions/{id}/source", auth.RequireRole(auth.RoleAdmin)(http.HandlerFunc(h.deleteSource)))
 	mux.Handle("GET /v1/productions/{id}/source-url", staff(h.sourceURL))
+	mux.Handle("POST /v1/productions/{id}/cover-upload", staff(h.coverUpload))
+	mux.Handle("POST /v1/productions/{id}/cover-complete", staff(h.coverComplete))
+	mux.Handle("GET /v1/productions/{id}/covers", staff(h.listCovers))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -180,4 +183,52 @@ func (h *Handler) sourceURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, u)
+}
+
+func (h *Handler) coverUpload(w http.ResponseWriter, r *http.Request) {
+	var in CoverUploadRequest
+	if !decode(w, r, &in) {
+		return
+	}
+	tk, err := h.api.RequestCoverUpload(r.Context(), actor(r), r.PathValue("id"), in)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, tk)
+}
+
+func (h *Handler) coverComplete(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Key string `json:"key"`
+	}
+	if !decode(w, r, &in) {
+		return
+	}
+	if in.Key == "" {
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_key", "key is required")
+		return
+	}
+	res, err := h.api.CompleteCoverUpload(r.Context(), actor(r), r.PathValue("id"), in.Key)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	status := http.StatusOK
+	if res.Created {
+		status = http.StatusCreated
+	}
+	writeJSON(w, status, res)
+}
+
+func (h *Handler) listCovers(w http.ResponseWriter, r *http.Request) {
+	items, err := h.api.ListCovers(r.Context(), actor(r), r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	if items == nil {
+		items = []ListedCover{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"items": items})
 }

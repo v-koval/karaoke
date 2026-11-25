@@ -132,3 +132,55 @@ export function putSource(ticket: UploadTicket, file: Blob, opts: PutOptions = {
     xhr.send(file)
   })
 }
+
+export type ProductionPatch = Partial<CreateProductionInput>
+
+/** PATCH /v1/productions/{id}: title, artist and language only. */
+export function updateProduction(id: string, patch: ProductionPatch, signal?: AbortSignal): Promise<Production> {
+  return apiFetch<Production>(at(id), { method: 'PATCH', body: JSON.stringify(patch), signal })
+}
+
+export interface SignedUrl {
+  url: string
+  expires_at: string
+}
+
+/** A short-lived signed GET of the production's original source (owner editor or admin). */
+export function getSourceUrl(id: string, signal?: AbortSignal): Promise<SignedUrl> {
+  return apiFetch<SignedUrl>(`${at(id)}/source-url`, { signal })
+}
+
+// ---- covers (internal/productions cover.go) ----
+
+export const COVER_TYPES = ['image/jpeg', 'image/png'] as const
+export const MAX_COVER_BYTES = 10 * 1024 * 1024
+
+export interface Cover {
+  id: string
+  production_id: string
+  mime: 'image/jpeg' | 'image/png'
+  size_bytes: number
+  sha256: string
+  width: number
+  height: number
+  created_at: string
+}
+
+export interface ListedCover extends Cover {
+  /** Signed GET for previews; expires like other signed URLs. */
+  url: string
+  expires_at: string
+}
+
+export async function listCovers(id: string, signal?: AbortSignal): Promise<ListedCover[]> {
+  const res = await apiFetch<{ items: ListedCover[] }>(`${at(id)}/covers`, { signal })
+  return res.items
+}
+
+export function requestCoverUpload(id: string, req: { content_type: string; size: number }, signal?: AbortSignal): Promise<UploadTicket> {
+  return apiFetch<UploadTicket>(`${at(id)}/cover-upload`, { method: 'POST', body: JSON.stringify(req), signal })
+}
+
+export function completeCoverUpload(id: string, key: string, signal?: AbortSignal): Promise<{ cover: Cover; created: boolean }> {
+  return apiFetch<{ cover: Cover; created: boolean }>(`${at(id)}/cover-complete`, { method: 'POST', body: JSON.stringify({ key }), signal })
+}

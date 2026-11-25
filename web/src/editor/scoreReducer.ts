@@ -309,7 +309,7 @@ export function scoreReducer(state: ScoreHistory, action: ScoreAction): ScoreHis
 }
 
 export interface LocalFieldError {
-  document: 'score'
+  document: 'score' | 'lyrics' | 'visualizer'
   path: string
   message: string
 }
