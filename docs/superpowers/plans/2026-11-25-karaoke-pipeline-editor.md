@@ -76,11 +76,14 @@ Worker claim response:
   "lease_token": "opaque-random-token",
   "production_id": "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f",
   "revision_id": null,
+  "input_hash": "<sha256>",
   "input": {"source_key": "sources/e0af75c1-b57f-4a24-b2ff-a0f775aaf37f/<sha256>"},
   "parameters": {"whisper_model": "small", "demucs_model": "htdemucs"},
   "attempt": 1
 }
 ```
+
+The claim request is `{"worker_id": "...", "kinds": ["ingest", "separate"]}`: `kinds` (required, at least one value of the job kind enum) lists the kinds the worker has handlers for, and the API leases only queued jobs of those kinds; other kinds stay queued, untouched, for a worker that supports them (added in Task 7 so a media-only worker never fails `transcribe_lyrics` before Task 8 exists). `input_hash` (added in Task 7) is the job's idempotency hash, the source SHA-256 for ingest and `sha256(canonical {"kind","input"})` for later stages; workers use it for deterministic artifact keys instead of re-implementing the Go hashing.
 
 `input` is the job's explicit, deterministic `jobs.input` column (migration `000004_job_inputs.sql`), never derived at claim time and never a mutable upload key. Ingest input is `{"source_key": <immutable sources/{production}/{sha256} key>}`. Each later automatic stage receives the completed stage's input plus that stage's output under the completed kind, e.g. `separate` gets `{"source_key": ..., "ingest": {...}}` and `transcribe_score` gets `source_key`, `ingest`, `separate` and `transcribe_lyrics`. `attempt` is the 1-based attempt number (for worker logs). An empty queue answers `204 No Content`.
 
@@ -1158,7 +1161,7 @@ POST /internal/v1/assets/sign
 Implemented contract (corrections recorded during Task 6):
 
 - Internal routes accept only `Authorization: Bearer <WORKER_TOKEN>` (SHA-256 of both sides, then constant-time compare); a staff session is not a worker credential and the worker token is not a staff session. Bodies are strict JSON (unknown fields 400); internal bodies are limited to 1 MiB.
-- Claim body `{"worker_id"}` (1-128 of `[A-Za-z0-9._:@-]`). Claim first requeues expired leases, then in one statement leases the oldest available queued job (`ORDER BY available_at, created_at, id ... FOR UPDATE SKIP LOCKED`), sets `attempts = attempts + 1`, `lease_owner`, `heartbeat_at = now()`, `lease_expires_at = now() + 15 min` and stores only `sha256(lease_token)`. The raw 256-bit token (raw URL base64) exists only in the response. All lease times use the database clock.
+- Claim body `{"worker_id", "kinds"}` (`worker_id` 1-128 of `[A-Za-z0-9._:@-]`; `kinds` corrected in Task 7: required, non-empty, every value a `job_kind`, else 422 `invalid_kinds`; the claim query adds `kind = ANY(kinds)`, so unsupported queued jobs are neither leased nor failed, and the response carries `input_hash`). Claim first requeues expired leases, then in one statement leases the oldest available queued job (`ORDER BY available_at, created_at, id ... FOR UPDATE SKIP LOCKED`), sets `attempts = attempts + 1`, `lease_owner`, `heartbeat_at = now()`, `lease_expires_at = now() + 15 min` and stores only `sha256(lease_token)`. The raw 256-bit token (raw URL base64) exists only in the response. All lease times use the database clock.
 - Every lease mutation (heartbeat, checkpoint, complete, fail, sign) locks the production row (`FOR NO KEY UPDATE`) and then the job row, the same order as source detachment, and requires `status = 'leased'`, an unexpired lease and a constant-time hash match. Anything else, including unknown or malformed job IDs, is 409 `lease_lost`.
 - Expired leases are requeued (`attempts` unchanged, lease fields cleared) by `RequeueExpired`, which runs on every claim and every 30 s in the API (stopped and awaited on shutdown). An expired lease with `attempts >= 3` fails the job with `{"code":"lease_expired",...}` and, for pipeline kinds, the production.
 - Fail body `{lease_token, code (snake_case, at most 64), message (at most 2000 bytes), retryable}` is stored as the job `error`. Retryable with `attempts < 3`: requeue with `available_at = now() + Backoff(attempts)`, `Backoff(n) = 2^n s` capped at 30 s. Otherwise the job fails and a pipeline kind sets the production `failed` with `last_error` (only while it is `processing`). Render kinds never change production status here (Task 11).
@@ -1178,7 +1181,7 @@ Create `main.py`:
 ```python
 def run_forever(config, client, dispatcher) -> None:
     while not client.stopped:
-        job = client.claim()
+        job = client.claim(dispatcher.supported_kinds)  # kinds added in Task 7
         if job is None:
             client.interruptible_sleep(2.0)
             continue
@@ -1210,7 +1213,8 @@ Expected: PASS. Commit Go and Python queue changes with `feat: add durable cpu w
 **Files:**
 - Create: `worker/karaoke_worker/adapters/ffmpeg.py`, `worker/karaoke_worker/adapters/demucs.py`
 - Create: `worker/karaoke_worker/adapters/base.py`, `worker/karaoke_worker/pipeline.py`
-- Test: `worker/tests/test_ffmpeg.py`, `worker/tests/test_demucs.py`
+- Test: `worker/tests/test_ffmpeg.py`, `worker/tests/test_demucs.py`, `worker/tests/test_adapters_base.py`, `worker/tests/test_pipeline.py`, `internal/jobs/media_test.go`
+- Modify: `worker/karaoke_worker/main.py`, `worker/karaoke_worker/api_client.py` (claim kinds, `Job.input_hash`), `internal/jobs/*` (claim kind filter, `input_hash` in claims, ingest metadata persistence), `cmd/api/main.go` (`MaxDurationMS`)
 
 - [ ] **Step 1: Write failing subprocess contract tests**
 
@@ -1273,6 +1277,19 @@ Return typed artifacts with relative key, MIME, size and SHA-256. FFmpeg exits, 
 
 On `ingest.complete`, Go stores duration and enqueues `separate`; on `separate.complete`, Go enqueues `transcribe_lyrics`. `transcribe_lyrics.complete` enqueues `transcribe_score`.
 
+Implemented contract (corrections recorded during Task 7):
+
+- `run_bounded(command, timeout, cancel_event, *, failure_code="process_failed", cwd, env, max_capture=64 KiB)` uses `subprocess.Popen` with an argument list (never a shell), its own process group (`start_new_session` on POSIX, `CREATE_NEW_PROCESS_GROUP` on Windows) and kills only that group/tree on timeout or cancellation (`killpg` TERM then KILL; `taskkill /T /F` on Windows). stdout/stderr are captured up to `max_capture` bytes each (FFprobe JSON uses 1 MiB) and never copied into error messages. Errors: `tool_unavailable` (cannot start, not retryable), `process_timeout` and `process_cancelled` (retryable), `process_interrupted` (POSIX signal death not sent by us, retryable), otherwise `failure_code` (not retryable). `StageError(code, message, retryable=False)` requires a snake_case code and strips control characters, truncating the message to 2000 bytes; `classify_error` keeps all three fields.
+- FFmpeg ingest: size over the limit `source_too_large`; FFprobe nonzero exit `unsupported_media`; unparsable/odd JSON `invalid_probe`; no audio stream `missing_audio`; unknown or non-positive duration `invalid_duration`; duration over the limit `duration_exceeded` (checked before decoding); FFmpeg failure `decode_failed`; output that is not one 44.1 kHz stereo `pcm_s16le` stream `invalid_output`. All are not retryable. `media_kind` is `video` when a video stream other than attached cover art exists. `technical` holds only scalar fields (`format_name`, `duration_ms`, `bit_rate`, `size_bytes`, `audio_streams`, `audio{codec_name,sample_rate,channels,channel_layout}`, optional `video{codec_name,width,height}`), never container tags. Limits: `MAX_DURATION_MS` / `MAX_SOURCE_BYTES` from the worker environment (same names and defaults as the API); job parameters `max_duration_ms` / `max_source_bytes` may only tighten them.
+- Demucs: `[sys.executable, "-m", "demucs", "-n", model, "--device", "cpu", "-o", out, working.wav]`; model from job parameter `demucs_model`, else `DEMUCS_MODEL`, default `htdemucs`, validated as `^[a-z0-9][a-z0-9_]{0,31}$` (`invalid_parameter`). A nonzero exit is `separation_failed`; a missing, empty, symlinked or out-of-workspace stem is `invalid_output`. Weights download on first use into the Torch/Hugging Face cache (`TORCH_HOME`/`HF_HOME`; demucs 4.1 uses the Hugging Face hub), which deployments mount as a volume.
+- Artifact: `{"kind","storage_key","mime","size_bytes","sha256"}` with sha256/size streamed from the local file. Key: `productions/{production_id}/working/{stage}/{input_hash}/{filename}` (UUID, snake_case stage, 64 lowercase hex, `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$` file name without `..`). Kinds: `normalized_audio`, `stem_vocals|drums|bass|other`, `stage_manifest`.
+- Stage outputs: ingest `{"working_wav": artifact, "duration_ms": int > 0, "media_kind": "audio"|"video", "technical": object}`; separate `{"vocals", "drums", "bass", "other": artifact, "model": str}`. Next-stage inputs therefore read `input.ingest.working_wav` and `input.separate.vocals`.
+- Each stage uploads its artifacts, checkpoints them, then uploads `stage.json` (`{"version":1,"stage","input_hash","output","artifacts"}`, `contract_json_dumps`) last, and completes with artifacts plus the manifest as assets. A re-run first downloads the manifest and every listed artifact; when all exist under their deterministic keys with matching size and SHA-256 the stored output is completed again without FFmpeg/Demucs. A 404 or any mismatch recomputes and overwrites the same keys (assets upsert by key, so nothing duplicates). Ingest also verifies the downloaded source against the SHA-256 in its key (`source_integrity`), separate verifies `working_wav` (`input_integrity`); malformed inputs are `invalid_input`. All not retryable.
+- Each job runs in its own `tempfile.mkdtemp` workspace (under `KARAOKE_WORKSPACE_DIR` if set), removed in `finally`. The dispatcher heartbeat runs throughout; `ctx.lease_lost` is the subprocess cancel event, a cancelled subprocess or lost lease raises `LeaseLost` (no completion, no failure report) and every upload/checkpoint checks the lease first. Timeouts: `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600).
+- `default_handlers()` registers `ingest` and `separate` only, and the worker claims with exactly those kinds.
+- Go ingest completion validates the output above (`working_wav` under the job production's working prefix, integer `duration_ms` in `1..MAX_DURATION_MS`, `media_kind`, object `technical`; else 422 `invalid_output`, nothing changes) and, in the completion transaction before enqueueing `separate`, sets `productions.duration_ms` and the live source's `duration_ms`, `media_kind` and `technical` (the source must still be the job's `source_key`, else 409 `source_changed`).
+- `uv sync --locked --extra media` cannot install on Windows: `basic-pitch` pulls `tensorflow-io-gcs-filesystem`, which has Linux wheels only. Linux/the worker image is unaffected; on Windows the slow Demucs test runs in a separate venv with the locked `demucs`/`torch` versions (see README).
+
 - [ ] **Step 5: Run real media smoke test and commit**
 
 Generate a two-second tone using FFmpeg and run ingest + Demucs on CPU. Mark Demucs `slow`; assert four non-empty WAV files with matching duration within 20 ms.
@@ -1281,9 +1298,10 @@ Run fast tests plus the slow test once, then commit:
 
 ```bash
 uv sync --locked --project worker --extra dev --extra media
-uv run --locked --directory worker pytest -m 'not slow'
+uv run --locked --directory worker pytest -m 'not slow' --strict-markers
 uv run --locked --directory worker pytest tests/test_demucs.py -m slow -q
-git add worker && git commit -m "feat: add cpu media ingest and stem separation"
+go test ./... -count=1   # with KARAOKE_TEST_DATABASE_URL and KARAOKE_TEST_S3_ENDPOINT
+git add worker internal cmd docs README.md && git commit -m "feat: add cpu media ingest and stem separation"
 ```
 
 ---

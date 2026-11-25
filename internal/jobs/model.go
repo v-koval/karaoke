@@ -25,6 +25,14 @@ const (
 	MaxBackoff = 30 * time.Second
 )
 
+// jobKinds is the job_kind enum: the kinds a worker may name in a claim.
+var jobKinds = map[string]bool{"ingest": true, "separate": true, "transcribe_lyrics": true, "transcribe_score": true,
+	"render_preview": true, "render_package": true}
+
+// DefaultMaxDurationMS bounds ingest durations when Options leaves it unset
+// (the MAX_DURATION_MS default).
+const DefaultMaxDurationMS = 1_200_000
+
 // Pipeline kinds run automatically after source upload and drive the
 // production status. Render kinds are recognized here; their publication
 // behaviour belongs to the render task.
@@ -58,13 +66,16 @@ type Job struct {
 }
 
 // Claim is the worker's view of a freshly leased job. LeaseToken is the only
-// copy of the raw token; the database stores its SHA-256.
+// copy of the raw token; the database stores its SHA-256. InputHash is the
+// job's idempotency hash (the source SHA-256 for ingest, the canonical stage
+// hash afterwards); workers use it for deterministic artifact keys.
 type Claim struct {
 	ID           string          `json:"id"`
 	Kind         string          `json:"kind"`
 	LeaseToken   string          `json:"lease_token"`
 	ProductionID string          `json:"production_id"`
 	RevisionID   *string         `json:"revision_id"`
+	InputHash    string          `json:"input_hash"`
 	Input        json.RawMessage `json:"input"`
 	Parameters   json.RawMessage `json:"parameters"`
 	Attempt      int             `json:"attempt"`
@@ -128,7 +139,7 @@ type API interface {
 	List(ctx context.Context, actor auth.User, productionID string) ([]Job, error)
 	Cancel(ctx context.Context, actor auth.User, id string) (Job, error)
 	Retry(ctx context.Context, actor auth.User, id string) (Job, error)
-	Claim(ctx context.Context, workerID string) (Claim, bool, error)
+	Claim(ctx context.Context, workerID string, kinds []string) (Claim, bool, error)
 	Heartbeat(ctx context.Context, id, leaseToken string) (Lease, error)
 	Checkpoint(ctx context.Context, id string, in CheckpointInput) error
 	Complete(ctx context.Context, id string, in CompleteInput) error

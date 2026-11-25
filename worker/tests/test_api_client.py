@@ -28,6 +28,7 @@ CLAIM_BODY = {
     "lease_token": LEASE,
     "production_id": PROD_ID,
     "revision_id": None,
+    "input_hash": "ab" * 32,
     "input": {"source_key": f"sources/{PROD_ID}/" + "ab" * 32},
     "parameters": {"whisper_model": "small", "demucs_model": "htdemucs"},
     "attempt": 1,
@@ -65,21 +66,30 @@ def job():
     return Job.from_claim(CLAIM_BODY)
 
 
-def test_claim_204_returns_none_and_sends_bearer_and_worker_id():
+def test_claim_204_returns_none_and_sends_bearer_worker_id_and_sorted_kinds():
     rec = Recorder(httpx.Response(204))
     c = client_for(rec)
-    assert c.claim() is None
+    assert c.claim(["separate", "ingest"]) is None
     req = rec.requests[0]
     assert req.method == "POST"
     assert req.url == "http://api.test/internal/v1/jobs/claim"
     assert req.headers["Authorization"] == "Bearer " + TOKEN
-    assert json.loads(req.content) == {"worker_id": "cpu-1"}
+    assert json.loads(req.content) == {"worker_id": "cpu-1", "kinds": ["ingest", "separate"]}
+
+
+@pytest.mark.parametrize("kinds", [[], ["bogus"], ["ingest", "Ingest"]])
+def test_claim_requires_known_kinds(kinds):
+    rec = Recorder(httpx.Response(204))
+    with pytest.raises(ValueError):
+        client_for(rec).claim(kinds)
+    assert rec.requests == []
 
 
 def test_claim_returns_typed_job():
     rec = Recorder(httpx.Response(200, json=CLAIM_BODY))
-    j = client_for(rec).claim()
+    j = client_for(rec).claim(["ingest"])
     assert isinstance(j, Job)
+    assert j.input_hash == "ab" * 32
     assert (j.id, j.kind, j.production_id, j.revision_id, j.attempt) == (JOB_ID, "ingest", PROD_ID, None, 1)
     assert j.input["source_key"].startswith(f"sources/{PROD_ID}/")
     assert j.parameters["demucs_model"] == "htdemucs"
@@ -90,7 +100,13 @@ def test_claim_returns_typed_job():
 def test_claim_rejects_malformed_job_body():
     rec = Recorder(httpx.Response(200, json={"id": JOB_ID}))
     with pytest.raises(RequestRejected):
-        client_for(rec).claim()
+        client_for(rec).claim(["ingest"])
+
+
+def test_claim_requires_input_hash():
+    body = {k: v for k, v in CLAIM_BODY.items() if k != "input_hash"}
+    with pytest.raises(RequestRejected):
+        client_for(Recorder(httpx.Response(200, json=body))).claim(["ingest"])
 
 
 def test_heartbeat_409_raises_lease_lost():
@@ -122,7 +138,7 @@ def test_5xx_is_raised_without_retry():
 def test_connection_errors_are_retried_a_bounded_number_of_times():
     rec = Recorder(httpx.ConnectError("connection refused"))
     with pytest.raises(ApiUnavailable) as info:
-        client_for(rec, connect_retries=2).claim()
+        client_for(rec, connect_retries=2).claim(["ingest"])
     assert len(rec.requests) == 3  # one try plus two retries
     assert TOKEN not in str(info.value) and TOKEN not in repr(info.value)
     assert info.value.__cause__ is None
@@ -130,7 +146,7 @@ def test_connection_errors_are_retried_a_bounded_number_of_times():
 
 def test_connection_error_then_success():
     rec = Recorder(httpx.ConnectError("refused"), httpx.Response(204))
-    assert client_for(rec).claim() is None
+    assert client_for(rec).claim(["ingest"]) is None
     assert len(rec.requests) == 2
 
 
@@ -231,8 +247,10 @@ class FakeClient:
         self.completed = []
         self.heartbeats = 0
         self.heartbeat_error = None
+        self.claimed_kinds = []
 
-    def claim(self):
+    def claim(self, kinds):
+        self.claimed_kinds.append(list(kinds))
         if not self.jobs:
             self.stopped = True
             return None
@@ -260,6 +278,8 @@ def test_run_forever_polls_dispatches_and_fails_on_exception():
     calls = []
 
     class D:
+        supported_kinds = ["ingest", "separate"]
+
         def dispatch(self, job):
             calls.append(job.id)
             if len(calls) == 2:
@@ -268,6 +288,7 @@ def test_run_forever_polls_dispatches_and_fails_on_exception():
     run_forever(config(), c, D())
     assert c.sleeps and c.sleeps[0] == 2.0
     assert calls == [JOB_ID, JOB_ID]
+    assert c.claimed_kinds and all(k == ["ingest", "separate"] for k in c.claimed_kinds)
     assert len(c.failed) == 1
     err = c.failed[0][1]
     assert (err.code, err.retryable) == ("internal_error", False)
@@ -278,6 +299,8 @@ def test_run_forever_does_not_fail_a_lost_lease():
     c = FakeClient([job()])
 
     class D:
+        supported_kinds = ["ingest"]
+
         def dispatch(self, job):
             raise LeaseLost(409, "lease_lost", "gone")
 

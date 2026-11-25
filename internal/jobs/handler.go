@@ -144,12 +144,13 @@ func (h *Handler) retry(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) claim(w http.ResponseWriter, r *http.Request) {
 	var in struct {
-		WorkerID string `json:"worker_id"`
+		WorkerID string   `json:"worker_id"`
+		Kinds    []string `json:"kinds"`
 	}
 	if !decode(w, r, maxStaffBody, &in) {
 		return
 	}
-	c, ok, err := h.api.Claim(r.Context(), in.WorkerID)
+	c, ok, err := h.api.Claim(r.Context(), in.WorkerID, in.Kinds)
 	if err != nil {
 		writeError(w, r, err)
 		return

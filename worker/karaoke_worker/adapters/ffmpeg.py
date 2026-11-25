@@ -1,0 +1,150 @@
+"""FFprobe inspection and FFmpeg normalization to the working WAV.
+
+Ingest probes the source with JSON output first, so missing audio, an unknown
+duration or a duration over the limit are rejected before any full decode.
+The first audio stream is then decoded to 44.1 kHz stereo 16-bit PCM
+(``working.wav``), and the result is probed again to prove its format.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from .base import MAX_CAPTURE, StageError, run_bounded
+
+SAMPLE_RATE = 44100
+CHANNELS = 2
+WORKING_NAME = "working.wav"
+_PROBE_CAPTURE = 1 << 20  # ffprobe JSON for files with many streams/chapters
+
+
+@dataclass(frozen=True)
+class IngestResult:
+    path: Path
+    duration_ms: int
+    media_kind: str  # "audio" | "video"
+    technical: dict[str, Any] = field(default_factory=dict)
+
+
+def probe(path: Path, *, timeout: float, cancel_event: threading.Event | None) -> dict:
+    command = ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)]
+    done = run_bounded(command, timeout, cancel_event, failure_code="unsupported_media", max_capture=_PROBE_CAPTURE)
+    try:
+        body = json.loads(done.stdout.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise StageError("invalid_probe", "FFprobe did not return valid JSON", False) from None
+    if not isinstance(body, dict) or not isinstance(body.get("streams", []), list) or not isinstance(body.get("format", {}), dict):
+        raise StageError("invalid_probe", "FFprobe JSON has an unexpected shape", False)
+    body.setdefault("streams", [])
+    body.setdefault("format", {})
+    if not all(isinstance(s, dict) for s in body["streams"]):
+        raise StageError("invalid_probe", "FFprobe JSON has an unexpected shape", False)
+    return body
+
+
+def _seconds(value: Any) -> float | None:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def _int(value: Any) -> int | None:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _text(value: Any, limit: int = 64) -> str | None:
+    return value[:limit] if isinstance(value, str) and value else None
+
+
+def _compact(d: dict) -> dict:
+    return {k: v for k, v in d.items() if v is not None}
+
+
+def audio_streams(body: dict) -> list[dict]:
+    return [s for s in body["streams"] if s.get("codec_type") == "audio"]
+
+
+def _is_video(stream: dict) -> bool:
+    disposition = stream.get("disposition") if isinstance(stream.get("disposition"), dict) else {}
+    return stream.get("codec_type") == "video" and not disposition.get("attached_pic")
+
+
+def duration_ms(body: dict) -> int:
+    """Duration from the container, else the first audio stream."""
+    audio = audio_streams(body)
+    for candidate in (body["format"].get("duration"), audio[0].get("duration") if audio else None):
+        seconds = _seconds(candidate)
+        if seconds is not None and seconds > 0:
+            ms = int(round(seconds * 1000))
+            if ms > 0:
+                return ms
+    raise StageError("invalid_duration", "The media duration is unknown or not positive", False)
+
+
+def summarize(body: dict) -> tuple[int, str, dict]:
+    """Return (duration_ms, media_kind, technical summary) of a probed source.
+
+    The summary holds a few scalar fields only; container tags and other
+    free-form metadata are deliberately left out.
+    """
+    audio = audio_streams(body)
+    if not audio:
+        raise StageError("missing_audio", "The source has no audio stream", False)
+    ms = duration_ms(body)
+    video = next((s for s in body["streams"] if _is_video(s)), None)
+    first = audio[0]
+    technical = _compact({
+        "format_name": _text(body["format"].get("format_name"), 128),
+        "duration_ms": ms,
+        "bit_rate": _int(body["format"].get("bit_rate")),
+        "size_bytes": _int(body["format"].get("size")),
+        "audio_streams": len(audio),
+        "audio": _compact({
+            "codec_name": _text(first.get("codec_name")),
+            "sample_rate": _int(first.get("sample_rate")),
+            "channels": _int(first.get("channels")),
+            "channel_layout": _text(first.get("channel_layout")),
+        }),
+    })
+    if video is not None:
+        technical["video"] = _compact({"codec_name": _text(video.get("codec_name")), "width": _int(video.get("width")),
+                                       "height": _int(video.get("height"))})
+    return ms, ("video" if video is not None else "audio"), technical
+
+
+def ingest(source: Path, workdir: Path, *, max_duration_ms: int, max_source_bytes: int, timeout: float,
+           cancel_event: threading.Event | None) -> IngestResult:
+    """Validate ``source`` and normalize its first audio stream to ``workdir/working.wav``."""
+    source, workdir = Path(source), Path(workdir)
+    size = source.stat().st_size
+    if size <= 0:
+        raise StageError("unsupported_media", "The source is empty", False)
+    if size > max_source_bytes:
+        raise StageError("source_too_large", f"The source is {size} bytes; the limit is {max_source_bytes}", False)
+    ms, media_kind, technical = summarize(probe(source, timeout=timeout, cancel_event=cancel_event))
+    if ms > max_duration_ms:
+        raise StageError("duration_exceeded", f"The media is {ms} ms long; the limit is {max_duration_ms} ms", False)
+
+    workdir.mkdir(parents=True, exist_ok=True)
+    working = workdir / WORKING_NAME
+    run_bounded(["ffmpeg", "-nostdin", "-y", "-i", str(source), "-map", "0:a:0", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS),
+                 "-sample_fmt", "s16", str(working)], timeout, cancel_event, failure_code="decode_failed", max_capture=MAX_CAPTURE)
+    if not working.is_file() or working.stat().st_size == 0:
+        raise StageError("invalid_output", "FFmpeg produced no working audio", False)
+    out = probe(working, timeout=timeout, cancel_event=cancel_event)
+    streams = audio_streams(out)
+    ok = (len(streams) == 1 and streams[0].get("codec_name") == "pcm_s16le" and _int(streams[0].get("sample_rate")) == SAMPLE_RATE
+          and _int(streams[0].get("channels")) == CHANNELS)
+    if not ok:
+        raise StageError("invalid_output", "The working audio is not 44.1 kHz stereo 16-bit PCM", False)
+    return IngestResult(path=working, duration_ms=ms, media_kind=media_kind, technical=technical)

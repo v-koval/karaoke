@@ -11,6 +11,7 @@ import (
 	"log"
 	"mime"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -31,6 +32,9 @@ type Options struct {
 	LeaseDuration time.Duration
 	// SignTTL defaults to SignTTL and is capped at it.
 	SignTTL time.Duration
+	// MaxDurationMS bounds the duration an ingest completion may report; it
+	// defaults to DefaultMaxDurationMS.
+	MaxDurationMS int64
 }
 
 type Service struct {
@@ -47,6 +51,9 @@ func NewService(repo *Repository, signer Signer, opts Options) *Service {
 	}
 	if opts.SignTTL <= 0 || opts.SignTTL > SignTTL {
 		opts.SignTTL = SignTTL
+	}
+	if opts.MaxDurationMS <= 0 {
+		opts.MaxDurationMS = DefaultMaxDurationMS
 	}
 	return &Service{repo: repo, signer: signer, opts: opts}
 }
@@ -85,12 +92,22 @@ const (
 
 // ---- worker protocol ----
 
-// Claim requeues expired leases, then leases the oldest available job for
-// workerID with a fresh random 256-bit token. Only the token's SHA-256 is
-// stored; the raw token exists solely in the returned Claim.
-func (s *Service) Claim(ctx context.Context, workerID string) (Claim, bool, error) {
+// Claim requeues expired leases, then leases the oldest available job of one
+// of kinds (the worker's supported kinds) for workerID with a fresh random
+// 256-bit token. Queued jobs of other kinds stay queued, untouched, for a
+// worker that supports them. Only the token's SHA-256 is stored; the raw
+// token exists solely in the returned Claim.
+func (s *Service) Claim(ctx context.Context, workerID string, kinds []string) (Claim, bool, error) {
 	if !workerIDRe.MatchString(workerID) {
 		return Claim{}, false, invalid("invalid_worker_id", "worker_id must be 1-128 characters of letters, digits and ._:@-")
+	}
+	if len(kinds) == 0 || len(kinds) > 2*len(jobKinds) {
+		return Claim{}, false, invalid("invalid_kinds", "kinds must list at least one supported job kind")
+	}
+	for _, k := range kinds {
+		if !jobKinds[k] {
+			return Claim{}, false, invalid("invalid_kinds", "kinds must contain only known job kinds")
+		}
 	}
 	if _, err := s.RequeueExpired(ctx); err != nil {
 		return Claim{}, false, err
@@ -99,7 +116,7 @@ func (s *Service) Claim(ctx context.Context, workerID string) (Claim, bool, erro
 	if err != nil {
 		return Claim{}, false, err
 	}
-	c, ok, err := s.repo.claim(ctx, workerID, hash, s.opts.LeaseDuration)
+	c, ok, err := s.repo.claim(ctx, workerID, kinds, hash, s.opts.LeaseDuration)
 	if err != nil || !ok {
 		return Claim{}, false, err
 	}
@@ -276,8 +293,50 @@ func (s *Service) Complete(ctx context.Context, id string, in CompleteInput) err
 	}
 	id = strings.ToLower(id)
 	return s.withProduction(ctx, id, in.LeaseToken, in.Assets, func() error {
-		return s.repo.complete(ctx, id, in, func(l leased) (*next, error) { return nextJob(l, in.Output) })
+		return s.repo.complete(ctx, id, in, s.ingestMetadata, func(l leased) (*next, error) { return nextJob(l, in.Output) })
 	})
+}
+
+// ingestMeta is what an ingest completion persists on the production and its
+// source.
+type ingestMeta struct {
+	DurationMS int64
+	MediaKind  string
+	Technical  json.RawMessage
+}
+
+var errInvalidIngestOutput = invalid("invalid_output",
+	"ingest output needs working_wav (an artifact under the working prefix), duration_ms (a positive integer within the limit), media_kind (audio or video) and technical (an object)")
+
+// ingestMetadata validates the ingest output of the leased job l:
+// {"working_wav": artifact, "duration_ms": 0 < int <= MaxDurationMS,
+// "media_kind": "audio"|"video", "technical": object}.
+func (s *Service) ingestMetadata(l leased, output json.RawMessage) (ingestMeta, error) {
+	var out struct {
+		WorkingWAV *AssetInput      `json:"working_wav"`
+		DurationMS *json.RawMessage `json:"duration_ms"`
+		MediaKind  string           `json:"media_kind"`
+		Technical  *json.RawMessage `json:"technical"`
+	}
+	if err := json.Unmarshal(output, &out); err != nil || out.WorkingWAV == nil || out.DurationMS == nil || out.Technical == nil {
+		return ingestMeta{}, errInvalidIngestOutput
+	}
+	// A plain JSON integer only: strings, fractions and exponents are refused.
+	ms, err := strconv.ParseInt(string(bytes.TrimSpace(*out.DurationMS)), 10, 64)
+	if err != nil || ms <= 0 || ms > s.opts.MaxDurationMS {
+		return ingestMeta{}, errInvalidIngestOutput
+	}
+	if out.MediaKind != "audio" && out.MediaKind != "video" {
+		return ingestMeta{}, errInvalidIngestOutput
+	}
+	tech := bytes.TrimSpace(*out.Technical)
+	if len(tech) == 0 || tech[0] != '{' {
+		return ingestMeta{}, errInvalidIngestOutput
+	}
+	if checkAssets(l.ProductionID, []AssetInput{*out.WorkingWAV}) != nil {
+		return ingestMeta{}, errInvalidIngestOutput
+	}
+	return ingestMeta{DurationMS: ms, MediaKind: out.MediaKind, Technical: json.RawMessage(tech)}, nil
 }
 
 // Fail records a structured worker error. A retryable error with attempts

@@ -56,16 +56,17 @@ func rawOrNull(b []byte) json.RawMessage {
 
 func interval(d time.Duration) float64 { return d.Seconds() }
 
-// claim leases the oldest available queued job. SKIP LOCKED lets concurrent
-// claimers pass over a row another transaction is leasing, so no job is ever
-// leased twice and claimers never block each other.
-func (r *Repository) claim(ctx context.Context, owner string, tokenHash []byte, lease time.Duration) (Claim, bool, error) {
+// claim leases the oldest available queued job whose kind is in kinds; jobs of
+// other kinds are not touched. SKIP LOCKED lets concurrent claimers pass over
+// a row another transaction is leasing, so no job is ever leased twice and
+// claimers never block each other.
+func (r *Repository) claim(ctx context.Context, owner string, kinds []string, tokenHash []byte, lease time.Duration) (Claim, bool, error) {
 	var c Claim
 	var input, params []byte
 	err := r.pool.QueryRow(ctx, `
 WITH next AS (
   SELECT id FROM jobs
-  WHERE status = 'queued' AND available_at <= now()
+  WHERE status = 'queued' AND available_at <= now() AND kind = ANY($4::job_kind[])
   ORDER BY available_at, created_at, id
   LIMIT 1
   FOR UPDATE SKIP LOCKED
@@ -73,8 +74,8 @@ WITH next AS (
 UPDATE jobs j SET status = 'leased', attempts = j.attempts + 1, lease_owner = $1, lease_token_hash = $2,
   lease_expires_at = now() + make_interval(secs => $3), heartbeat_at = now(), updated_at = now()
 FROM next WHERE j.id = next.id
-RETURNING j.id::text, j.kind::text, j.production_id::text, j.revision_id::text, j.input, j.parameters, j.attempts`,
-		owner, tokenHash, interval(lease)).Scan(&c.ID, &c.Kind, &c.ProductionID, &c.RevisionID, &input, &params, &c.Attempt)
+RETURNING j.id::text, j.kind::text, j.production_id::text, j.revision_id::text, j.input_hash, j.input, j.parameters, j.attempts`,
+		owner, tokenHash, interval(lease), kinds).Scan(&c.ID, &c.Kind, &c.ProductionID, &c.RevisionID, &c.InputHash, &input, &params, &c.Attempt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Claim{}, false, nil
 	}
@@ -323,8 +324,17 @@ type next struct {
 	Input     json.RawMessage
 }
 
-func (r *Repository) complete(ctx context.Context, id string, in CompleteInput, plan func(leased) (*next, error)) error {
+func (r *Repository) complete(ctx context.Context, id string, in CompleteInput, ingest func(leased, json.RawMessage) (ingestMeta, error), plan func(leased) (*next, error)) error {
 	return r.withLease(ctx, id, in.LeaseToken, func(tx pgx.Tx, l leased) error {
+		if l.Kind == "ingest" {
+			meta, err := ingest(l, in.Output)
+			if err != nil {
+				return err
+			}
+			if err := persistIngest(ctx, tx, l, meta); err != nil {
+				return err
+			}
+		}
 		if err := upsertAssets(ctx, tx, l, in.Assets); err != nil {
 			return err
 		}
@@ -358,6 +368,29 @@ WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
 		}
 		return err
 	})
+}
+
+// persistIngest stores the probed duration on the production, and duration,
+// media kind and technical summary on the live source the ingest job read
+// (input.source_key), inside the completion transaction.
+func persistIngest(ctx context.Context, tx pgx.Tx, l leased, meta ingestMeta) error {
+	var in struct {
+		SourceKey string `json:"source_key"`
+	}
+	_ = json.Unmarshal(l.Input, &in)
+	tag, err := tx.Exec(ctx, `
+UPDATE sources s SET duration_ms = $2, media_kind = $3, technical = $4
+FROM productions p
+WHERE p.id = $1::uuid AND s.id = p.source_id AND s.production_id = p.id AND s.deleted_at IS NULL AND s.storage_key = $5`,
+		l.ProductionID, meta.DurationMS, meta.MediaKind, []byte(meta.Technical), in.SourceKey)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return errSourceChanged
+	}
+	_, err = tx.Exec(ctx, `UPDATE productions SET duration_ms = $2, updated_at = now() WHERE id = $1::uuid`, l.ProductionID, meta.DurationMS)
+	return err
 }
 
 func (r *Repository) fail(ctx context.Context, id string, in FailInput, backoff func(int) time.Duration) (Job, error) {

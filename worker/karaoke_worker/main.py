@@ -51,6 +51,8 @@ class HandlerResult:
 
 
 class UnsupportedJob(Exception):
+    """Defensive: claims name supported kinds, so this means a bypassed contract."""
+
     code = "unsupported_kind"
     retryable = False
 
@@ -79,6 +81,11 @@ class Dispatcher:
         self.client = client
         self.handlers = dict(handlers)
         self.heartbeat_interval = heartbeat_interval
+
+    @property
+    def supported_kinds(self) -> list[str]:
+        """Kinds sent with every claim, so the API leases only these."""
+        return sorted(self.handlers)
 
     def _heartbeat(self, ctx: JobContext, stop: threading.Event) -> None:
         while not stop.wait(self.heartbeat_interval):
@@ -134,10 +141,17 @@ def classify_error(exc: BaseException) -> WorkerError:
 
 
 def run_forever(config: ClientConfig, client: Any, dispatcher: Any) -> None:
-    """Claim and dispatch one job at a time until the client is stopped."""
+    """Claim and dispatch one job at a time until the client is stopped.
+
+    Claims name the dispatcher's supported kinds; jobs of other kinds stay
+    queued for a worker that supports them instead of failing here.
+    """
+    kinds = list(dispatcher.supported_kinds)
+    if not kinds:
+        raise SystemExit("worker has no stage handlers")
     while not client.stopped:
         try:
-            job = client.claim()
+            job = client.claim(kinds)
         except (ApiUnavailable, ServerError) as exc:
             log.warning("claim failed: %s", type(exc).__name__)
             client.interruptible_sleep(POLL_INTERVAL)
@@ -173,9 +187,11 @@ def load_config(env: Mapping[str, str] = os.environ) -> ClientConfig:
     )
 
 
-def default_handlers() -> dict[str, Handler]:
-    """Stage handlers; media and model stages are registered by later tasks."""
-    return {}
+def default_handlers(env: Mapping[str, str] = os.environ) -> dict[str, Handler]:
+    """Stage handlers: CPU ingest and separation. Lyrics and score arrive later."""
+    from .pipeline import Settings, make_handlers
+
+    return make_handlers(Settings.from_env(env))
 
 
 def main() -> None:

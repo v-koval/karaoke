@@ -149,13 +149,15 @@ func TestSourceCompleteToSeparateJobEndToEnd(t *testing.T) {
 		Assets: []AssetInput{{Kind: "normalized_audio", StorageKey: wav, MIME: "audio/wav", SizeBytes: 88200, SHA256: sha("wav")}}}); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{"normalized_key":"` + wav + `","duration_ms":2000}`)}); err != nil {
+	out, _ := json.Marshal(map[string]any{"working_wav": map[string]any{"kind": "normalized_audio", "storage_key": wav, "mime": "audio/wav", "size_bytes": 88200, "sha256": sha("wav")},
+		"duration_ms": 2000, "media_kind": "audio", "technical": map[string]any{"format_name": "mp3"}})
+	if err := f.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: out}); err != nil {
 		t.Fatal(err)
 	}
 	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind='separate'`, p.ID); n != 1 {
 		t.Fatalf("separate jobs %d", n)
 	}
-	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind='separate' AND status='queued' AND input->>'source_key'=$2 AND input->'ingest'->>'normalized_key'=$3`, p.ID, finalKey, wav); n != 1 {
+	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind='separate' AND status='queued' AND input->>'source_key'=$2 AND input->'ingest'->'working_wav'->>'storage_key'=$3`, p.ID, finalKey, wav); n != 1 {
 		t.Fatal("separate job input does not carry the source key and ingest output")
 	}
 	if n := f.count(t, `SELECT count(*) FROM assets WHERE production_id=$1::uuid AND storage_key=$2`, p.ID, wav); n != 1 {
@@ -234,7 +236,7 @@ func TestStaleRetryAfterIdenticalReattachIsRejected(t *testing.T) {
 		if j.Kind != kind {
 			t.Fatalf("claimed %s, want %s", j.Kind, kind)
 		}
-		if err := f.svc.Complete(ctx, j.ID, CompleteInput{LeaseToken: j.LeaseToken, Output: json.RawMessage(`{"ok":true}`)}); err != nil {
+		if err := f.svc.Complete(ctx, j.ID, CompleteInput{LeaseToken: j.LeaseToken, Output: stageOutput(prod{ID: p.ID, SHA: sha(string(body))}, kind)}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -361,7 +363,7 @@ func TestSignedWorkerURLsAgainstMinIO(t *testing.T) {
 	svc := NewService(e.repo, st, Options{})
 	p := e.production(t, e.user(t, "editor"))
 	id := e.enqueue(t, p, "ingest")
-	c, ok, err := svc.Claim(ctx, "w")
+	c, ok, err := svc.Claim(ctx, "w", allKinds)
 	if err != nil || !ok || c.ID != id {
 		t.Fatalf("claim %+v %v %v", c, ok, err)
 	}

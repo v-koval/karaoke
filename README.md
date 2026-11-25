@@ -47,6 +47,20 @@ The `internal/jobs` queue tests create their own scratch database next to `KARAO
 
 Optional: `KARAOKE_TEST_S3_BUCKET` (default `karaoke-test`, created if missing), `KARAOKE_TEST_S3_ACCESS_KEY` / `KARAOKE_TEST_S3_SECRET_KEY` (default `karaoke` / `karaoke-local-only`). Production tests need both the database and S3 variables. Tests delete only the users, productions and objects they create; the `karaoke-test` bucket itself is kept.
 
+## Worker media tests
+
+The fast worker suite (`make test-worker`) mocks FFmpeg/Demucs at the `run_bounded` boundary and also runs a real FFmpeg smoke test (a generated two-second tone; skipped when `ffmpeg`/`ffprobe` are not on `PATH`). The real CPU Demucs test is marked `slow`:
+
+```sh
+uv sync --locked --project worker --extra dev --extra media
+export TORCH_HOME=/path/outside/git/torch HF_HOME=/path/outside/git/hf   # model cache (htdemucs, about 80 MB on first run)
+uv run --locked --directory worker pytest tests/test_demucs.py -m slow -q -s
+```
+
+The `media` extra cannot be installed on Windows (`basic-pitch` depends on `tensorflow-io-gcs-filesystem`, which ships Linux wheels only). On Windows, run the Demucs test from a separate virtual environment holding the locked `demucs`/`torch` versions plus the dev requirements (`uv export --locked --project worker --extra dev --no-hashes --no-emit-project`), with `PYTHONPATH=worker`.
+
+Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory).
+
 ## Object storage
 
 The API ensures `S3_BUCKET` exists at startup and exits with an error if storage is unreachable. `S3_ENDPOINT` is used for API/worker traffic and signing worker URLs; `S3_PUBLIC_ENDPOINT` signs browser URLs (source upload and preview). Source uploads go straight from the browser to S3 with a five-minute presigned PUT whose `Content-Type` and `Content-Length` are signed, to the server-generated upload key `sources/{production_id}/uploads/{ticket_id}`. The API then verifies size and type, streams the object to compute its SHA-256 (conditional on its ETag), and server-side copies those exact bytes (`CopySourceIfMatch`) to the immutable key `sources/{production_id}/{sha256}` before enqueuing ingest. No presigned URL ever covers the immutable key.

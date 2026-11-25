@@ -30,6 +30,10 @@ import httpx
 
 _MAX_MESSAGE = 500
 
+# Every job kind the API knows (the job_kind enum). A worker claims only the
+# kinds it has handlers for; other queued jobs stay queued for other workers.
+JOB_KINDS = frozenset({"ingest", "separate", "transcribe_lyrics", "transcribe_score", "render_preview", "render_package"})
+
 
 @dataclass(frozen=True)
 class ClientConfig:
@@ -47,6 +51,7 @@ class Job:
     kind: str
     production_id: str
     revision_id: str | None
+    input_hash: str
     input: Mapping[str, Any]
     parameters: Mapping[str, Any]
     attempt: int
@@ -60,6 +65,7 @@ class Job:
                 kind=str(body["kind"]),
                 production_id=str(body["production_id"]),
                 revision_id=body.get("revision_id"),
+                input_hash=body["input_hash"],
                 input=dict(body["input"]),
                 parameters=dict(body["parameters"]),
                 attempt=int(body.get("attempt", 1)),
@@ -67,6 +73,8 @@ class Job:
             )
         except (KeyError, TypeError, ValueError):
             raise RequestRejected(200, "invalid_claim", "Claim response is missing required fields") from None
+        if not isinstance(job.input_hash, str) or not job.input_hash:
+            raise RequestRejected(200, "invalid_claim", "Claim response is missing required fields")
         return job
 
 
@@ -231,8 +239,12 @@ class ApiClient:
 
     # ---- protocol ----
 
-    def claim(self) -> Job | None:
-        body = self._call("/internal/v1/jobs/claim", {"worker_id": self.config.worker_id})
+    def claim(self, kinds: Iterable[str]) -> Job | None:
+        """Lease the oldest available job of one of ``kinds`` (sent sorted)."""
+        wanted = sorted(set(kinds))
+        if not wanted or not all(k in JOB_KINDS for k in wanted):
+            raise ValueError("claim needs at least one known job kind")
+        body = self._call("/internal/v1/jobs/claim", {"worker_id": self.config.worker_id, "kinds": wanted})
         return None if body is None else Job.from_claim(body)
 
     def heartbeat(self, job: Job) -> str:

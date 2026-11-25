@@ -48,6 +48,7 @@ type fakeAPI struct {
 	user     auth.User
 	prodID   string
 	workerID string
+	kinds    []string
 	id       string
 	ckpt     CheckpointInput
 	compl    CompleteInput
@@ -68,12 +69,12 @@ func (f *fakeAPI) Retry(_ context.Context, u auth.User, id string) (Job, error) 
 	f.calls, f.user, f.id = append(f.calls, "retry"), u, id
 	return Job{ID: id, Status: "queued"}, f.err
 }
-func (f *fakeAPI) Claim(_ context.Context, workerID string) (Claim, bool, error) {
-	f.calls, f.workerID = append(f.calls, "claim"), workerID
+func (f *fakeAPI) Claim(_ context.Context, workerID string, kinds []string) (Claim, bool, error) {
+	f.calls, f.workerID, f.kinds = append(f.calls, "claim"), workerID, kinds
 	if !f.claimOK {
 		return Claim{}, false, f.err
 	}
-	return Claim{ID: jid, Kind: "ingest", LeaseToken: leaseTok, ProductionID: pidC, Input: json.RawMessage(`{"source_key":"sources/p/abc"}`), Parameters: json.RawMessage(`{"whisper_model":"small"}`), Attempt: 1}, true, f.err
+	return Claim{ID: jid, Kind: "ingest", LeaseToken: leaseTok, ProductionID: pidC, InputHash: strings.Repeat("ab", 32), Input: json.RawMessage(`{"source_key":"sources/p/abc"}`), Parameters: json.RawMessage(`{"whisper_model":"small"}`), Attempt: 1}, true, f.err
 }
 func (f *fakeAPI) Heartbeat(_ context.Context, id, token string) (Lease, error) {
 	f.calls, f.id, f.token = append(f.calls, "heartbeat"), id, token
@@ -186,12 +187,12 @@ func TestInternalRoutesRequireWorkerToken(t *testing.T) {
 
 func TestClaimRoute(t *testing.T) {
 	hs := newHarness(t)
-	rec := hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/claim", `{"worker_id":"cpu-1"}`)
-	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 || hs.api.workerID != "cpu-1" {
-		t.Fatalf("empty claim %d %q", rec.Code, rec.Body)
+	rec := hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/claim", `{"worker_id":"cpu-1","kinds":["ingest","separate"]}`)
+	if rec.Code != http.StatusNoContent || rec.Body.Len() != 0 || hs.api.workerID != "cpu-1" || strings.Join(hs.api.kinds, ",") != "ingest,separate" {
+		t.Fatalf("empty claim %d %q kinds %v", rec.Code, rec.Body, hs.api.kinds)
 	}
 	hs.api.claimOK = true
-	rec = hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/claim", `{"worker_id":"cpu-1"}`)
+	rec = hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/claim", `{"worker_id":"cpu-1","kinds":["ingest"]}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("claim %d %s", rec.Code, rec.Body)
 	}
@@ -199,12 +200,12 @@ func TestClaimRoute(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	for _, k := range []string{"id", "kind", "lease_token", "production_id", "revision_id", "input", "parameters", "attempt"} {
+	for _, k := range []string{"id", "kind", "lease_token", "production_id", "revision_id", "input_hash", "input", "parameters", "attempt"} {
 		if _, ok := got[k]; !ok {
 			t.Errorf("claim response lacks %q: %s", k, rec.Body)
 		}
 	}
-	if len(got) != 8 || string(got["revision_id"]) != "null" || string(got["lease_token"]) != `"`+leaseTok+`"` || string(got["input"]) != `{"source_key":"sources/p/abc"}` {
+	if len(got) != 9 || string(got["input_hash"]) != `"`+strings.Repeat("ab", 32)+`"` || string(got["revision_id"]) != "null" || string(got["lease_token"]) != `"`+leaseTok+`"` || string(got["input"]) != `{"source_key":"sources/p/abc"}` {
 		t.Fatalf("claim body %s", rec.Body)
 	}
 	if rec := hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/claim", `{"worker_id":"w","extra":1}`); rec.Code != http.StatusBadRequest {

@@ -195,9 +195,34 @@ func (e *env) productionStatus(t *testing.T, id string) (string, map[string]any)
 	return st, m
 }
 
+// allKinds is every job kind; tests that are not about kind filtering claim
+// as a worker supporting all of them.
+var allKinds = []string{"ingest", "separate", "transcribe_lyrics", "transcribe_score", "render_preview", "render_package"}
+
+// ingestOutput is a valid ingest completion body for a production whose
+// ingest input hash is hash.
+func ingestOutput(productionID, hash string, durationMS int) json.RawMessage {
+	b, _ := json.Marshal(map[string]any{
+		"working_wav": map[string]any{"kind": "normalized_audio", "storage_key": WorkingPrefix(productionID) + "ingest/" + hash + "/working.wav",
+			"mime": "audio/wav", "size_bytes": 352844, "sha256": strings.Repeat("0f", 32)},
+		"duration_ms": durationMS,
+		"media_kind":  "audio",
+		"technical":   map[string]any{"format_name": "mp3", "audio": map[string]any{"codec_name": "mp3", "channels": 2}},
+	})
+	return b
+}
+
+// stageOutput is a valid completion body for kind.
+func stageOutput(p prod, kind string) json.RawMessage {
+	if kind == "ingest" {
+		return ingestOutput(p.ID, p.SHA, 2000)
+	}
+	return json.RawMessage(`{"stage":"` + kind + `"}`)
+}
+
 func (e *env) claim(t *testing.T) Claim {
 	t.Helper()
-	c, ok, err := e.svc.Claim(context.Background(), "worker-1")
+	c, ok, err := e.svc.Claim(context.Background(), "worker-1", allKinds)
 	if err != nil || !ok {
 		t.Fatalf("claim: ok=%v err=%v", ok, err)
 	}
@@ -287,7 +312,7 @@ func TestClaimReturnsNothingWhenQueueEmptyOrNotYetAvailable(t *testing.T) {
 	p := e.production(t, e.user(t, "editor"))
 	id := e.enqueue(t, p, "ingest")
 	e.exec(t, `UPDATE jobs SET available_at = now() + interval '1 hour' WHERE id=$1::uuid`, id)
-	if _, ok, err := e.svc.Claim(context.Background(), "w"); ok || err != nil {
+	if _, ok, err := e.svc.Claim(context.Background(), "w", allKinds); ok || err != nil {
 		t.Fatalf("claim on delayed queue: ok=%v err=%v", ok, err)
 	}
 }
@@ -295,7 +320,7 @@ func TestClaimReturnsNothingWhenQueueEmptyOrNotYetAvailable(t *testing.T) {
 func TestClaimValidatesWorkerID(t *testing.T) {
 	e := newEnv(t)
 	for _, w := range []string{"", "   ", strings.Repeat("w", 129), "bad\nid"} {
-		if _, _, err := e.svc.Claim(context.Background(), w); !errors.Is(err, ErrInvalid) {
+		if _, _, err := e.svc.Claim(context.Background(), w, allKinds); !errors.Is(err, ErrInvalid) {
 			t.Errorf("worker_id %q: want invalid, got %v", w, err)
 		}
 	}
@@ -319,7 +344,7 @@ func TestConcurrentClaimsNeverLeaseTheSameJob(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			c, ok, err := e.svc.Claim(context.Background(), "worker-"+string(rune('a'+i)))
+			c, ok, err := e.svc.Claim(context.Background(), "worker-"+string(rune('a'+i)), allKinds)
 			if err != nil {
 				errs <- err
 				return
@@ -368,7 +393,7 @@ func TestClaimSkipsLockedRows(t *testing.T) {
 	}
 	short, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
-	c, ok, err := e.svc.Claim(short, "w")
+	c, ok, err := e.svc.Claim(short, "w", allKinds)
 	if err != nil || !ok || c.ID != second {
 		t.Fatalf("claim blocked on or returned the locked row: %+v ok=%v err=%v", c, ok, err)
 	}
@@ -489,7 +514,7 @@ func TestRetryableFailureBacksOffThenFailsAfterThreeAttempts(t *testing.T) {
 			if j.Status != "queued" || r.Status != "queued" || r.AvailableIn < want-1.5 || r.AvailableIn > want+0.5 {
 				t.Fatalf("attempt %d: status %s available in %.2fs, want ~%vs", attempt, r.Status, r.AvailableIn, want)
 			}
-			if _, ok, err := e.svc.Claim(ctx, "w"); ok || err != nil {
+			if _, ok, err := e.svc.Claim(ctx, "w", allKinds); ok || err != nil {
 				t.Fatalf("job claimable before backoff elapsed: %v %v", ok, err)
 			}
 			if st, _ := e.productionStatus(t, p.ID); st != "processing" {
@@ -679,7 +704,7 @@ func TestCompletionAdvancesPipelineExactlyOnce(t *testing.T) {
 	p := e.production(t, e.user(t, "editor"))
 	id := e.enqueue(t, p, "ingest")
 	c := e.claim(t)
-	out := json.RawMessage(`{"normalized_key":"productions/` + p.ID + `/working/ingest/abc/working.wav","duration_ms":2000}`)
+	out := ingestOutput(p.ID, p.SHA, 2000)
 	if err := e.svc.Complete(ctx, id, CompleteInput{LeaseToken: c.LeaseToken, Output: out}); err != nil {
 		t.Fatal(err)
 	}
@@ -731,7 +756,7 @@ func TestPipelineStagesChainToNeedsEditing(t *testing.T) {
 			t.Fatal(err)
 		}
 		hashes = append(hashes, h)
-		if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{"stage":"` + kind + `"}`)}); err != nil {
+		if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: stageOutput(p, kind)}); err != nil {
 			t.Fatal(err)
 		}
 		st, _ := e.productionStatus(t, p.ID)
@@ -885,7 +910,7 @@ func TestRetryOnlyFailedJobs(t *testing.T) {
 	}
 	id := e.enqueue(t, p, "ingest")
 	c := e.claim(t)
-	if err := e.svc.Complete(ctx, id, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{}`)}); err != nil {
+	if err := e.svc.Complete(ctx, id, CompleteInput{LeaseToken: c.LeaseToken, Output: ingestOutput(p.ID, p.SHA, 2000)}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.svc.Retry(ctx, ed, id); !errors.Is(err, ErrConflict) {
@@ -996,7 +1021,7 @@ func TestRetryLatestFailedStageOfCurrentChain(t *testing.T) {
 	p := e.production(t, ed)
 	e.enqueue(t, p, "ingest")
 	c := e.claim(t)
-	if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{"d":1}`)}); err != nil {
+	if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: ingestOutput(p.ID, p.SHA, 1000)}); err != nil {
 		t.Fatal(err)
 	}
 	sep := e.claim(t)
