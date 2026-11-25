@@ -986,7 +986,7 @@ http.SetCookie(w, &http.Cookie{
 })
 ```
 
-Add a double-submit CSRF cookie `karaoke_csrf` with `HttpOnly: false`; mutating `/v1/` requests must match its value to `X-CSRF-Token`. Login is limited to five failures per IP and account per minute using an in-memory limiter suitable for the single API process.
+Add a double-submit CSRF cookie `karaoke_csrf` with `HttpOnly: false`; mutating `/v1/` requests must match its value to `X-CSRF-Token`. Login is limited to five attempts per IP and normalized email per rolling minute using an in-memory limiter suitable for the single API process. Each attempt atomically reserves a slot under the limiter mutex before any store lookup or Argon2 work, so concurrent attempts count toward the limit and at most five password evaluations can begin; a successful login resets the key. All Argon2 work (hashing, verification, the unknown-user dummy verification and bootstrap) is bounded by a process-wide semaphore of 2 with a 2-second bounded wait; on timeout login returns 503 `password_service_busy`.
 
 - [ ] **Step 4: Add routes and bootstrap admin**
 

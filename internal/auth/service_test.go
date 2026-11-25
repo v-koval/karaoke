@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -26,6 +27,7 @@ type fakeStore struct {
 	mu       sync.Mutex
 	users    map[string]UserRecord // by email
 	sessions map[string]SessionRecord
+	lookups  atomic.Int32
 }
 
 func newFakeStore() *fakeStore {
@@ -51,6 +53,7 @@ func (f *fakeStore) addUser(email, role string, active bool) UserRecord {
 }
 
 func (f *fakeStore) UserByEmail(_ context.Context, email string) (UserRecord, error) {
+	f.lookups.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	u, ok := f.users[email]
@@ -254,13 +257,13 @@ func TestLimiterBoundsMemory(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := newLimiter(5, time.Minute, 100, func() time.Time { return now })
 	for i := 0; i < 1000; i++ {
-		l.Fail("key-" + time.Duration(i).String())
+		l.Reserve("key-" + time.Duration(i).String())
 	}
 	if n := l.size(); n > 100 {
 		t.Fatalf("limiter grew to %d", n)
 	}
 	now = now.Add(2 * time.Minute)
-	l.Fail("fresh")
+	l.Reserve("fresh")
 	if n := l.size(); n != 1 {
 		t.Fatalf("stale keys not swept: %d", n)
 	}

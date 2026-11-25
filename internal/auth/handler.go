@@ -58,6 +58,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "60")
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many login attempts; try again later")
 		return
+	case errors.Is(err, ErrPasswordServiceBusy):
+		w.Header().Set("Retry-After", "2")
+		writeError(w, http.StatusServiceUnavailable, "password_service_busy", "Service busy; try again shortly")
+		return
 	case errors.Is(err, ErrInvalidCredentials):
 		writeError(w, http.StatusUnauthorized, "invalid_credentials", "Invalid email or password")
 		return

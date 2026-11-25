@@ -72,7 +72,7 @@ type Service struct {
 	now     func() time.Time
 	limiter *limiter
 
-	dummyOnce sync.Once
+	dummyMu   sync.Mutex
 	dummyHash string
 }
 
@@ -131,22 +131,31 @@ func limiterKey(client, email string) string {
 func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error) {
 	email := NormalizeEmail(in.Email)
 	key := limiterKey(in.Client, email)
-	if !s.limiter.Allow(key) {
+	// Reserve before any store or Argon2 work so concurrent attempts count.
+	// The reservation stays consumed as a failure unless login succeeds.
+	if !s.limiter.Reserve(key) {
 		return LoginResult{}, ErrRateLimited
 	}
 	u, err := s.store.UserByEmail(ctx, email)
 	switch {
 	case errors.Is(err, ErrNotFound):
 		// Spend comparable time so unknown accounts are not distinguishable.
-		VerifyPassword(s.dummy(), in.Password)
-		s.limiter.Fail(key)
+		dummy, derr := s.dummy(ctx)
+		if derr != nil {
+			return LoginResult{}, derr
+		}
+		if _, verr := VerifyPasswordContext(ctx, dummy, in.Password); verr != nil {
+			return LoginResult{}, verr
+		}
 		return LoginResult{}, ErrInvalidCredentials
 	case err != nil:
 		return LoginResult{}, err
 	}
-	ok := VerifyPassword(u.PasswordHash, in.Password)
+	ok, err := VerifyPasswordContext(ctx, u.PasswordHash, in.Password)
+	if err != nil {
+		return LoginResult{}, err
+	}
 	if !ok || !u.Active {
-		s.limiter.Fail(key)
 		return LoginResult{}, ErrInvalidCredentials
 	}
 	token, tokenHash, err := NewToken()
@@ -165,9 +174,17 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	return LoginResult{User: u.User, SessionToken: token, CSRFToken: csrf, ExpiresAt: exp}, nil
 }
 
-func (s *Service) dummy() string {
-	s.dummyOnce.Do(func() { s.dummyHash, _ = HashPassword("dummy-password-for-timing") })
-	return s.dummyHash
+func (s *Service) dummy(ctx context.Context) (string, error) {
+	s.dummyMu.Lock()
+	defer s.dummyMu.Unlock()
+	if s.dummyHash == "" {
+		h, err := HashPasswordContext(ctx, "dummy-password-for-timing")
+		if err != nil {
+			return "", err
+		}
+		s.dummyHash = h
+	}
+	return s.dummyHash, nil
 }
 
 // Principal is a validated session.
@@ -229,7 +246,7 @@ func (s *Service) BootstrapAdmin(ctx context.Context, email, password string) (b
 	if len(password) < minBootstrapPasswordLen {
 		return false, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", minBootstrapPasswordLen)
 	}
-	hash, err := HashPassword(password)
+	hash, err := HashPasswordContext(ctx, password)
 	if err != nil {
 		return false, err
 	}
@@ -275,22 +292,21 @@ func (l *limiter) sweep(now time.Time) {
 	l.sweepAt = now.Add(l.window)
 }
 
-// Allow reports whether another attempt may be evaluated.
-func (l *limiter) Allow(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.prune(key, l.now())) < l.max
-}
-
-// Fail records a failed attempt.
-func (l *limiter) Fail(key string) {
+// Reserve atomically claims one attempt for key. It returns false when the key
+// already holds max attempts (finished or in flight) in the rolling window.
+// Every reservation counts as a failure until Reset is called on success.
+func (l *limiter) Reserve(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
 	if !now.Before(l.sweepAt) {
 		l.sweep(now)
 	}
-	if _, ok := l.fails[key]; !ok && len(l.fails) >= l.maxKeys {
+	ts := l.prune(key, now)
+	if len(ts) >= l.max {
+		return false
+	}
+	if len(ts) == 0 && len(l.fails) >= l.maxKeys {
 		l.sweep(now)
 		for k := range l.fails { // still full: evict an arbitrary entry
 			if len(l.fails) < l.maxKeys {
@@ -299,7 +315,8 @@ func (l *limiter) Fail(key string) {
 			delete(l.fails, k)
 		}
 	}
-	l.fails[key] = append(l.prune(key, now), now)
+	l.fails[key] = append(ts, now)
+	return true
 }
 
 func (l *limiter) Reset(key string) {
