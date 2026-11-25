@@ -31,6 +31,7 @@ from .api_client import (
     LeaseLost,
     RequestRejected,
     ServerError,
+    StorageError,
     WorkerError,
 )
 
@@ -115,8 +116,9 @@ class Dispatcher:
 def classify_error(exc: BaseException) -> WorkerError:
     """Map an exception to the structured worker error body.
 
-    Stage errors (anything with string ``code``/``message`` and bool
-    ``retryable`` attributes) keep their classification. Connection and API
+    Stage errors and :class:`StorageError` (anything with string
+    ``code``/``message`` and bool ``retryable`` attributes) keep their
+    classification. Connection and API
     availability problems are retryable. Anything else is a nonretryable
     ``internal_error`` whose message names only the exception type, so
     secrets in exception text never reach the API.

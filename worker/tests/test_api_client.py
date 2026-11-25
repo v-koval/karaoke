@@ -332,3 +332,69 @@ def test_classify_error():
     assert generic.code == "internal_error" and generic.retryable is False and TOKEN not in generic.message
     bad = classify_error(StageError("Not A Code", "m" * 5000, True))
     assert bad.code == "internal_error" and bad.retryable is False
+
+
+# ---- storage fault classification ----
+
+
+def _signed_then(status):
+    def handler(request):
+        if request.url.host == "api.test":
+            return httpx.Response(200, json={"method": "GET", "url": "http://minio.test/b/k?X-Amz-Signature=supersecret", "headers": {}, "expires_at": "x"})
+        return httpx.Response(status, text="<Error>details</Error>")
+
+    return handler
+
+
+@pytest.mark.parametrize(
+    "status,code,retryable",
+    [
+        (500, "storage_unavailable", True),
+        (503, "storage_unavailable", True),
+        (408, "storage_timeout", True),
+        (429, "storage_throttled", True),
+        (403, "storage_access_denied", True),
+        (400, "storage_rejected", False),
+        (404, "storage_not_found", False),
+        (409, "storage_rejected", False),
+    ],
+)
+def test_storage_http_errors_are_structured(tmp_path, status, code, retryable):
+    rec = Recorder(_signed_then(status))
+    with pytest.raises(StorageError) as info:
+        client_for(rec).download(job(), "k", tmp_path / "x")
+    err = info.value
+    assert (err.status, err.code, err.retryable) == (status, code, retryable)
+    assert err.message and str(status) in err.message
+    assert len(rec.requests) == 2  # no inner same-URL retry
+    for text in (str(err), repr(err), err.message, repr(err.args)):
+        assert "supersecret" not in text and "minio.test" not in text and LEASE not in text and TOKEN not in text
+    classified = classify_error(err)
+    assert classified == WorkerError(code, err.message, retryable)
+
+
+def test_storage_put_errors_are_structured(tmp_path):
+    src = tmp_path / "out.wav"
+    src.write_bytes(b"RIFF")
+
+    def handler(request):
+        if request.url.host == "api.test":
+            return httpx.Response(200, json={"method": "PUT", "url": "http://minio.test/b/k?X-Amz-Signature=supersecret", "headers": {}, "expires_at": "x"})
+        return httpx.Response(503)
+
+    with pytest.raises(StorageError) as info:
+        client_for(Recorder(handler)).upload(job(), "k", src, "audio/wav")
+    assert (info.value.code, info.value.retryable, info.value.operation) == ("storage_unavailable", True, "PUT")
+
+
+def test_storage_transport_errors_stay_retryable(tmp_path):
+    def handler(request):
+        if request.url.host == "api.test":
+            return httpx.Response(200, json={"method": "GET", "url": "http://minio.test/b/k?X-Amz-Signature=supersecret", "headers": {}, "expires_at": "x"})
+        raise httpx.ReadTimeout("slow")
+
+    with pytest.raises(ApiUnavailable) as info:
+        client_for(Recorder(handler)).download(job(), "k", tmp_path / "x")
+    assert "supersecret" not in str(info.value)
+    assert classify_error(info.value).retryable is True
+    assert not (tmp_path / "x.part").exists()

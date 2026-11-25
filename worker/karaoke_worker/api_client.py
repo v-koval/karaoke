@@ -104,12 +104,40 @@ class ApiUnavailable(Exception):
     """The API could not be reached."""
 
 
+def _storage_fault(status: int) -> tuple[str, bool]:
+    """Classify an object-storage HTTP status as (code, retryable).
+
+    5xx, 408 and 429 are transient. 403 is retryable because the usual cause is
+    an expired presigned URL, and a new job attempt signs fresh URLs. Other 4xx
+    (400, 404, ...) are deterministic.
+    """
+    if status >= 500:
+        return "storage_unavailable", True
+    if status == 408:
+        return "storage_timeout", True
+    if status == 429:
+        return "storage_throttled", True
+    if status == 403:
+        return "storage_access_denied", True
+    if status == 404:
+        return "storage_not_found", False
+    return "storage_rejected", False
+
+
 class StorageError(Exception):
-    """Object storage answered a presigned request with an error status."""
+    """Object storage answered a presigned request with an error status.
+
+    Exposes ``code``/``message``/``retryable`` like stage errors so the worker
+    reports it as-is. The message names only the operation and status, never
+    the presigned URL or any token. There is no inner retry of the same URL;
+    retryable faults use the job's own attempt budget.
+    """
 
     def __init__(self, operation: str, status: int):
         self.operation, self.status = operation, status
-        super().__init__(f"storage {operation} failed with HTTP {status}")
+        self.code, self.retryable = _storage_fault(status)
+        self.message = f"Object storage {operation} failed with HTTP {status}"
+        super().__init__(self.message)
 
 
 _SAFE_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")

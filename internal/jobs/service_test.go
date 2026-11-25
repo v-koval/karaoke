@@ -898,18 +898,43 @@ func TestRetryRefusesWhenSameInputIsAlreadyActive(t *testing.T) {
 	ctx := context.Background()
 	ed := e.user(t, "editor")
 	p := e.production(t, ed)
-	id := e.enqueue(t, p, "ingest")
+	e.exec(t, `UPDATE productions SET status='needs_editing' WHERE id=$1::uuid`, p.ID)
+	id := e.enqueue(t, p, "render_preview")
 	c := e.claim(t)
 	if _, err := e.svc.Fail(ctx, id, FailInput{LeaseToken: c.LeaseToken, Code: "x", Message: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	// a new active job for the same idempotency key (e.g. re-attached source)
+	// a new active job for the same idempotency key
 	e.exec(t, `INSERT INTO jobs (production_id, kind, input_hash, input) SELECT production_id, kind, input_hash, input FROM jobs WHERE id=$1::uuid`, id)
 	if _, err := e.svc.Retry(ctx, ed, id); !errors.Is(err, ErrConflict) || codeOf(err) != "already_active" {
 		t.Fatalf("want already_active, got %v", err)
 	}
 	if e.job(t, id).Status != "failed" {
 		t.Fatal("failed history row was modified")
+	}
+}
+
+// A newer pipeline job (even an identical active one) makes an older failed
+// pipeline row stale.
+func TestRetryRefusesPipelineJobSupersededByNewerJob(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	id := e.enqueue(t, p, "ingest")
+	c := e.claim(t)
+	if _, err := e.svc.Fail(ctx, id, FailInput{LeaseToken: c.LeaseToken, Code: "x", Message: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(t, `INSERT INTO jobs (production_id, kind, input_hash, input) SELECT production_id, kind, input_hash, input FROM jobs WHERE id=$1::uuid`, id)
+	if _, err := e.svc.Retry(ctx, ed, id); !errors.Is(err, ErrConflict) || codeOf(err) != "stale_job" {
+		t.Fatalf("want stale_job, got %v", err)
+	}
+	if e.job(t, id).Status != "failed" {
+		t.Fatal("failed history row was modified")
+	}
+	if st, _ := e.productionStatus(t, p.ID); st != "failed" {
+		t.Fatalf("production %s", st)
 	}
 }
 
@@ -924,9 +949,72 @@ func TestRetryRefusesWhenSourceWasDetached(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.exec(t, `UPDATE sources SET deleted_at = now() WHERE production_id=$1::uuid`, p.ID)
-	e.exec(t, `UPDATE productions SET source_id = NULL, status='uploaded' WHERE id=$1::uuid`, p.ID)
+	e.exec(t, `UPDATE productions SET source_id = NULL WHERE id=$1::uuid`, p.ID)
 	if _, err := e.svc.Retry(ctx, ed, id); !errors.Is(err, ErrConflict) || codeOf(err) != "source_changed" {
 		t.Fatalf("want source_changed, got %v", err)
+	}
+	// After a real detach the production is back to uploaded.
+	e.exec(t, `UPDATE productions SET status='uploaded' WHERE id=$1::uuid`, p.ID)
+	if _, err := e.svc.Retry(ctx, ed, id); !errors.Is(err, ErrConflict) || codeOf(err) != "invalid_production_state" {
+		t.Fatalf("want invalid_production_state, got %v", err)
+	}
+	if e.job(t, id).Status != "failed" {
+		t.Fatal("failed row was modified")
+	}
+}
+
+// A failed pipeline job is retryable only while its production is failed.
+func TestRetryRequiresFailedProduction(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ed := e.user(t, "editor")
+	for _, st := range []string{"published", "needs_editing", "processing", "cancelled", "rendering", "uploaded"} {
+		p := e.production(t, ed)
+		id := e.enqueue(t, p, "transcribe_score")
+		c := e.claim(t)
+		if _, err := e.svc.Fail(ctx, id, FailInput{LeaseToken: c.LeaseToken, Code: "x", Message: "x"}); err != nil {
+			t.Fatal(err)
+		}
+		e.exec(t, `UPDATE productions SET status=$2::production_status WHERE id=$1::uuid`, p.ID, st)
+		if _, err := e.svc.Retry(ctx, ed, id); !errors.Is(err, ErrConflict) || codeOf(err) != "invalid_production_state" {
+			t.Fatalf("%s: want invalid_production_state, got %v", st, err)
+		}
+		if got, _ := e.productionStatus(t, p.ID); got != st {
+			t.Fatalf("%s: production changed to %s", st, got)
+		}
+		if e.job(t, id).Status != "failed" {
+			t.Fatalf("%s: failed row was modified", st)
+		}
+	}
+}
+
+// The latest failed stage of the current chain still retries normally.
+func TestRetryLatestFailedStageOfCurrentChain(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	e.enqueue(t, p, "ingest")
+	c := e.claim(t)
+	if err := e.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{"d":1}`)}); err != nil {
+		t.Fatal(err)
+	}
+	sep := e.claim(t)
+	if sep.Kind != "separate" {
+		t.Fatalf("claimed %s", sep.Kind)
+	}
+	if _, err := e.svc.Fail(ctx, sep.ID, FailInput{LeaseToken: sep.LeaseToken, Code: "oom", Message: "out of memory"}); err != nil {
+		t.Fatal(err)
+	}
+	j, err := e.svc.Retry(ctx, ed, sep.ID)
+	if err != nil || j.ID != sep.ID || j.Status != "queued" {
+		t.Fatalf("retry %+v %v", j, err)
+	}
+	if st, _ := e.productionStatus(t, p.ID); st != "processing" {
+		t.Fatalf("production %s", st)
+	}
+	if n := e.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind IN ('ingest','separate','transcribe_lyrics','transcribe_score')`, p.ID); n != 2 {
+		t.Fatalf("pipeline jobs %d", n)
 	}
 }
 

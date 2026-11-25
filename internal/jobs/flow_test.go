@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -195,6 +196,76 @@ func TestDetachedSourceRejectsOldLeaseEverywhere(t *testing.T) {
 	}
 	got, _ := f.prods.Get(ctx, admin, p.ID)
 	if got.Status != "uploaded" {
+		t.Fatalf("production %s", got.Status)
+	}
+}
+
+// Regression: an old failed ingest must not be revivable after the source was
+// deleted and identical bytes re-attached (same immutable key) and the new
+// chain finished.
+func TestStaleRetryAfterIdenticalReattachIsRejected(t *testing.T) {
+	f := newFlow(t)
+	ctx := context.Background()
+	ed := f.user(t, "editor")
+	admin := f.user(t, "admin")
+	body := []byte("same bytes twice")
+	p, first := f.attach(t, ed, body)
+	c := f.claim(t)
+	if c.ID != first.Job.ID {
+		t.Fatalf("claim %+v", c)
+	}
+	if _, err := f.svc.Fail(ctx, c.ID, FailInput{LeaseToken: c.LeaseToken, Code: "unsupported_media", Message: "bad"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.prods.DeleteSource(ctx, admin, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	tk, err := f.prods.RequestUpload(ctx, ed, p.ID, productions.UploadRequest{Filename: "song.mp3", ContentType: "audio/mpeg", Size: int64(len(body))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.put(tk.Key, "audio/mpeg", body)
+	second, err := f.prods.CompleteUpload(ctx, ed, p.ID, tk.Key)
+	if err != nil || !second.Created || second.Job.ID == first.Job.ID || second.Source.StorageKey != first.Source.StorageKey {
+		t.Fatalf("reattach %+v %v", second, err)
+	}
+	for _, kind := range []string{"ingest", "separate", "transcribe_lyrics", "transcribe_score"} {
+		j := f.claim(t)
+		if j.Kind != kind {
+			t.Fatalf("claimed %s, want %s", j.Kind, kind)
+		}
+		if err := f.svc.Complete(ctx, j.ID, CompleteInput{LeaseToken: j.LeaseToken, Output: json.RawMessage(`{"ok":true}`)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := f.prods.Get(ctx, ed, p.ID); got.Status != "needs_editing" {
+		t.Fatalf("production %s", got.Status)
+	}
+	pipeline := `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind IN ('ingest','separate','transcribe_lyrics','transcribe_score')`
+	before := f.count(t, pipeline, p.ID)
+
+	_, err = f.svc.Retry(ctx, ed, first.Job.ID)
+	if !errors.Is(err, ErrConflict) || (codeOf(err) != "stale_job" && codeOf(err) != "invalid_production_state") {
+		t.Fatalf("stale retry: want 409 stale_job/invalid_production_state, got %v", err)
+	}
+	if got, _ := f.prods.Get(ctx, ed, p.ID); got.Status != "needs_editing" {
+		t.Fatalf("stale retry changed production to %s", got.Status)
+	}
+	if r := f.job(t, first.Job.ID); r.Status != "failed" {
+		t.Fatalf("stale row revived: %+v", r)
+	}
+	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND status IN ('queued','leased')`, p.ID); n != 0 {
+		t.Fatalf("%d active jobs after stale retry", n)
+	}
+	if after := f.count(t, pipeline, p.ID); after != before {
+		t.Fatalf("pipeline jobs %d -> %d", before, after)
+	}
+	// Even if the production status were failed, the newer chain makes the old row stale.
+	f.exec(t, `UPDATE productions SET status='failed' WHERE id=$1::uuid`, p.ID)
+	if _, err := f.svc.Retry(ctx, ed, first.Job.ID); !errors.Is(err, ErrConflict) || codeOf(err) != "stale_job" {
+		t.Fatalf("want stale_job, got %v", err)
+	}
+	if got, _ := f.prods.Get(ctx, ed, p.ID); got.Status != "failed" {
 		t.Fatalf("production %s", got.Status)
 	}
 }

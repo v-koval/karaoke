@@ -459,6 +459,11 @@ var (
 	errNotRetryable   = conflict("not_retryable", "Only failed jobs can be retried")
 	errAlreadyActive  = conflict("already_active", "An identical job is already queued or running")
 	errSourceChanged  = conflict("source_changed", "The job's source is no longer attached to the production")
+	// errStaleJob: a newer pipeline job exists for the production, so this
+	// failed row belongs to a superseded chain and must stay history.
+	errStaleJob = conflict("stale_job", "A newer pipeline job supersedes this job")
+	// errProductionState: pipeline retries need a failed production.
+	errProductionState = conflict("invalid_production_state", "Pipeline jobs can be retried only while the production is failed")
 )
 
 func (r *Repository) cancel(ctx context.Context, id, productionID string) (Job, error) {
@@ -483,13 +488,37 @@ WHERE id = $1::uuid RETURNING `+jobCols, id))
 }
 
 // retry requeues the same failed row with a fresh attempt budget. A pipeline
-// job is retried only while its input source is still the live source.
+// job is retried only if no newer pipeline job exists for the production
+// (stale_job), the production is failed (invalid_production_state; also the
+// predicate of the production UPDATE), and its input source is still the live
+// source (source_changed). Render jobs skip these pipeline checks.
 func (r *Repository) retry(ctx context.Context, id, productionID string) (Job, error) {
 	return r.staffTx(ctx, id, productionID, func(tx pgx.Tx, kind, status string, input json.RawMessage) (Job, error) {
 		if status != "failed" {
 			return Job{}, errNotRetryable
 		}
 		if pipelineKinds[kind] {
+			// Both locks are held: no pipeline job can be inserted and the
+			// production status cannot change until commit.
+			var newer bool
+			if err := tx.QueryRow(ctx, `
+SELECT EXISTS (
+  SELECT 1 FROM jobs n, jobs o
+  WHERE o.id = $1::uuid AND n.production_id = o.production_id AND n.id <> o.id
+    AND n.kind IN ('ingest','separate','transcribe_lyrics','transcribe_score')
+    AND n.created_at > o.created_at)`, id).Scan(&newer); err != nil {
+				return Job{}, err
+			}
+			if newer {
+				return Job{}, errStaleJob
+			}
+			var prodStatus string
+			if err := tx.QueryRow(ctx, `SELECT status::text FROM productions WHERE id = $1::uuid`, productionID).Scan(&prodStatus); err != nil {
+				return Job{}, err
+			}
+			if prodStatus != "failed" {
+				return Job{}, errProductionState
+			}
 			var in struct {
 				SourceKey string `json:"source_key"`
 			}
@@ -518,8 +547,13 @@ WHERE id = $1::uuid RETURNING `+jobCols, id))
 			return Job{}, fmt.Errorf("retry job: %w", err)
 		}
 		if pipelineKinds[kind] {
-			if _, err := tx.Exec(ctx, `UPDATE productions SET status = 'processing', last_error = NULL, updated_at = now() WHERE id = $1::uuid`, productionID); err != nil {
+			tag, err := tx.Exec(ctx, `UPDATE productions SET status = 'processing', last_error = NULL, updated_at = now()
+WHERE id = $1::uuid AND status = 'failed'`, productionID)
+			if err != nil {
 				return Job{}, err
+			}
+			if tag.RowsAffected() != 1 {
+				return Job{}, errProductionState
 			}
 		}
 		return j, nil
