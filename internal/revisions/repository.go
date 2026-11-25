@@ -9,6 +9,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"karaoke/internal/auth"
 	"karaoke/internal/contracts"
 )
 
@@ -84,6 +85,7 @@ WHERE r.production_id = $1::uuid ORDER BY r.number`, productionID)
 // createChild inserts a child of parentID in one transaction that locks the
 // production row (the same lock the draft-revision completion takes), so
 // saves and automatic drafts of a production are serialized:
+//   - the actor must still be allowed to see the production (else not found);
 //   - the parent must be the production's current revision, else 409
 //     stale_revision;
 //   - its version must equal base, else 409 version_conflict;
@@ -95,7 +97,8 @@ WHERE r.production_id = $1::uuid ORDER BY r.number`, productionID)
 //
 // The unique (production_id, number|version) constraints are only a backstop:
 // a violation is reported as a 409 conflict too.
-func (r *Repository) createChild(ctx context.Context, parentID string, base int64, docs contracts.Documents, summary, actorID string) (Revision, error) {
+func (r *Repository) createChild(ctx context.Context, parentID string, base int64, docs contracts.Documents, summary string, actor auth.User) (Revision, error) {
+	actorID := actor.ID
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return Revision{}, err
@@ -110,9 +113,15 @@ func (r *Repository) createChild(ctx context.Context, parentID string, base int6
 		return Revision{}, err
 	}
 	var current *string
-	if err := tx.QueryRow(ctx, `SELECT current_revision_id::text FROM productions WHERE id = $1::uuid FOR UPDATE`, productionID).
-		Scan(&current); err != nil {
+	var owner string
+	if err := tx.QueryRow(ctx, `SELECT current_revision_id::text, created_by::text FROM productions WHERE id = $1::uuid FOR UPDATE`, productionID).
+		Scan(&current, &owner); err != nil {
 		return Revision{}, err
+	}
+	// Ownership is re-checked under the lock, so a change after the
+	// preflight still answers not found.
+	if !canAccess(actor, owner) {
+		return Revision{}, errNoRows
 	}
 	var currentVersion int64
 	if current != nil {

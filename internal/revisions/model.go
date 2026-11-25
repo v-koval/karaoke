@@ -101,6 +101,8 @@ func (d Diff) Empty() bool {
 
 // API is what the HTTP handler needs; *Service implements it.
 type API interface {
+	// Authorize is a read-only preflight: nil when actor may see revision id.
+	Authorize(ctx context.Context, actor auth.User, id string) error
 	List(ctx context.Context, actor auth.User, productionID string) ([]Revision, error)
 	Get(ctx context.Context, actor auth.User, id string) (Revision, error)
 	CreateChild(ctx context.Context, actor auth.User, parentID string, in ChildInput) (Revision, error)

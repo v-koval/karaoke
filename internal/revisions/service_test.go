@@ -7,11 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -738,5 +741,90 @@ func TestDiffMatchesByUUID(t *testing.T) {
 	if ids(d.Score.Notes.Changed) != noteA1 || strings.Join(d.Score.Notes.Changed[0].Fields, ",") != "track_id" ||
 		d.Score.Notes.Changed[0].TrackID != "3c8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93" || len(d.Score.Notes.Added)+len(d.Score.Notes.Removed) != 0 {
 		t.Fatalf("moved note %+v", d.Score.Notes)
+	}
+}
+
+// realHTTP serves the real revision handler and service behind the real auth
+// middleware; sessions map tokens to the given database users.
+func realHTTP(t *testing.T, e *env, users ...auth.User) (http.Handler, map[string][2]string) {
+	t.Helper()
+	store := sessionStore{sessions: map[string]auth.SessionRecord{}}
+	toks := map[string][2]string{}
+	for _, u := range users {
+		tok, th, _ := auth.NewToken()
+		csrf, ch, _ := auth.NewToken()
+		store.sessions[string(th)] = auth.SessionRecord{User: u, Active: true, CSRFHash: ch, ExpiresAt: time.Now().Add(time.Hour)}
+		toks[u.ID] = [2]string{tok, csrf}
+	}
+	mux := http.NewServeMux()
+	h := NewHandler(e.svc)
+	h.maxBody = 256
+	h.Register(mux)
+	return auth.NewService(store, auth.Options{TTL: time.Hour}).Middleware(mux), toks
+}
+
+func TestRealHTTPForeignRevisionIs404WhateverTheBody(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	other := e.user(t, "editor")
+	p := e.production(t, owner)
+	srv, toks := realHTTP(t, e, owner, other)
+	post := func(u auth.User, id, body string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/revisions/"+id+"/children", strings.NewReader(body))
+		r.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: toks[u.ID][0]})
+		r.AddCookie(&http.Cookie{Name: auth.CSRFCookie, Value: toks[u.ID][1]})
+		r.Header.Set(auth.CSRFHeader, toks[u.ID][1])
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, r)
+		return rec
+	}
+	bodies := map[string]string{
+		"malformed":     `{`,
+		"unknown field": `{"settings":{}}`,
+		"too large":     `{"change_summary":"` + strings.Repeat("x", 400) + `"}`,
+	}
+	for idName, id := range map[string]string{"foreign": p.Initial, "unknown": "7b1d9a3e-0c4f-4e8a-9b2d-5f6e7a8b9c0d", "malformed": "not-a-uuid"} {
+		for bodyName, b := range bodies {
+			if rec := post(other, id, b); rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"not_found"`) {
+				t.Errorf("%s id, %s body: %d %s", idName, bodyName, rec.Code, rec.Body)
+			}
+		}
+	}
+	// The owner keeps the body errors.
+	if rec := post(owner, p.Initial, bodies["malformed"]); rec.Code != http.StatusBadRequest {
+		t.Errorf("owner malformed %d", rec.Code)
+	}
+	if rec := post(owner, p.Initial, bodies["unknown field"]); rec.Code != http.StatusBadRequest {
+		t.Errorf("owner unknown field %d", rec.Code)
+	}
+	if rec := post(owner, p.Initial, bodies["too large"]); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("owner oversize %d", rec.Code)
+	}
+	if c := e.revisionCount(t, p.ID); c != 1 {
+		t.Fatalf("%d revisions", c)
+	}
+}
+
+// The transaction re-checks ownership: an actor that passed preflight but no
+// longer owns the production (ownership moved in between) gets 404.
+func TestCreateChildRechecksOwnershipInTransaction(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	other := e.user(t, "editor")
+	p := e.production(t, owner)
+	if err := e.svc.Authorize(context.Background(), owner, p.Initial); err != nil {
+		t.Fatal(err)
+	}
+	docs, err := e.svc.v.ValidateRevision(mustJSON(baseScore()), mustJSON(baseLyrics()), json.RawMessage(visualizer))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec(t, `UPDATE productions SET created_by = $2::uuid WHERE id = $1::uuid`, p.ID, other.ID)
+	_, err = e.svc.repo.createChild(context.Background(), p.Initial, 1, docs, "x", owner)
+	if !errors.Is(err, errNoRows) {
+		t.Fatalf("want not found, got %v", err)
+	}
+	if c := e.revisionCount(t, p.ID); c != 1 {
+		t.Fatalf("%d revisions", c)
 	}
 }

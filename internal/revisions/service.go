@@ -71,6 +71,16 @@ func (s *Service) authorize(ctx context.Context, actor auth.User, id string) (pr
 	return productionID, nil
 }
 
+// Authorize is the read-only preflight of POST /v1/revisions/{id}/children:
+// it resolves the revision and its production's ownership exactly like every
+// other route (non-staff ErrForbidden; foreign, unknown and malformed IDs
+// ErrNotFound) so the handler can answer 404 before reading the body.
+// CreateChild authorizes again and re-checks ownership in its transaction.
+func (s *Service) Authorize(ctx context.Context, actor auth.User, id string) error {
+	_, err := s.authorize(ctx, actor, id)
+	return err
+}
+
 // List returns a production's revisions (metadata only), oldest first.
 func (s *Service) List(ctx context.Context, actor auth.User, productionID string) ([]Revision, error) {
 	if !isStaff(actor) {
@@ -150,7 +160,7 @@ func (s *Service) CreateChild(ctx context.Context, actor auth.User, parentID str
 	if len(fields) > 0 {
 		return Revision{}, &Error{Kind: KindInvalid, Code: "validation_failed", Message: "The revision is invalid", Fields: fields}
 	}
-	rev, err := s.repo.createChild(ctx, strings.ToLower(parentID), *in.BaseVersion, docs, in.ChangeSummary, actor.ID)
+	rev, err := s.repo.createChild(ctx, strings.ToLower(parentID), *in.BaseVersion, docs, in.ChangeSummary, actor)
 	if errors.Is(err, errNoRows) {
 		return Revision{}, ErrNotFound
 	}

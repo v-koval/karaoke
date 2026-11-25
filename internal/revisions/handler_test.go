@@ -44,6 +44,7 @@ type fakeAPI struct {
 	listResult  []Revision
 	revision    Revision
 	diff        Diff
+	preErr      error
 }
 
 func (f *fakeAPI) List(_ context.Context, u auth.User, productionID string) ([]Revision, error) {
@@ -180,7 +181,16 @@ func TestCreateChildDecodesStrictBody(t *testing.T) {
 		string(hs.api.in.Score) != `{"s":1}` || string(hs.api.in.Visualizer) != `{"v":1}` || hs.api.in.ChangeSummary != "x" {
 		t.Fatalf("child %d %+v", rec.Code, hs.api.in)
 	}
-	calls := len(hs.api.calls)
+	countChild := func() int {
+		n := 0
+		for _, c := range hs.api.calls {
+			if c == "child" {
+				n++
+			}
+		}
+		return n
+	}
+	calls := countChild()
 	for name, b := range map[string]string{
 		"settings not editable": `{"base_version":1,"score":{},"lyrics":{},"visualizer":{},"change_summary":"","settings":{}}`,
 		"client revision id":    `{"id":"x","base_version":1,"score":{},"lyrics":{},"visualizer":{}}`,
@@ -197,7 +207,7 @@ func TestCreateChildDecodesStrictBody(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge || problem(t, rec).Code != "too_large" {
 		t.Fatalf("too large %d %s", rec.Code, rec.Body)
 	}
-	if len(hs.api.calls) != calls {
+	if countChild() != calls {
 		t.Fatal("service called with a rejected body")
 	}
 }
@@ -236,5 +246,45 @@ func TestErrorShapes(t *testing.T) {
 	}
 	if !strings.Contains(logs.String(), "deadline") {
 		t.Fatal("internal error not logged")
+	}
+}
+
+func (f *fakeAPI) Authorize(_ context.Context, u auth.User, id string) error {
+	f.calls, f.user, f.id = append(f.calls, "authorize"), u, id
+	return f.preErr
+}
+
+// A revision the actor may not see is 404 before the body is read: malformed,
+// unknown-field and oversize bodies never turn a hidden ID into 400/413.
+func TestCreateChildAuthorizesBeforeReadingBody(t *testing.T) {
+	hs := newHarness(t)
+	hs.hd.maxBody = 64
+	hs.api.preErr = ErrNotFound
+	for name, b := range map[string]string{
+		"malformed":     `{`,
+		"unknown field": `{"settings":{}}`,
+		"too large":     `{"change_summary":"` + strings.Repeat("x", 200) + `"}`,
+		"valid":         `{"base_version":1,"score":{},"lyrics":{},"visualizer":{},"change_summary":""}`,
+	} {
+		rec := hs.do("editor", "POST", "/v1/revisions/"+rid+"/children", b)
+		if rec.Code != http.StatusNotFound || problem(t, rec).Code != "not_found" {
+			t.Errorf("%s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	for _, c := range hs.api.calls {
+		if c != "authorize" {
+			t.Fatalf("calls %v", hs.api.calls)
+		}
+	}
+	// Authorized requests keep 400/413 for bad bodies.
+	hs.api.preErr = nil
+	if rec := hs.do("editor", "POST", "/v1/revisions/"+rid+"/children", `{`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("authorized malformed %d", rec.Code)
+	}
+	if rec := hs.do("editor", "POST", "/v1/revisions/"+rid+"/children", `{"change_summary":"`+strings.Repeat("x", 200)+`"}`); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("authorized oversize %d", rec.Code)
+	}
+	if hs.api.user.ID != "editor-id" || hs.api.id != rid {
+		t.Fatalf("authorize args %+v", hs.api)
 	}
 }

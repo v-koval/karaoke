@@ -97,9 +97,16 @@ func (h *Handler) get(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rev)
 }
 
-// createChild decodes exactly one JSON object with no unknown fields (so
-// settings or client-chosen IDs are refused) of at most maxBody bytes.
+// createChild first authorizes the revision (read-only preflight), so a
+// foreign, unknown or malformed ID is 404 whatever the body. Only then does it
+// decode exactly one JSON object with no unknown fields (so settings or
+// client-chosen IDs are refused) of at most maxBody bytes. The service
+// authorizes again and re-checks ownership inside its transaction.
 func (h *Handler) createChild(w http.ResponseWriter, r *http.Request) {
+	if err := h.api.Authorize(r.Context(), actor(r), r.PathValue("id")); err != nil {
+		writeError(w, r, err)
+		return
+	}
 	var in ChildInput
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, h.maxBody))
 	dec.DisallowUnknownFields()
