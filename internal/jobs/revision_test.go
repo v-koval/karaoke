@@ -4,8 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // Initial revision creation when transcribe_score completes: the worker's
@@ -511,5 +514,20 @@ func TestContractViolatingDraftIsRejectedWithFieldPaths(t *testing.T) {
 			}
 			e.exec(t, `UPDATE jobs SET status='cancelled' WHERE id=$1::uuid`, id)
 		})
+	}
+}
+
+// A numeric overflow (SQLSTATE 22003) while writing a draft revision is a
+// deterministic 422 invalid_output, never a retryable 500 (backstop behind
+// the contract validator).
+func TestDraftNumericOverflowIsInvalidOutput(t *testing.T) {
+	err := draftWriteError(fmt.Errorf("insert: %w", &pgconn.PgError{Code: "22003"}))
+	var je *Error
+	if !errors.As(err, &je) || je.Kind != KindInvalid || je.Code != "invalid_output" || len(je.Fields) != 1 || je.Fields[0].Message != "number is out of range" {
+		t.Fatalf("mapped %#v", err)
+	}
+	other := errors.New("boom")
+	if draftWriteError(other) != other {
+		t.Fatal("other errors must pass through")
 	}
 }

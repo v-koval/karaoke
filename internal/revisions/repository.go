@@ -82,6 +82,19 @@ WHERE r.production_id = $1::uuid ORDER BY r.number`, productionID)
 	return out, rows.Err()
 }
 
+// mapWriteError turns a PostgreSQL numeric overflow (SQLSTATE 22003, a
+// number jsonb cannot store) into a 422 validation error. The contract
+// validator rejects out-of-range numbers first; this is only a backstop so
+// such a write is never a 500. Other errors pass through unchanged.
+func mapWriteError(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "22003" {
+		return &Error{Kind: KindInvalid, Code: "validation_failed", Message: "The revision is invalid",
+			Fields: []contracts.FieldError{{Document: "request", Path: "$", Message: "number is out of range"}}}
+	}
+	return err
+}
+
 // createChild inserts a child of parentID in one transaction that locks the
 // production row (the same lock the draft-revision completion takes), so
 // saves and automatic drafts of a production are serialized:
@@ -157,7 +170,7 @@ RETURNING id::text, number, version, score, lyrics, visualizer, settings, create
 			return Revision{}, &Error{Kind: KindConflict, Code: "version_conflict", CurrentRevisionID: parentID, CurrentVersion: currentVersion,
 				Message: "Another save created this version first; reload the current revision"}
 		}
-		return Revision{}, err
+		return Revision{}, mapWriteError(err)
 	}
 	var published bool
 	if err := tx.QueryRow(ctx, `

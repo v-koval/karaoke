@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	schemas "karaoke/contracts"
 )
@@ -192,7 +193,7 @@ func applyPointer(t *testing.T, doc any, pointer string, value any, del bool) an
 func TestCrossLanguageFieldPaths(t *testing.T) {
 	v := validator(t)
 	f := loadCross(t)
-	if len(f.Cases) < 20 {
+	if len(f.Cases) != 30 {
 		t.Fatalf("only %d cases", len(f.Cases))
 	}
 	for _, c := range f.Cases {
@@ -280,5 +281,84 @@ func TestValidateRevisionReportsEachDocument(t *testing.T) {
 	_, err := v.ValidateRevision(readFixture(t, "score_valid.json"), readFixture(t, "lyrics_valid.json"), []byte(`{"schema_version":1}`))
 	if f := firstField(t, err); f.Document != "visualizer" || f.Path != "$" {
 		t.Fatalf("field %+v", f)
+	}
+}
+
+// Number literals beyond float64 (overflow to +/-Inf, or a nonzero literal
+// that underflows to zero) are rejected at their exact path before the schema
+// library or big.Rat sees them: the library would panic or burn CPU on them
+// and PostgreSQL numeric cannot store them.
+func TestOutOfRangeNumbersAreRejectedQuicklyAtTheirPath(t *testing.T) {
+	v := validator(t)
+	score := string(readFixture(t, "score_valid.json"))
+	lyrics := string(readFixture(t, "lyrics_valid.json"))
+	cases := []struct {
+		name, contract, doc, path string
+	}{
+		{"duration 1e9999999", "score", strings.Replace(score, `"duration_ms": 4000`, `"duration_ms": 1e9999999`, 1), "$.duration_ms"},
+		{"note start 1e999999", "score", strings.Replace(score, `"start_ms": 0`, `"start_ms": 1e999999`, 1), "$.tracks[0].notes[0].start_ms"},
+		{"bpm 1e200000", "score", strings.Replace(score, `"bpm": 120.0`, `"bpm": 1e200000`, 1), "$.tempos[0].bpm"},
+		{"negative velocity -1e100000", "score", strings.Replace(score, `"velocity": 90`, `"velocity": -1e100000`, 1), "$.tracks[0].notes[0].velocity"},
+		{"word confidence 1E999", "lyrics", strings.Replace(lyrics, `"end_ms": 500, "confidence": 0.9}`, `"end_ms": 500, "confidence": 1E999}`, 1), "$.lines[0].words[0].confidence"},
+		{"underflow 1e-999999", "lyrics", strings.Replace(lyrics, `"confidence": 0.9,`, `"confidence": 1e-999999,`, 1), "$.lines[0].confidence"},
+		{"underflow 1e-9999999", "score", strings.Replace(score, `"pitch": 48`, `"pitch": 5e-9999999`, 1), "$.tracks[0].notes[0].pitch"},
+		{"nested unknown member", "visualizer", `{"schema_version":1,"theme":"dark","background":"#000000","foreground":"#FFFFFF","show_wave":true,"x":{"b":[0,{"a":1e9999999}]}}`, "$.x.b[1].a"},
+		{"first in sorted member order", "visualizer", `{"z":1e999,"schema_version":1e999,"theme":"dark","background":"#000000","foreground":"#FFFFFF","show_wave":true}`, "$.schema_version"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !strings.Contains(tc.doc, "e9") && !strings.Contains(tc.doc, "e-9") && !strings.Contains(tc.doc, "e1") && !strings.Contains(tc.doc, "e2") && !strings.Contains(tc.doc, "E9") {
+				t.Fatal("fixture replacement did not apply")
+			}
+			start := time.Now()
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("panic: %v", r)
+					}
+				}()
+				_, err = v.Validate(tc.contract, []byte(tc.doc))
+			}()
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Fatalf("took %v", d)
+			}
+			f := firstField(t, err)
+			if f.Path != tc.path || f.Document != tc.contract || f.Message != "number is out of range" {
+				t.Fatalf("field %+v", f)
+			}
+			if len(err.(*ValidationError).Fields) != 1 {
+				t.Fatalf("fields %+v", err)
+			}
+		})
+	}
+}
+
+func TestOrdinaryNumbersStayValid(t *testing.T) {
+	v := validator(t)
+	score := strings.Replace(string(readFixture(t, "score_valid.json")), `"bpm": 120.0`, `"bpm": 1.2e2`, 1)
+	score = strings.Replace(score, `"duration_ms": 4000`, `"duration_ms": 4000.0`, 1)
+	if _, err := v.Validate("score", []byte(score)); err != nil {
+		t.Fatal(err)
+	}
+	for _, bpm := range []string{"20", "400", "97.531", "399.99999999999994"} {
+		s := strings.Replace(string(readFixture(t, "score_valid.json")), `"bpm": 120.0`, `"bpm": `+bpm, 1)
+		if _, err := v.Validate("score", []byte(s)); err != nil {
+			t.Fatalf("bpm %s: %v", bpm, err)
+		}
+	}
+	lyrics := strings.Replace(string(readFixture(t, "lyrics_valid.json")), `"confidence": 0.9,`, `"confidence": 0,`, 1)
+	if _, err := v.Validate("lyrics", []byte(lyrics)); err != nil {
+		t.Fatal(err)
+	}
+	// Smallest subnormal float64 and a large in-range integer are numbers, not
+	// range errors (the schema/semantics judge them).
+	lyrics = strings.Replace(string(readFixture(t, "lyrics_valid.json")), `"confidence": 0.9,`, `"confidence": 5e-324,`, 1)
+	if _, err := v.Validate("lyrics", []byte(lyrics)); err != nil {
+		t.Fatal(err)
+	}
+	big := strings.Replace(string(readFixture(t, "score_valid.json")), `"duration_ms": 4000`, `"duration_ms": 123456789012345678901234567890`, 1)
+	if _, err := v.Validate("score", []byte(big)); err != nil {
+		t.Fatal(err)
 	}
 }

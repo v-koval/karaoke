@@ -333,3 +333,8 @@ def test_schema_errors_sort_array_indexes_numerically():
     with pytest.raises(ContractError) as info:
         validate_score(score)
     assert info.value.path == "$.tracks[0].notes[2].pitch"
+
+
+def test_cross_language_fixture_size():
+    # Keep in step with internal/contracts/validate_test.go.
+    assert len(CROSS["cases"]) == 30

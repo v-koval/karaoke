@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"karaoke/internal/auth"
@@ -826,5 +827,24 @@ func TestCreateChildRechecksOwnershipInTransaction(t *testing.T) {
 	}
 	if c := e.revisionCount(t, p.ID); c != 1 {
 		t.Fatalf("%d revisions", c)
+	}
+}
+
+// PostgreSQL numeric overflow (22003) on a revision write is a 422, never a
+// 500; the validator rejects such numbers first, this is the backstop.
+func TestNumericOverflowOnWriteIsValidationError(t *testing.T) {
+	err := mapWriteError(fmt.Errorf("insert: %w", &pgconn.PgError{Code: "22003", Message: "value overflows numeric format"}))
+	re := asError(t, err)
+	if re.Kind != KindInvalid || re.Code != "validation_failed" || len(re.Fields) != 1 || re.Fields[0].Path != "$" ||
+		re.Fields[0].Message != "number is out of range" || strings.Contains(re.Message, "numeric format") {
+		t.Fatalf("mapped %+v", re)
+	}
+	other := errors.New("connection reset")
+	if got := mapWriteError(other); got != other {
+		t.Fatalf("other errors must pass through: %v", got)
+	}
+	unique := &pgconn.PgError{Code: "23505"}
+	if got := mapWriteError(unique); got != error(unique) {
+		t.Fatalf("23505 is handled by the caller: %v", got)
 	}
 }

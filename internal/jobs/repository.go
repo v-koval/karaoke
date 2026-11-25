@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/contracts"
 )
 
 // Repository is the PostgreSQL persistence of the queue. All lease times use
@@ -384,6 +385,19 @@ const (
 	newSourceSummary    = "Automatic draft from new source"
 )
 
+// draftWriteError turns a PostgreSQL numeric overflow (SQLSTATE 22003, a
+// number jsonb cannot store) into a 422 invalid_output; the contract validator
+// rejects such numbers first, so this is only a backstop against a retryable
+// 500. Other errors pass through unchanged.
+func draftWriteError(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == "22003" {
+		return &Error{Kind: KindInvalid, Code: "invalid_output", Message: "The score or lyrics draft violates its contract",
+			Fields: []contracts.FieldError{{Document: "draft", Path: "$", Message: "number is out of range"}}}
+	}
+	return err
+}
+
 // attachDraftRevision makes the score/lyrics draft the production's current
 // revision inside the completion transaction (the production row is locked):
 //   - no current revision: revision 1 (number 1, version 1, no parent/base);
@@ -408,13 +422,13 @@ func attachDraftRevision(ctx context.Context, tx pgx.Tx, productionID string, d 
 INSERT INTO revisions (production_id, number, version, score, lyrics, visualizer, settings, change_summary, created_by)
 VALUES ($1::uuid, 1, 1, $2::jsonb, $3::jsonb, $4::jsonb, '{}'::jsonb, $5, $6::uuid)
 RETURNING id::text`, productionID, string(d.Score), string(d.Lyrics), DefaultVisualizer, initialDraftSummary, owner).Scan(&id); err != nil {
-			return err
+			return draftWriteError(err)
 		}
 	} else {
 		var same bool
 		if err := tx.QueryRow(ctx, `SELECT score = $2::jsonb AND lyrics = $3::jsonb FROM revisions WHERE id = $1::uuid`,
 			*current, string(d.Score), string(d.Lyrics)).Scan(&same); err != nil {
-			return err
+			return draftWriteError(err)
 		}
 		if same {
 			return nil
@@ -426,7 +440,7 @@ FROM revisions p,
      (SELECT max(number) AS number, max(version) AS version FROM revisions WHERE production_id = $1::uuid) m
 WHERE p.id = $2::uuid
 RETURNING id::text`, productionID, *current, string(d.Score), string(d.Lyrics), DefaultVisualizer, newSourceSummary, owner).Scan(&id); err != nil {
-			return err
+			return draftWriteError(err)
 		}
 	}
 	_, err := tx.Exec(ctx, `UPDATE productions SET current_revision_id = $2::uuid, updated_at = now() WHERE id = $1::uuid`, productionID, id)

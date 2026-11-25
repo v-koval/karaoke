@@ -75,6 +75,16 @@
     {"name": "visualizer_additional_property", "contract": "visualizer", "set": [["/extra", 1]],
      "path": "$"},
     {"name": "visualizer_uppercase_cover_uuid", "contract": "visualizer", "set": [["/cover_asset", "D0F43CF6-FB6C-4F17-B5FD-366084C2A502"]],
-     "path": "$.cover_asset"}
+     "path": "$.cover_asset"},
+    {"name": "overflowing_score_duration", "contract": "score", "set": [["/duration_ms", 1e9999999]],
+     "path": "$.duration_ms"},
+    {"name": "overflowing_note_start", "contract": "score", "set": [["/tracks/0/notes/0/start_ms", 1e200000]],
+     "path": "$.tracks[0].notes[0].start_ms"},
+    {"name": "overflowing_bpm", "contract": "score", "set": [["/tempos/0/bpm", 1e999999]],
+     "path": "$.tempos[0].bpm"},
+    {"name": "negative_overflowing_word_confidence", "contract": "lyrics", "set": [["/lines/0/words/0/confidence", -1e100000]],
+     "path": "$.lines[0].words[0].confidence"},
+    {"name": "overflowing_visualizer_version", "contract": "visualizer", "set": [["/schema_version", 1e100000]],
+     "path": "$.schema_version"}
   ]
 }

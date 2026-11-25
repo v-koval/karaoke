@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"math/big"
 	"sort"
 	"strconv"
@@ -134,6 +135,10 @@ func (v *Validator) Validate(contract string, raw []byte) (json.RawMessage, erro
 	doc, msg := decode(raw)
 	if msg != "" {
 		return nil, fail("$", msg)
+	}
+	// Before the schema library (or big.Rat) sees any number: see findHugeNumber.
+	if path := findHugeNumber(doc, "$"); path != "" {
+		return nil, fail(path, "number is out of range")
 	}
 	if err := s.Validate(doc); err != nil {
 		var se *jsonschema.ValidationError
@@ -396,6 +401,58 @@ func findNUL(v any, path string) string {
 		}
 	}
 	return ""
+}
+
+// findHugeNumber returns the path of the first number literal (in document
+// order, object members sorted by name) outside the float64 range: one that
+// overflows to +/-Inf, or a nonzero literal that underflows to zero. Such
+// literals (e.g. 1e9999999, 1e-999999) are rejected before validation
+// because exact arithmetic on them (big.Rat, in the schema library and in the
+// semantic checks) costs CPU and memory proportional to the exponent, and
+// PostgreSQL numeric cannot store them (SQLSTATE 22003). Python's json module
+// turns overflowing literals into inf, which its schema checks reject at the
+// same path; it reads underflowing literals as 0.0, which the worker never
+// writes (json.dumps never emits them), so only Go sees that case.
+func findHugeNumber(v any, path string) string {
+	switch x := v.(type) {
+	case json.Number:
+		f, err := strconv.ParseFloat(x.String(), 64)
+		if err != nil || math.IsInf(f, 0) || (f == 0 && nonzeroDigits(x.String())) {
+			return path
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if p := findHugeNumber(x[k], path+"."+k); p != "" {
+				return p
+			}
+		}
+	case []any:
+		for i, item := range x {
+			if p := findHugeNumber(item, path+"["+strconv.Itoa(i)+"]"); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// nonzeroDigits reports whether the mantissa of a JSON number literal has a
+// nonzero digit.
+func nonzeroDigits(lit string) bool {
+	for _, c := range lit {
+		if c == 'e' || c == 'E' {
+			return false
+		}
+		if c >= '1' && c <= '9' {
+			return true
+		}
+	}
+	return false
 }
 
 // num reads a schema-validated JSON number exactly.
