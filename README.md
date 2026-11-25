@@ -59,14 +59,17 @@ uv run --locked --directory worker pytest tests/test_demucs.py -m slow -q -s
 
 The same locked commands work on the Windows development host and in the Linux worker container. `basic-pitch` is declared `sys_platform == 'linux'` only: its TensorFlow chain (`tensorflow-io-gcs-filesystem`) has Linux wheels only and cannot be installed on native Windows. On Windows the `media` extra therefore installs Demucs, faster-whisper, librosa and pretty-midi but not Basic Pitch; real Basic Pitch transcription (and its slow tests) runs in the Linux worker container, which installs it from the same lock.
 
-The real faster-whisper lyrics test (`tiny` model, CPU, int8) transcribes generated Russian and English speech, checks that the detected language is `ru`/`en` and that the normalized document passes the lyrics contract, and prints the recognized text, confidence and CPU time (text is probabilistic and never asserted):
+The real faster-whisper lyrics tests (`tiny` model, CPU, int8) transcribe generated Russian and English speech, check that the normalized document passes the lyrics contract in the expected language, and print the recognized text, confidence and CPU time (text is probabilistic and never asserted):
 
 ```sh
 export HF_HOME=/path/outside/git/hf   # faster-whisper weights (tiny about 75 MB, small about 460 MB) download on first use
 uv run --locked --directory worker pytest tests/test_whisper.py -m slow -q -s
 ```
 
-Speech comes from an already-installed Windows SAPI voice of the language (e.g. Microsoft Irina, `ru-RU`, and Zira, `en-US`) when present, otherwise from `espeak-ng` inside a throwaway `debian:bookworm-slim` container (`docker run --rm ...`; nothing is installed on the host; override the image with `KARAOKE_ESPEAK_IMAGE`). `KARAOKE_SPEECH_GENERATOR=sapi|espeak` forces one; the test skips when neither is available. Note: `tiny` does not reliably identify espeak-ng's synthetic Russian voice as Russian (observed `da`/`sv`/`la`), so the Russian case is meaningful with a natural-sounding voice.
+- Auto-detection cases use an already-installed Windows SAPI voice (Microsoft Irina `ru-RU`, Zira `en-US`) and are skipped where none exists.
+- Explicit-language cases (`language=ru`/`en`) use `espeak-ng` inside a throwaway `debian:bookworm-slim` container (`docker run --rm ...`; nothing is installed on the host; override the image with `KARAOKE_ESPEAK_IMAGE`). This is the portable path for Linux and the worker container.
+
+The production's `language` (set by the operator, `ru` or `en`) is copied into the pipeline job parameters when the source upload completes and is passed to Whisper as the recognition language, so lyrics do not depend on Whisper's language detection (which `tiny` gets wrong on synthetic Russian speech, e.g. `da`/`sv`). Jobs without the parameter auto-detect and fail with `unsupported_language` unless Russian or English is detected. Zero-length Whisper words are merged with a neighbouring word (warning `word_timing_merged`); cancellation and the time limit are checked between Whisper segments only.
 
 Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `WHISPER_MODEL` (default `small`; the job parameter `whisper_model` takes precedence), `KARAOKE_WHISPER_CPU_THREADS` (default the CPU count, at most 8), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WHISPER_TIMEOUT_S` (3600), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory). Audio is transcribed in-process; only the first load of a model reaches the network (the Hugging Face hub).
 

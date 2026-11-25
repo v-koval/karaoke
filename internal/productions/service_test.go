@@ -296,6 +296,31 @@ func TestRequestUpload(t *testing.T) {
 	}
 }
 
+// The production's language (operator metadata) becomes the ASR hint of the
+// pipeline; it is read when the source completes, after any earlier edit.
+func TestCompleteUploadUsesProductionLanguageAsJobParameter(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	ru := "ru"
+	if _, err := e.svc.Update(ctx, ed, p.ID, UpdateInput{Language: &ru}); err != nil {
+		t.Fatal(err)
+	}
+	tk := e.upload(t, ed, p, bytes.Repeat([]byte{0x49, 0x44, 0x33, 0x05}, 300_000))
+	res, err := e.svc.CompleteUpload(ctx, ed, p.ID, tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Job.Parameters["language"] != "ru" || res.Job.Parameters["whisper_model"] != "small" || res.Job.Parameters["demucs_model"] != "htdemucs" {
+		t.Fatalf("params %v", res.Job.Parameters)
+	}
+	var stored map[string]string
+	if err := e.pool.QueryRow(ctx, `SELECT parameters FROM jobs WHERE id = $1::uuid`, res.Job.ID).Scan(&stored); err != nil || stored["language"] != "ru" {
+		t.Fatalf("stored parameters %v %v", stored, err)
+	}
+}
+
 // 4, 5. complete + idempotency
 func TestCompleteUploadCreatesIngestJobOnce(t *testing.T) {
 	e := newEnv(t)
@@ -314,7 +339,8 @@ func TestCompleteUploadCreatesIngestJobOnce(t *testing.T) {
 	if !res.Created || res.Job.Kind != "ingest" || res.Job.Status != "queued" || res.Job.InputHash != hash || res.Job.ProductionID != p.ID {
 		t.Fatalf("job %+v", res)
 	}
-	if res.Job.Parameters["whisper_model"] != "small" || res.Job.Parameters["demucs_model"] != "htdemucs" || len(res.Job.Parameters) != 2 {
+	if res.Job.Parameters["whisper_model"] != "small" || res.Job.Parameters["demucs_model"] != "htdemucs" ||
+		res.Job.Parameters["language"] != "en" || len(res.Job.Parameters) != 3 {
 		t.Fatalf("params %v", res.Job.Parameters)
 	}
 	finalKey := "sources/" + p.ID + "/" + hash

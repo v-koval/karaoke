@@ -19,8 +19,10 @@
   the contract requires ``start_ms < end_ms``.
 * No lines at all is ``lines: []`` with warning ``lyrics_empty``; lines below
   :data:`LOW_CONFIDENCE` are kept and reported as ``low_confidence``.
-* A detected language other than ``ru``/``en`` is ``unsupported_language``
-  (not retryable) and is checked before any segment is consumed.
+* An explicit ``language`` (the production's ``ru``/``en``, passed to Whisper
+  so detection is skipped) is the document language; otherwise a detected
+  language other than ``ru``/``en`` is ``unsupported_language`` (not
+  retryable). Both are checked before any segment is consumed.
 """
 
 from __future__ import annotations
@@ -31,6 +33,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Iterable
 
 from .adapters.base import StageError
+from .adapters.whisper import validate_language
 from .domain import validate_lyrics
 
 SCHEMA_VERSION = 1
@@ -103,11 +106,20 @@ def _merge_zero_length(words: list[dict]) -> tuple[list[dict], bool]:
     return out, merged
 
 
-def transcription_to_lyrics(info: Any, segments: Iterable[Any], *, duration_ms: int, seed: str = "") -> tuple[dict, list[dict]]:
-    """Return ``(lyrics document, warnings)``; the document always validates."""
+def transcription_to_lyrics(info: Any, segments: Iterable[Any], *, duration_ms: int, seed: str = "",
+                            language: str | None = None) -> tuple[dict, list[dict]]:
+    """Return ``(lyrics document, warnings)``; the document always validates.
+
+    ``language`` is the explicit ``ru``/``en`` the model was told to use (the
+    production language); Whisper must then report that same language.
+    """
     if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
         raise StageError("invalid_input", "lyrics duration_ms must be a positive integer", False)
-    language = getattr(info, "language", None)
+    explicit = validate_language(language)
+    detected = getattr(info, "language", None)
+    if explicit is not None and detected != explicit:
+        raise _invalid("Whisper did not transcribe in the requested language")
+    language = explicit or detected
     if language not in SUPPORTED_LANGUAGES:
         raise StageError("unsupported_language", "Detected lyrics language is not Russian or English", False)
 
@@ -173,6 +185,7 @@ def transcription_to_lyrics(info: Any, segments: Iterable[Any], *, duration_ms: 
     return doc, warnings
 
 
-def normalize_transcription(info: Any, segments: Iterable[Any], *, duration_ms: int, seed: str = "") -> dict:
+def normalize_transcription(info: Any, segments: Iterable[Any], *, duration_ms: int, seed: str = "",
+                            language: str | None = None) -> dict:
     """The lyrics document only (see :func:`transcription_to_lyrics`)."""
-    return transcription_to_lyrics(info, segments, duration_ms=duration_ms, seed=seed)[0]
+    return transcription_to_lyrics(info, segments, duration_ms=duration_ms, seed=seed, language=language)[0]

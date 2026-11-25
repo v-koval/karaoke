@@ -241,3 +241,24 @@ def test_invalid_duration_is_rejected(duration):
     with pytest.raises(StageError) as info:
         transcription_to_lyrics(FakeInfo("en"), [], duration_ms=duration, seed=SEED)
     assert info.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+def test_explicit_language_is_used_for_the_document(language):
+    doc, _ = transcription_to_lyrics(FakeInfo(language), [FakeSegment("a", 0.0, 0.5, [FakeWord("a", 0.0, 0.5, 0.9)])],
+                                     duration_ms=1000, seed=SEED, language=language)
+    validate_lyrics(doc)
+    assert doc["language"] == language
+
+
+def test_explicit_language_must_match_what_whisper_reports():
+    with pytest.raises(StageError) as info:
+        transcription_to_lyrics(FakeInfo("en"), [], duration_ms=1000, seed=SEED, language="ru")
+    assert (info.value.code, info.value.retryable) == ("invalid_transcription", False)
+
+
+@pytest.mark.parametrize("language", ["de", "RU", "", 5])
+def test_explicit_language_outside_ru_en_is_rejected(language):
+    with pytest.raises(StageError) as info:
+        transcription_to_lyrics(FakeInfo("ru"), [], duration_ms=1000, seed=SEED, language=language)
+    assert info.value.code in ("unsupported_language", "invalid_parameter") and info.value.retryable is False

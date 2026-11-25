@@ -161,7 +161,12 @@ WHERE production_id = $1::uuid AND revision_id IS NULL AND kind = 'ingest' AND i
 ORDER BY created_at DESC, id DESC LIMIT 1`, productionID, inputHash))
 }
 
-var ingestParameters = map[string]string{"whisper_model": "small", "demucs_model": "htdemucs"}
+// ingestParameters are the pipeline job parameters; every later stage copies
+// them. language is the production's operator-set language (ru/en), used by
+// the worker as the speech-recognition language instead of auto-detection.
+func ingestParameters(language string) map[string]string {
+	return map[string]string{"whisper_model": "small", "demucs_model": "htdemucs", "language": language}
+}
 
 var (
 	errSourceExists   = conflict("source_exists", "Production already has a source; delete it before uploading another")
@@ -232,7 +237,8 @@ func (r *Repository) CompleteSource(ctx context.Context, a attachment) (Complete
 	u := a.Upload
 
 	var current *string
-	err = tx.QueryRow(ctx, `SELECT source_id::text FROM productions WHERE id = $1::uuid FOR UPDATE`, u.ProductionID).Scan(&current)
+	var language string
+	err = tx.QueryRow(ctx, `SELECT source_id::text, language FROM productions WHERE id = $1::uuid FOR UPDATE`, u.ProductionID).Scan(&current, &language)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return CompleteResult{}, nil, errNoRows
 	}
@@ -292,7 +298,7 @@ RETURNING `+sourceCols, u.ProductionID, a.FinalKey, a.SHA256, a.Size, u.MIME))
 	job, err := scanJob(tx.QueryRow(ctx, `
 INSERT INTO jobs (production_id, kind, input_hash, input, parameters) VALUES ($1::uuid, 'ingest', $2, $3, $4)
 ON CONFLICT DO NOTHING
-RETURNING `+jobCols, u.ProductionID, a.SHA256, map[string]string{"source_key": a.FinalKey}, ingestParameters))
+RETURNING `+jobCols, u.ProductionID, a.SHA256, map[string]string{"source_key": a.FinalKey}, ingestParameters(language)))
 	if errors.Is(err, errNoRows) {
 		created = false
 		job, err = scanJob(tx.QueryRow(ctx, `

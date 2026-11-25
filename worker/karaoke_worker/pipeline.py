@@ -333,14 +333,17 @@ def _transcribe_lyrics(transcriber: Any, stage: _Stage) -> HandlerResult:
     if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
         raise StageError("invalid_input", "transcribe_lyrics input has no positive ingest duration_ms", False)
     model = whisper.validate_model(job.parameters.get("whisper_model") or settings.whisper_model)
+    language = whisper.validate_language(job.parameters.get("language"))
     local = stage.download(vocals["storage_key"], stage.ws / "vocals.wav")
     if file_digest(local) != (vocals["sha256"], vocals["size_bytes"]):
         raise StageError("input_integrity", "The vocals stem does not match its recorded SHA-256", False)
     stage.checkpoint(10)
 
-    result = transcriber.transcribe(local, model=model, cancel_event=stage.ctx.lease_lost, timeout=settings.whisper_timeout)
+    result = transcriber.transcribe(local, model=model, language=language, cancel_event=stage.ctx.lease_lost,
+                                    timeout=settings.whisper_timeout)
     stage.ctx.check()
-    doc, warnings = lyrics.transcription_to_lyrics(result.info, result.segments, duration_ms=duration_ms, seed=job.input_hash)
+    doc, warnings = lyrics.transcription_to_lyrics(result.info, result.segments, duration_ms=duration_ms, seed=job.input_hash,
+                                                   language=language)
     path = stage.ws / LYRICS_NAME
     path.write_bytes(contract_json_dumps(doc).encode("utf-8"))
     asset = stage.upload(LYRICS_NAME, path, "application/json", "lyrics")

@@ -375,10 +375,11 @@ class FakeTranscriber:
             FakeSegment(" Привет мир", 0.1, 0.9, [FakeWord(" Привет", 0.1, 0.5, 0.9), FakeWord(" мир", 0.5, 0.9, 0.05)])]
         self.calls = []
 
-    def transcribe(self, audio, *, model, cancel_event=None, timeout=3600.0):
+    def transcribe(self, audio, *, model, language=None, cancel_event=None, timeout=3600.0):
         from karaoke_worker.adapters.whisper import Transcription
-        self.calls.append(dict(bytes=Path(audio).read_bytes(), model=model, cancel_event=cancel_event, timeout=timeout))
-        return Transcription(info=FakeInfo(self.language), segments=list(self.segments), model=model, language=self.language)
+        self.calls.append(dict(bytes=Path(audio).read_bytes(), model=model, language=language, cancel_event=cancel_event, timeout=timeout))
+        detected = language or self.language
+        return Transcription(info=FakeInfo(detected), segments=list(self.segments), model=model, language=detected)
 
 
 @pytest.fixture
@@ -502,3 +503,29 @@ def test_make_handlers_shares_one_lazy_transcriber(monkeypatch, settings):
     monkeypatch.setattr("karaoke_worker.adapters.whisper.WhisperTranscriber", Spy)
     handlers = pipeline.make_handlers(Settings(workspace_root=settings.workspace_root, whisper_cpu_threads=2))
     assert created == [2] and "transcribe_lyrics" in handlers
+
+
+def test_transcribe_lyrics_auto_detects_without_language_parameter(client, settings, separated):
+    fake = FakeTranscriber()
+    run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    assert fake.calls[0]["language"] is None
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+def test_transcribe_lyrics_passes_production_language(client, storage, settings, separated, language):
+    fake = FakeTranscriber("de")  # what auto-detection would have said
+    _, result = run("transcribe_lyrics", client, settings,
+                    lyrics_job(separated, parameters={"whisper_model": "small", "language": language}), transcriber=fake)
+    assert fake.calls[0]["language"] == language
+    assert result.output["language"] == language
+    assert json.loads(storage.objects[result.output["lyrics"]["storage_key"]])["language"] == language
+
+
+@pytest.mark.parametrize("language,code", [("de", "unsupported_language"), ("ru-RU", "invalid_parameter"), (7, "invalid_parameter")])
+def test_transcribe_lyrics_rejects_invalid_language_parameter(client, settings, separated, language, code):
+    fake = FakeTranscriber()
+    with pytest.raises(StageError) as info:
+        run("transcribe_lyrics", client, settings,
+            lyrics_job(separated, parameters={"whisper_model": "small", "language": language}), transcriber=fake)
+    assert (info.value.code, info.value.retryable) == (code, False)
+    assert fake.calls == []

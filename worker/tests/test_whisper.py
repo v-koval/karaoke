@@ -74,6 +74,42 @@ def test_model_loaded_on_cpu_int8_with_threads_and_transcribed_with_word_timing(
     assert result.info.language == "ru"
 
 
+def test_auto_mode_omits_language(tmp_path):
+    vocals = tmp_path / "v.wav"
+    vocals.write_bytes(b"RIFF")
+    t = WhisperTranscriber(cpu_threads=1, factory=FakeModel)
+    t.transcribe(vocals, model="tiny")
+    t.transcribe(vocals, model="tiny", language=None)
+    assert all("language" not in kw for _, kw in FakeModel.instances[0].calls)
+
+
+@pytest.mark.parametrize("language", ["ru", "en"])
+def test_explicit_language_is_forwarded(tmp_path, language):
+    vocals = tmp_path / "v.wav"
+    vocals.write_bytes(b"RIFF")
+    t = WhisperTranscriber(cpu_threads=1, factory=FakeModel)
+    result = t.transcribe(vocals, model="tiny", language=language)
+    assert FakeModel.instances[0].calls[0][1]["language"] == language
+    assert result.language == language
+
+
+@pytest.mark.parametrize("language,code", [("de", "unsupported_language"), ("uk", "unsupported_language"), ("RU", "invalid_parameter"),
+                                           ("", "invalid_parameter"), ("../ru", "invalid_parameter"), (5, "invalid_parameter")])
+def test_invalid_language_is_not_retryable_and_never_loads(tmp_path, language, code):
+    vocals = tmp_path / "v.wav"
+    vocals.write_bytes(b"RIFF")
+    t = WhisperTranscriber(cpu_threads=1, factory=FakeModel)
+    with pytest.raises(StageError) as info:
+        t.transcribe(vocals, model="tiny", language=language)
+    assert (info.value.code, info.value.retryable) == (code, False)
+    assert FakeModel.instances == []
+
+
+def test_validate_language():
+    assert whisper.validate_language(None) is None
+    assert whisper.validate_language("ru") == "ru" and whisper.validate_language("en") == "en"
+
+
 def test_model_is_reused_per_configuration(tmp_path):
     vocals = tmp_path / "v.wav"
     vocals.write_bytes(b"RIFF")
@@ -263,30 +299,22 @@ def _espeak(out_dir: Path, voice: str) -> tuple[Path, str] | None:
     return (raw, f"espeak-ng:{voice}") if proc.returncode == 0 and raw.is_file() else None
 
 
-def _speech(tmp_path: Path, voice: str, text: str) -> tuple[Path, str]:
-    """Generated speech as 44.1 kHz stereo WAV and the generator used.
-
-    ``KARAOKE_SPEECH_GENERATOR`` = ``sapi`` | ``espeak`` forces one; by default an
-    installed Windows SAPI voice is preferred, else espeak-ng through Docker.
-    """
+def _speech(tmp_path: Path, voice: str, text: str, generator: str) -> tuple[Path, str]:
+    """Generated speech as 44.1 kHz stereo WAV: ``generator`` is ``sapi`` or ``espeak``."""
     if shutil.which("ffmpeg") is None:
         pytest.skip("ffmpeg is required to convert the generated speech")
     out_dir = tmp_path / "speech"
     out_dir.mkdir()
     text_file = out_dir / "text.txt"
     text_file.write_bytes(text.encode("utf-8"))
-    forced = os.environ.get("KARAOKE_SPEECH_GENERATOR")
-    generated = None
-    if forced in (None, "", "sapi"):
-        generated = _sapi(out_dir, voice, text_file)
-    if generated is None and forced in (None, "", "espeak"):
-        generated = _espeak(out_dir, voice)
+    generated = _sapi(out_dir, voice, text_file) if generator == "sapi" else _espeak(out_dir, voice)
     if generated is None:
-        pytest.skip(f"no speech generator available for {voice!r} (Windows SAPI voice or docker + espeak-ng)")
-    raw, generator = generated
+        what = "an installed Windows SAPI voice" if generator == "sapi" else "docker + espeak-ng"
+        pytest.skip(f"{what} is required to generate {voice!r} speech")
+    raw, name = generated
     wav = tmp_path / f"{voice}.wav"
     subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(raw), "-ar", "44100", "-ac", "2", str(wav)], check=True, timeout=120)
-    return wav, generator
+    return wav, name
 
 
 def _duration_ms(wav: Path) -> int:
@@ -295,27 +323,44 @@ def _duration_ms(wav: Path) -> int:
         return (w.getnframes() * 1000 + w.getframerate() // 2) // w.getframerate()
 
 
-@pytest.mark.slow
-@pytest.mark.parametrize("voice,text", [
-    ("ru", "Привет, это тестовая песня. Мы поём вместе."),
-    ("en", "Hello, this is a test song. We sing together."),
-])
-def test_real_tiny_whisper_on_generated_speech(tmp_path, voice, text):
+SPEECH = {"ru": "Привет, это тестовая песня. Мы поём вместе.", "en": "Hello, this is a test song. We sing together."}
+
+
+def _run_real(tmp_path, voice, generator, language):
     from karaoke_worker.domain import validate_lyrics
     from karaoke_worker.lyrics import SUPPORTED_LANGUAGES, transcription_to_lyrics
 
-    wav, generator = _speech(tmp_path, voice, text)
+    wav, name = _speech(tmp_path, voice, SPEECH[voice], generator)
     t = WhisperTranscriber(cpu_threads=max(1, min(4, os.cpu_count() or 1)))
     load_started = time.monotonic()
     t.model("tiny")
     load_wall = time.monotonic() - load_started
     started = time.process_time(), time.monotonic()
-    result = t.transcribe(wav, model="tiny", timeout=600)
+    result = t.transcribe(wav, model="tiny", language=language, timeout=600)
     cpu, wall = time.process_time() - started[0], time.monotonic() - started[1]
     assert result.language in SUPPORTED_LANGUAGES
-    doc, warnings = transcription_to_lyrics(result.info, result.segments, duration_ms=_duration_ms(wav), seed="ab" * 32)
+    doc, warnings = transcription_to_lyrics(result.info, result.segments, duration_ms=_duration_ms(wav), seed="ab" * 32,
+                                            language=language)
     validate_lyrics(doc)
-    print(f"\n[{voice}] generator={generator} detected={result.language} p={getattr(result.info, 'language_probability', None)} "
-          f"load={load_wall:.1f}s transcribe cpu={cpu:.1f}s wall={wall:.1f}s audio={_duration_ms(wav)}ms warnings={[w['code'] for w in warnings]}")
+    print(f"\n[{voice}] generator={name} language_param={language} result={result.language} doc={doc['language']} "
+          f"p={getattr(result.info, 'language_probability', None)} load={load_wall:.1f}s transcribe cpu={cpu:.1f}s "
+          f"wall={wall:.1f}s audio={_duration_ms(wav)}ms warnings={[w['code'] for w in warnings]}")
     for line in doc["lines"]:
         print(f"  {line['start_ms']}-{line['end_ms']} conf={line['confidence']:.2f} {line['text']!r} words={len(line['words'])}")
+    return result, doc
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("voice", ["ru", "en"])
+def test_real_tiny_whisper_auto_detects_natural_voice(tmp_path, voice):
+    """Auto-detection (no language parameter) on an installed natural SAPI voice."""
+    result, doc = _run_real(tmp_path, voice, "sapi", None)
+    assert doc["language"] == result.language
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("voice", ["ru", "en"])
+def test_real_tiny_whisper_explicit_language_on_espeak(tmp_path, voice):
+    """The production language bypasses detection, so robotic espeak-ng speech works anywhere Docker does."""
+    result, doc = _run_real(tmp_path, voice, "espeak", voice)
+    assert result.language == voice and doc["language"] == voice
