@@ -36,7 +36,8 @@ from functools import partial
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .adapters import demucs, ffmpeg
+from . import lyrics
+from .adapters import demucs, ffmpeg, whisper
 from .adapters.base import StageError
 from .api_client import StorageError
 from .contracts import contract_json_dumps
@@ -46,6 +47,7 @@ log = logging.getLogger("karaoke_worker.pipeline")
 
 MANIFEST_NAME = "stage.json"
 MANIFEST_VERSION = 1
+LYRICS_NAME = "lyrics.json"
 ARTIFACT_KEYS = ("kind", "storage_key", "mime", "size_bytes", "sha256")
 
 _UUID = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
@@ -62,6 +64,9 @@ class Settings:
     ffmpeg_timeout: float = 900.0
     demucs_timeout: float = 3600.0
     demucs_model: str = demucs.DEFAULT_MODEL
+    whisper_model: str = whisper.DEFAULT_MODEL
+    whisper_cpu_threads: int = max(1, min(8, os.cpu_count() or 1))
+    whisper_timeout: float = 3600.0
     workspace_root: Path | None = None  # None: the system temporary directory
 
     @classmethod
@@ -83,6 +88,11 @@ class Settings:
             demucs.validate_model(model)
         except StageError:
             raise SystemExit("DEMUCS_MODEL must be a short lowercase model name") from None
+        whisper_model = env.get("WHISPER_MODEL") or whisper.DEFAULT_MODEL
+        try:
+            whisper.validate_model(whisper_model)
+        except StageError:
+            raise SystemExit("WHISPER_MODEL must be a faster-whisper model size name") from None
         root = env.get("KARAOKE_WORKSPACE_DIR")
         return cls(
             max_duration_ms=positive("MAX_DURATION_MS", cls.max_duration_ms, int),
@@ -90,6 +100,9 @@ class Settings:
             ffmpeg_timeout=positive("KARAOKE_FFMPEG_TIMEOUT_S", cls.ffmpeg_timeout, float),
             demucs_timeout=positive("KARAOKE_DEMUCS_TIMEOUT_S", cls.demucs_timeout, float),
             demucs_model=model,
+            whisper_model=whisper_model,
+            whisper_cpu_threads=positive("KARAOKE_WHISPER_CPU_THREADS", cls.whisper_cpu_threads, int),
+            whisper_timeout=positive("KARAOKE_WHISPER_TIMEOUT_S", cls.whisper_timeout, float),
             workspace_root=Path(root) if root else None,
         )
 
@@ -133,6 +146,10 @@ def _is_artifact(value: Any) -> bool:
             and isinstance(value["sha256"], str) and bool(_HEX64.match(value["sha256"])))
 
 
+def _is_warning(value: Any) -> bool:
+    return isinstance(value, dict) and set(value) == {"code", "message"} and all(isinstance(v, str) for v in value.values())
+
+
 def _limit(configured: int, requested: Any) -> int:
     """A job parameter may tighten a configured limit, never loosen it."""
     if isinstance(requested, int) and not isinstance(requested, bool) and requested > 0:
@@ -159,18 +176,19 @@ class _Stage:
         self.ctx.check()
         return self.ctx.client.upload(self.job, self.key(filename), path, mime, kind=kind)
 
-    def checkpoint(self, progress: int, assets: list[dict] = ()) -> None:
+    def checkpoint(self, progress: int, assets: list[dict] = (), warnings: list[dict] = ()) -> None:
         self.ctx.check()
-        self.ctx.client.checkpoint(self.job, progress, assets=list(assets))
+        self.ctx.client.checkpoint(self.job, progress, warnings=list(warnings), assets=list(assets))
 
-    def finish(self, output: dict, artifacts: list[dict]) -> HandlerResult:
+    def finish(self, output: dict, artifacts: list[dict], warnings: list[dict] = ()) -> HandlerResult:
         """Upload the manifest last and return the completion result."""
+        warnings = [dict(w) for w in warnings]
         manifest = {"version": MANIFEST_VERSION, "stage": self.stage, "input_hash": self.job.input_hash,
-                    "output": output, "artifacts": artifacts}
+                    "output": output, "artifacts": artifacts, "warnings": warnings}
         path = self.ws / MANIFEST_NAME
         path.write_text(contract_json_dumps(manifest), encoding="utf-8")
         manifest_asset = self.upload(MANIFEST_NAME, path, "application/json", "stage_manifest")
-        return HandlerResult(output=output, assets=[*artifacts, manifest_asset])
+        return HandlerResult(output=output, assets=[*artifacts, manifest_asset], warnings=warnings)
 
     def reuse(self) -> HandlerResult | None:
         """Return the stored result if its manifest and every artifact verify."""
@@ -188,6 +206,9 @@ class _Stage:
                 and isinstance(manifest.get("artifacts"), list) and manifest["artifacts"]):
             return self._reject("manifest does not describe this input")
         artifacts = manifest["artifacts"]
+        warnings = manifest.get("warnings", [])
+        if not (isinstance(warnings, list) and all(_is_warning(w) for w in warnings)):
+            return self._reject("malformed warnings")
         keys = set()
         for i, a in enumerate(artifacts):
             if not _is_artifact(a):
@@ -213,7 +234,7 @@ class _Stage:
         manifest_asset = {"kind": "stage_manifest", "storage_key": self.key(MANIFEST_NAME), "mime": "application/json",
                           "size_bytes": size, "sha256": digest}
         log.info("job %s kind=%s reusing %d verified artifacts", self.job.id, self.job.kind, len(keys))
-        return HandlerResult(output=manifest["output"], assets=[*artifacts, manifest_asset])
+        return HandlerResult(output=manifest["output"], assets=[*artifacts, manifest_asset], warnings=warnings)
 
     def _fetch(self, key: str, dest: Path) -> bool:
         try:
@@ -302,8 +323,38 @@ def _separate(stage: _Stage) -> HandlerResult:
     return stage.finish(output, artifacts)
 
 
-def make_handlers(settings: Settings) -> dict[str, Handler]:
+def _transcribe_lyrics(transcriber: Any, stage: _Stage) -> HandlerResult:
+    job, settings = stage.job, stage.settings
+    separate_out, ingest_out = job.input.get("separate"), job.input.get("ingest")
+    vocals = separate_out.get("vocals") if isinstance(separate_out, Mapping) else None
+    if not (_is_artifact(vocals) and _safe_working_key(vocals["storage_key"], job.production_id)):
+        raise StageError("invalid_input", "transcribe_lyrics input has no valid separate vocals artifact", False)
+    duration_ms = ingest_out.get("duration_ms") if isinstance(ingest_out, Mapping) else None
+    if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
+        raise StageError("invalid_input", "transcribe_lyrics input has no positive ingest duration_ms", False)
+    model = whisper.validate_model(job.parameters.get("whisper_model") or settings.whisper_model)
+    local = stage.download(vocals["storage_key"], stage.ws / "vocals.wav")
+    if file_digest(local) != (vocals["sha256"], vocals["size_bytes"]):
+        raise StageError("input_integrity", "The vocals stem does not match its recorded SHA-256", False)
+    stage.checkpoint(10)
+
+    result = transcriber.transcribe(local, model=model, cancel_event=stage.ctx.lease_lost, timeout=settings.whisper_timeout)
+    stage.ctx.check()
+    doc, warnings = lyrics.transcription_to_lyrics(result.info, result.segments, duration_ms=duration_ms, seed=job.input_hash)
+    path = stage.ws / LYRICS_NAME
+    path.write_bytes(contract_json_dumps(doc).encode("utf-8"))
+    asset = stage.upload(LYRICS_NAME, path, "application/json", "lyrics")
+    stage.checkpoint(90, [asset], warnings)
+    output = {"lyrics": asset, "language": doc["language"], "line_count": len(doc["lines"]), "model": model, "warnings": warnings}
+    return stage.finish(output, [asset], warnings)
+
+
+def make_handlers(settings: Settings, transcriber: Any = None) -> dict[str, Handler]:
+    """Stage handlers; one lazily loading Whisper transcriber is shared by every lyrics job."""
+    if transcriber is None:
+        transcriber = whisper.WhisperTranscriber(settings.whisper_cpu_threads)
     return {
         "ingest": partial(_run, "ingest", _ingest, settings),
         "separate": partial(_run, "separate", _separate, settings),
+        "transcribe_lyrics": partial(_run, "transcribe_lyrics", partial(_transcribe_lyrics, transcriber), settings),
     }

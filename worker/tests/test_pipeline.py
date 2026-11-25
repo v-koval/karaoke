@@ -126,8 +126,8 @@ def fake_separate(monkeypatch):
     return f
 
 
-def run(kind, client, settings, job=None):
-    handler = pipeline.make_handlers(settings)[kind]
+def run(kind, client, settings, job=None, transcriber=None):
+    handler = pipeline.make_handlers(settings, transcriber=transcriber)[kind]
     ctx = JobContext(job=job or make_job(kind), client=client)
     return ctx, handler(ctx)
 
@@ -324,9 +324,10 @@ def test_separate_model_parameter_is_used(client, settings, ingested, fake_separ
 # ---- registration ----
 
 
-def test_default_handlers_register_only_ingest_and_separate():
-    assert sorted(default_handlers()) == ["ingest", "separate"]
-    assert Dispatcher(None, default_handlers()).supported_kinds == ["ingest", "separate"]
+def test_default_handlers_register_ingest_separate_and_lyrics_but_not_score():
+    assert sorted(default_handlers()) == ["ingest", "separate", "transcribe_lyrics"]
+    assert Dispatcher(None, default_handlers()).supported_kinds == ["ingest", "separate", "transcribe_lyrics"]
+    assert "transcribe_score" not in default_handlers()
 
 
 def test_settings_from_env():
@@ -335,3 +336,169 @@ def test_settings_from_env():
     assert (s.max_duration_ms, s.max_source_bytes, s.demucs_model, s.ffmpeg_timeout, s.demucs_timeout) == (60000, 1000, "htdemucs_ft", 30.0, 90.0)
     with pytest.raises(SystemExit):
         Settings.from_env({"MAX_DURATION_MS": "-1"})
+
+
+def test_settings_whisper_from_env():
+    s = Settings.from_env({"WHISPER_MODEL": "tiny", "KARAOKE_WHISPER_CPU_THREADS": "3", "KARAOKE_WHISPER_TIMEOUT_S": "120"})
+    assert (s.whisper_model, s.whisper_cpu_threads, s.whisper_timeout) == ("tiny", 3, 120.0)
+    assert Settings().whisper_model == "small" and Settings().whisper_cpu_threads >= 1
+    for env in ({"KARAOKE_WHISPER_CPU_THREADS": "0"}, {"KARAOKE_WHISPER_CPU_THREADS": "1.5"}, {"WHISPER_MODEL": "../x"},
+                {"KARAOKE_WHISPER_TIMEOUT_S": "-5"}):
+        with pytest.raises(SystemExit):
+            Settings.from_env(env)
+
+
+# ---- transcribe_lyrics ----
+
+LYR_HASH = "ef" * 32
+
+
+class FakeWord:
+    def __init__(self, word, start, end, probability):
+        self.word, self.start, self.end, self.probability = word, start, end, probability
+
+
+class FakeSegment:
+    def __init__(self, text, start, end, words):
+        self.text, self.start, self.end, self.words = text, start, end, words
+
+
+class FakeInfo:
+    def __init__(self, language):
+        self.language = language
+
+
+class FakeTranscriber:
+    def __init__(self, language="ru", segments=None):
+        self.language = language
+        self.segments = segments if segments is not None else [
+            FakeSegment(" Привет мир", 0.1, 0.9, [FakeWord(" Привет", 0.1, 0.5, 0.9), FakeWord(" мир", 0.5, 0.9, 0.05)])]
+        self.calls = []
+
+    def transcribe(self, audio, *, model, cancel_event=None, timeout=3600.0):
+        from karaoke_worker.adapters.whisper import Transcription
+        self.calls.append(dict(bytes=Path(audio).read_bytes(), model=model, cancel_event=cancel_event, timeout=timeout))
+        return Transcription(info=FakeInfo(self.language), segments=list(self.segments), model=model, language=self.language)
+
+
+@pytest.fixture
+def separated(client, settings, ingested, fake_separate):
+    _, result = run("separate", client, settings, separate_job(ingested))
+    return ingested, result.output
+
+
+def lyrics_job(separated, parameters=None, duration_ms=2000):
+    wav, sep = separated
+    return make_job("transcribe_lyrics", input_hash=LYR_HASH,
+                    input={"source_key": SOURCE_KEY, "ingest": {"working_wav": wav, "duration_ms": duration_ms}, "separate": sep},
+                    parameters=parameters if parameters is not None else {"demucs_model": "htdemucs", "whisper_model": "small"})
+
+
+def test_transcribe_lyrics_uses_vocals_and_uploads_utf8_lyrics(client, storage, settings, separated):
+    from karaoke_worker.domain import validate_lyrics
+    fake = FakeTranscriber()
+    ctx, result = run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    call = fake.calls[0]
+    assert call["bytes"] == b"RIFF vocals"
+    assert call["model"] == "small" and call["cancel_event"] is ctx.lease_lost and call["timeout"] == settings.whisper_timeout
+
+    key = f"productions/{PROD}/working/transcribe_lyrics/{LYR_HASH}/lyrics.json"
+    body = storage.objects[key]
+    doc = json.loads(body.decode("utf-8"))
+    validate_lyrics(doc)
+    assert "Привет мир".encode("utf-8") in body
+    assert doc["language"] == "ru" and doc["duration_ms"] == 2000 and doc["lines"][0]["text"] == "Привет мир"
+    asset = {"kind": "lyrics", "storage_key": key, "mime": "application/json", "size_bytes": len(body), "sha256": sha(body)}
+    assert result.output["lyrics"] == asset and asset in result.assets
+    assert result.output["language"] == "ru" and result.output["line_count"] == 1 and result.output["model"] == "small"
+    assert [w["code"] for w in result.output["warnings"]] == ["low_confidence"]
+    assert result.warnings == result.output["warnings"]
+    assert any(cp["warnings"] == result.warnings and asset in cp["assets"] for cp in storage.checkpoints)
+    assert list(settings.workspace_root.iterdir()) == []
+    contract_json_dumps(result.output)
+
+
+def test_transcribe_lyrics_line_ids_derive_from_input_hash(client, storage, settings, separated):
+    from karaoke_worker.lyrics import line_id
+    run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=FakeTranscriber())
+    doc = json.loads(storage.objects[f"productions/{PROD}/working/transcribe_lyrics/{LYR_HASH}/lyrics.json"])
+    assert doc["lines"][0]["id"] == line_id(LYR_HASH, 0)
+
+
+def test_transcribe_lyrics_english(client, storage, settings, separated):
+    fake = FakeTranscriber("en", [FakeSegment("Hello", 0.0, 0.5, [FakeWord("Hello", 0.0, 0.5, 0.9)])])
+    _, result = run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    assert result.output["language"] == "en" and result.output["warnings"] == [] and result.warnings == []
+
+
+def test_transcribe_lyrics_model_from_job_parameter_else_settings(client, settings, separated):
+    fake = FakeTranscriber()
+    run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters={"whisper_model": "tiny"}), transcriber=fake)
+    assert fake.calls[0]["model"] == "tiny"
+    fake = FakeTranscriber()
+    run("transcribe_lyrics", client, Settings(workspace_root=settings.workspace_root, whisper_model="base"),
+        make_job("transcribe_lyrics", input_hash="12" * 32, input=lyrics_job(separated).input, parameters={}), transcriber=fake)
+    assert fake.calls[0]["model"] == "base"
+
+
+def test_transcribe_lyrics_rerun_reuses_without_model(client, storage, settings, separated):
+    fake = FakeTranscriber()
+    _, first = run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    puts = len(storage.puts)
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    assert len(fake.calls) == 1
+    assert second.output == first.output and second.warnings == first.warnings and second.warnings
+    assert len(storage.puts) == puts
+
+
+def test_transcribe_lyrics_rejects_vocals_with_wrong_hash(client, storage, settings, separated):
+    storage.objects[separated[1]["vocals"]["storage_key"]] = b"tampered"
+    fake = FakeTranscriber()
+    with pytest.raises(StageError) as info:
+        run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    assert (info.value.code, info.value.retryable) == ("input_integrity", False)
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda inp: {**inp, "separate": {}},
+    lambda inp: {**inp, "separate": {**inp["separate"], "vocals": {**inp["separate"]["vocals"], "storage_key": f"sources/{PROD}/x"}}},
+    lambda inp: {**inp, "ingest": {**inp["ingest"], "duration_ms": 0}},
+    lambda inp: {**inp, "ingest": {**inp["ingest"], "duration_ms": "2000"}},
+    lambda inp: {k: v for k, v in inp.items() if k != "ingest"},
+])
+def test_transcribe_lyrics_rejects_invalid_input(client, settings, separated, mutate):
+    job = lyrics_job(separated)
+    job = make_job("transcribe_lyrics", input_hash=LYR_HASH, input=mutate(job.input), parameters=job.parameters)
+    fake = FakeTranscriber()
+    with pytest.raises(StageError) as info:
+        run("transcribe_lyrics", client, settings, job, transcriber=fake)
+    assert (info.value.code, info.value.retryable) == ("invalid_input", False)
+    assert fake.calls == []
+
+
+def test_transcribe_lyrics_rejects_invalid_model_parameter(client, settings, separated):
+    fake = FakeTranscriber()
+    with pytest.raises(StageError) as info:
+        run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters={"whisper_model": "../evil"}), transcriber=fake)
+    assert (info.value.code, info.value.retryable) == ("invalid_parameter", False)
+    assert fake.calls == []
+
+
+def test_transcribe_lyrics_unsupported_language_fails_without_upload(client, storage, settings, separated):
+    with pytest.raises(StageError) as info:
+        run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=FakeTranscriber("de"))
+    assert (info.value.code, info.value.retryable) == ("unsupported_language", False)
+    assert not any("/transcribe_lyrics/" in k for k in storage.puts)
+
+
+def test_make_handlers_shares_one_lazy_transcriber(monkeypatch, settings):
+    created = []
+
+    class Spy:
+        def __init__(self, cpu_threads, factory=None):
+            created.append(cpu_threads)
+
+    monkeypatch.setattr("karaoke_worker.adapters.whisper.WhisperTranscriber", Spy)
+    handlers = pipeline.make_handlers(Settings(workspace_root=settings.workspace_root, whisper_cpu_threads=2))
+    assert created == [2] and "transcribe_lyrics" in handlers
