@@ -1013,6 +1013,7 @@ git add cmd internal go.mod go.sum && git commit -m "feat: secure staff authenti
 - Create: `internal/storage/s3.go`, `internal/storage/s3_test.go`
 - Create: `internal/productions/model.go`, `internal/productions/repository.go`
 - Create: `internal/productions/service.go`, `internal/productions/handler.go`, `internal/productions/service_test.go`
+- Create: `migrations/000002_source_uploads.sql`
 
 - [ ] **Step 1: Write failing upload workflow tests**
 
@@ -1040,7 +1041,7 @@ Install the S3 SDK:
 go get github.com/aws/aws-sdk-go-v2 github.com/aws/aws-sdk-go-v2/config github.com/aws/aws-sdk-go-v2/credentials github.com/aws/aws-sdk-go-v2/service/s3
 ```
 
-Use AWS SDK Go v2 with `BaseEndpoint`, path-style addressing and static credentials. Expose only:
+Use AWS SDK Go v2 with `BaseEndpoint`, path-style addressing and static credentials. Build `aws.Config` explicitly rather than with `config.LoadDefaultConfig`: the `aws-sdk-go-v2/config` module is intentionally not a dependency (`go mod tidy` drops it after the install step), because static explicit configuration prevents ambient AWS environment variables or shared config/credential files from leaking into the client. Expose only:
 
 ```go
 type Store interface {
@@ -1070,6 +1071,8 @@ POST   /v1/productions/{id}/source-complete
 DELETE /v1/productions/{id}/source
 GET    /v1/productions/{id}/source-url
 ```
+
+Source upload tickets are persisted in `source_uploads` (`migrations/000002_source_uploads.sql`) so completion can prove the server issued the key and reload the declared state. Each ticket records the production, the server-generated storage key (unique), the declared size and content type (both signed into the presigned PUT), the original filename, the requesting user and the presigned-URL expiry. `source-upload` inserts the ticket; `source-complete` accepts only a key that has a ticket for the same production, verifies the object against the ticket's declared size and type and its streamed SHA-256, then in one transaction (production row locked `FOR UPDATE`) upserts the source, sets the production's `source_id` and status `processing`, enqueues the ingest job through the jobs idempotency index, and consumes (deletes) the ticket. A failed check or a rolled-back transaction leaves the ticket, source and jobs unchanged. Ticket expiry governs only the presigned upload request: completion may happen after a large upload that started before expiry has finished, so completion does not reject expired tickets. Sweeping abandoned tickets and their objects is outside this task.
 
 Deletion requires admin, succeeds only when no published package depends on the source, deletes the S3 object after the DB transaction and records an outbox-style cleanup on S3 failure. Source preview is a ten-minute GET URL available only to authorized staff.
 
