@@ -43,6 +43,10 @@ class ClientConfig:
     timeout: float = 30.0
     connect_retries: int = 3
     retry_backoff: float = 1.0
+    # render_package completions verify, copy and re-hash every package object
+    # before answering, so they get their own (long) read/write timeout. All
+    # other calls keep ``timeout``. A timeout is still ApiUnavailable (retryable).
+    package_complete_timeout: float = 1800.0
 
 
 @dataclass(frozen=True)
@@ -210,8 +214,11 @@ class ApiClient:
                 raise ApiUnavailable(f"{method} request failed: {type(exc).__name__}") from None
         raise ApiUnavailable(f"could not connect after {attempts} attempts")
 
-    def _call(self, path: str, body: Mapping[str, Any], secrets: Iterable[str] = ()) -> dict | None:
-        resp = self._send(self._http, "POST", path, json=body)
+    def _call(self, path: str, body: Mapping[str, Any], secrets: Iterable[str] = (), timeout: httpx.Timeout | None = None) -> dict | None:
+        kw: dict[str, Any] = {"json": body}
+        if timeout is not None:
+            kw["timeout"] = timeout
+        resp = self._send(self._http, "POST", path, **kw)
         if resp.status_code == 204:
             return None
         if 200 <= resp.status_code < 300:
@@ -234,8 +241,8 @@ class ApiClient:
             raise RequestRejected(status, code, message)
         raise ServerError(status, code, message)
 
-    def _job_call(self, job: Job, action: str, body: Mapping[str, Any]) -> dict | None:
-        return self._call(f"/internal/v1/jobs/{job.id}/{action}", {"lease_token": job.lease_token, **body}, (job.lease_token,))
+    def _job_call(self, job: Job, action: str, body: Mapping[str, Any], timeout: httpx.Timeout | None = None) -> dict | None:
+        return self._call(f"/internal/v1/jobs/{job.id}/{action}", {"lease_token": job.lease_token, **body}, (job.lease_token,), timeout)
 
     # ---- protocol ----
 
@@ -262,7 +269,11 @@ class ApiClient:
         self._job_call(job, "checkpoint", {"progress": int(progress), "warnings": list(warnings), "assets": list(assets)})
 
     def complete(self, job: Job, output: Mapping[str, Any], warnings: Iterable[Mapping[str, str]] = (), assets: Iterable[Mapping[str, Any]] = ()) -> None:
-        self._job_call(job, "complete", {"output": dict(output), "warnings": list(warnings), "assets": list(assets)})
+        timeout = None
+        if job.kind == "render_package":
+            t = self.config.package_complete_timeout
+            timeout = httpx.Timeout(t, connect=min(10.0, t))
+        self._job_call(job, "complete", {"output": dict(output), "warnings": list(warnings), "assets": list(assets)}, timeout)
 
     def fail(self, job: Job, error: WorkerError) -> dict:
         body = {"code": error.code, "message": error.message, "retryable": bool(error.retryable)}

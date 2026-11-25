@@ -377,15 +377,7 @@ func (s *Service) Complete(ctx context.Context, id string, in CompleteInput) err
 			return err
 		}
 	case "render_package":
-		if s.opts.VerifyPackage == nil {
-			return errors.New("jobs: no package verifier configured")
-		}
-		if l.RevisionID == nil {
-			return errInvalidPackageOutput
-		}
-		pub, err = s.opts.VerifyPackage(ctx, PackageJob{ID: l.ID, ProductionID: l.ProductionID, RevisionID: *l.RevisionID,
-			InputHash: l.InputHash, Input: l.Input}, in.Output)
-		if err != nil {
+		if pub, err = s.preparePackage(ctx, l, in.Output); err != nil {
 			return err
 		}
 	}
@@ -393,6 +385,44 @@ func (s *Service) Complete(ctx context.Context, id string, in CompleteInput) err
 }
 
 var errInvalidPackageOutput = invalid("invalid_output", "render_package output does not describe this job's package")
+
+// preparePackage does all external I/O of a render_package completion with
+// no SQL transaction open and no row locked: the lease was verified just
+// before (leaseView); the verifier re-reads every staged object and Finalize
+// copies them to the job-scoped final keys and re-hashes the final bytes,
+// which can take minutes for large media. Only the leased job can reach this
+// for its own final prefix. If a package for the revision and render
+// configuration already exists, nothing is verified or copied and nil is
+// returned (the completion transaction records the existing package). The
+// completion transaction afterwards re-verifies the lease, job status and
+// live source under the row locks, so a cancel, source deletion or lost lease
+// during finalization publishes nothing; the job's unpublished final objects
+// are then unreferenced orphans, and a retry of the same job verifies and
+// reuses (or replaces) them.
+func (s *Service) preparePackage(ctx context.Context, l leased, output json.RawMessage) (*PackagePublication, error) {
+	if s.opts.VerifyPackage == nil {
+		return nil, errors.New("jobs: no package verifier configured")
+	}
+	if l.RevisionID == nil {
+		return nil, errInvalidPackageOutput
+	}
+	existing, err := s.repo.packageFor(ctx, *l.RevisionID, l.InputHash)
+	if err != nil || existing != "" {
+		return nil, err
+	}
+	pub, err := s.opts.VerifyPackage(ctx, PackageJob{ID: l.ID, ProductionID: l.ProductionID, RevisionID: *l.RevisionID,
+		InputHash: l.InputHash, Input: l.Input}, output)
+	if err != nil {
+		return nil, err
+	}
+	if pub == nil || pub.Finalize == nil {
+		return nil, errInvalidPackageOutput
+	}
+	if err := pub.Finalize(ctx); err != nil {
+		return nil, err
+	}
+	return pub, nil
+}
 
 // checkPreviewOutput requires {"preview": artifact} of kind preview, MIME
 // audio/mp4, at the job's deterministic preview key.

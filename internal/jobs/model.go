@@ -185,9 +185,10 @@ type PackagePublication struct {
 	Files       []PackageFile
 	// Finalize copies the verified staged objects to their final keys
 	// (conditional on the verified ETags) and verifies the final bytes. It
-	// runs inside the completion transaction, only when no package exists for
-	// the revision and configuration; a failure rolls everything back and is
-	// reported as a retryable 500.
+	// runs after verification with no SQL transaction open, only when no
+	// package exists for the revision and configuration, and before the short
+	// publication transaction; a failure publishes nothing and is reported as
+	// a retryable 500.
 	Finalize func(ctx context.Context) error
 }
 

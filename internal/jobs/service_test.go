@@ -101,11 +101,24 @@ func newEnv(t *testing.T) *env {
 	e := &env{pool: pool, repo: NewRepository(pool), signer: &fakeSigner{}}
 	e.svc = NewService(e.repo, e.signer, Options{})
 	t.Cleanup(func() {
-		// Every test leaves an empty queue for the next one.
+		// Every test leaves an empty queue for the next one. Published
+		// packages are immutable (triggers), so this scratch database's
+		// package rows are purged with triggers disabled for one transaction.
+		if tx, err := pool.Begin(context.Background()); err == nil {
+			for _, q := range []string{`SET LOCAL session_replication_role = replica`, `DELETE FROM packages`,
+				`DELETE FROM assets WHERE storage_key LIKE 'packages/%'`} {
+				if _, err := tx.Exec(context.Background(), q); err != nil {
+					t.Errorf("cleanup %q: %v", q, err)
+				}
+			}
+			if err := tx.Commit(context.Background()); err != nil {
+				t.Errorf("cleanup packages: %v", err)
+			}
+		}
 		for _, q := range []string{
 			`DELETE FROM assets`, `DELETE FROM jobs`, `UPDATE productions SET current_revision_id = NULL, published_revision_id = NULL`, `DELETE FROM revisions`,
 			`UPDATE productions SET source_id = NULL`, `DELETE FROM sources`, `DELETE FROM source_uploads`,
-			`DELETE FROM deletion_tasks`, `DELETE FROM productions`, `DELETE FROM users`,
+			`DELETE FROM deletion_tasks`, `DELETE FROM productions`, `DELETE FROM soundfonts`, `DELETE FROM users`,
 		} {
 			if _, err := pool.Exec(context.Background(), q); err != nil {
 				t.Errorf("cleanup %q: %v", q, err)

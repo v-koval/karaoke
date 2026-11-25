@@ -394,6 +394,9 @@ ON CONFLICT DO NOTHING`, l.ProductionID, l.RevisionID, n.Kind, n.InputHash, []by
 			}
 		}
 		if l.Kind == "render_package" {
+			if err := checkLiveSource(ctx, tx, l); err != nil {
+				return err
+			}
 			packageID, err := publishPackage(ctx, tx, l, pub)
 			if err != nil {
 				return err
@@ -418,11 +421,37 @@ WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
 	})
 }
 
-// publishPackage records a verified package inside the completion
-// transaction (production and job rows locked): it first runs p.Finalize (the
-// server-side copy of the verified staged objects to the immutable final
-// keys, which only happens here, under the locks, when no package exists
-// yet), then writes its manifest and file assets (final keys),
+// checkLiveSource requires the render job's input source to still be the
+// production's live source (it is re-checked under the row locks because
+// finalization runs before the transaction).
+func checkLiveSource(ctx context.Context, tx pgx.Tx, l leased) error {
+	var in struct {
+		SourceKey string `json:"source_key"`
+	}
+	_ = json.Unmarshal(l.Input, &in)
+	var live string
+	err := tx.QueryRow(ctx, `
+SELECT s.storage_key FROM productions p JOIN sources s ON s.id = p.source_id AND s.deleted_at IS NULL
+WHERE p.id = $1::uuid`, l.ProductionID).Scan(&live)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && (in.SourceKey == "" || in.SourceKey != live)) {
+		return errSourceChanged
+	}
+	return err
+}
+
+// packageFor returns the package published for (revision, render config), or "".
+func (r *Repository) packageFor(ctx context.Context, revisionID, configHash string) (string, error) {
+	var id string
+	err := r.pool.QueryRow(ctx, `SELECT id::text FROM packages WHERE revision_id = $1::uuid AND render_config_hash = $2`, revisionID, configHash).Scan(&id)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
+// publishPackage records a verified, already finalized package inside the
+// short completion transaction (production and job rows locked; no object
+// storage calls): its manifest and file assets (final keys),
 // the packages row (version = the production's next package version) and the
 // published revision. Publication is idempotent by (revision, render config):
 // if that package already exists (an earlier identical job), it is returned
@@ -430,23 +459,20 @@ WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
 // revision with a number at least the current published one), and
 // current_revision_id is never touched.
 func publishPackage(ctx context.Context, tx pgx.Tx, l leased, p *PackagePublication) (string, error) {
-	if p == nil || l.RevisionID == nil || p.PackageID != l.ID || p.RevisionID != *l.RevisionID || p.ConfigHash != l.InputHash ||
-		len(p.Files) == 0 || p.ManifestKey.StorageKey != PackagePrefix(l.ProductionID, l.ID)+"manifest.json" {
+	if l.RevisionID == nil {
 		return "", errInvalidPackageOutput
 	}
 	var existing string
-	err := tx.QueryRow(ctx, `SELECT id::text FROM packages WHERE revision_id = $1::uuid AND render_config_hash = $2`, p.RevisionID, p.ConfigHash).Scan(&existing)
+	err := tx.QueryRow(ctx, `SELECT id::text FROM packages WHERE revision_id = $1::uuid AND render_config_hash = $2`, *l.RevisionID, l.InputHash).Scan(&existing)
 	if err == nil {
 		return existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return "", err
 	}
-	if p.Finalize == nil {
+	if p == nil || p.PackageID != l.ID || p.RevisionID != *l.RevisionID || p.ConfigHash != l.InputHash ||
+		len(p.Files) == 0 || p.ManifestKey.StorageKey != PackagePrefix(l.ProductionID, l.ID)+"manifest.json" {
 		return "", errInvalidPackageOutput
-	}
-	if err := p.Finalize(ctx); err != nil {
-		return "", err
 	}
 	insert := func(kind string, f PackageFile) (string, error) {
 		var id string

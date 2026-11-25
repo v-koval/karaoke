@@ -180,10 +180,18 @@ def load_config(env: Mapping[str, str] = os.environ) -> ClientConfig:
     token = env.get("WORKER_TOKEN", "")
     if len(token) < 32:
         raise SystemExit("WORKER_TOKEN must be set (at least 32 characters)")
+    raw = env.get("KARAOKE_PACKAGE_COMPLETE_TIMEOUT_S") or "1800"
+    try:
+        package_timeout = float(raw)
+    except ValueError:
+        package_timeout = 0.0
+    if not package_timeout > 0 or package_timeout == float("inf"):
+        raise SystemExit("KARAOKE_PACKAGE_COMPLETE_TIMEOUT_S must be a positive number of seconds")
     return ClientConfig(
         api_base=env.get("KARAOKE_API_URL", "http://localhost:8080"),
         worker_token=token,
         worker_id=env.get("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"[:128],
+        package_complete_timeout=package_timeout,
     )
 
 
