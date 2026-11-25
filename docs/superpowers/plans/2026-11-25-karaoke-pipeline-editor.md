@@ -1844,6 +1844,8 @@ func SPAHandler(dist string) http.Handler {
 
 When `web/dist` is absent during API-only tests, register only API routes; production startup requires `index.html`. Add tests for SPA fallback and rejection of a path containing `..` after URL cleaning.
 
+Implementation corrections (as built): `http.ServeFile` answers 400 for any request path containing `..` and does not contain Windows paths (`path.Clean` keeps `\`), so the handler opens files itself (`http.ServeContent`), refuses `\`, `:` and NUL, checks `filepath.Rel` containment (and again after resolving symlinks), answers 405 with `Allow: GET, HEAD`, and returns 404 instead of `index.html` for missing paths with a file extension. The router sends `/v1`, `/internal` and `/healthz` to the API only; unmatched API paths answer JSON `{"code":"not_found"}` while wrong methods on existing routes keep the mux 405. `WEB_DIST` defaults to `./web/dist` and is served only if built; an explicit `WEB_DIST` requires `index.html`; `off` disables it. The browser PUT sends only the ticket headers a script may set (`Content-Type`); `Content-Length` is forbidden to scripts and is derived from the body, which matches the signed size. MinIO CORS must allow the Vite dev origin `http://localhost:5173` for direct uploads during development.
+
 - [ ] **Step 5: Verify production build and commit**
 
 Run: `cd web && npm test && npm run build`

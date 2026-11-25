@@ -21,6 +21,26 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("LISTEN_ADDRESS", "")
 	t.Setenv("MAX_SOUNDFONT_BYTES", "")
 	t.Setenv("RENDERER_VERSION", "")
+	t.Setenv("WEB_DIST", "")
+}
+
+func TestLoadWebDist(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WebDist != "./web/dist" || cfg.WebDistRequired {
+		t.Fatalf("web dist default %q required=%v", cfg.WebDist, cfg.WebDistRequired)
+	}
+	t.Setenv("WEB_DIST", "/srv/karaoke/web")
+	if cfg, err = Load(); err != nil || cfg.WebDist != "/srv/karaoke/web" || !cfg.WebDistRequired {
+		t.Fatalf("explicit web dist %q required=%v %v", cfg.WebDist, cfg.WebDistRequired, err)
+	}
+	t.Setenv("WEB_DIST", "off")
+	if cfg, err = Load(); err != nil || cfg.WebDist != "" || cfg.WebDistRequired {
+		t.Fatalf("disabled web dist %q required=%v %v", cfg.WebDist, cfg.WebDistRequired, err)
+	}
 }
 
 func TestLoadRenderDefaultsAndOverrides(t *testing.T) {

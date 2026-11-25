@@ -29,6 +29,12 @@ type Config struct {
 	// RendererVersion is part of every render configuration hash
 	// (RENDERER_VERSION, default karaoke-render-1); change it to re-render.
 	RendererVersion string
+	// WebDist is the built SPA directory the API serves (WEB_DIST, default
+	// ./web/dist; "off" disables it). WebDistRequired is true when WEB_DIST
+	// was set explicitly: startup then fails without index.html, whereas the
+	// default directory is served only if it has been built.
+	WebDist         string
+	WebDistRequired bool
 }
 
 func required(name string) (string, error) {
@@ -110,6 +116,14 @@ func Load() (Config, error) {
 	c.RendererVersion = withDefault("RENDERER_VERSION", "karaoke-render-1")
 	if !rendererVersionRe.MatchString(c.RendererVersion) {
 		return Config{}, fmt.Errorf("RENDERER_VERSION must be 1-64 letters, digits, dots, underscores or hyphens")
+	}
+	switch v := os.Getenv("WEB_DIST"); v {
+	case "":
+		c.WebDist = "./web/dist"
+	case "off":
+		c.WebDist = ""
+	default:
+		c.WebDist, c.WebDistRequired = v, true
 	}
 	return c, nil
 }

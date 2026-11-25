@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
@@ -105,6 +106,10 @@ func run() error {
 	}
 	// render_package completions are published only after the verifier has
 	// re-read every package object from storage.
+	webDist, err := resolveWebDist(cfg)
+	if err != nil {
+		return err
+	}
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
@@ -115,6 +120,7 @@ func run() error {
 		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
 		Packages: packages.NewService(packages.NewRepository(pool), store, packages.Options{
 			MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion}),
+		WebDist: webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
 	// The lease reaper requeues expired leases every 30s (claims also reap).
@@ -147,4 +153,24 @@ func run() error {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	return nil
+}
+
+// resolveWebDist returns the SPA directory to serve. An explicit WEB_DIST must
+// contain index.html (run `npm run build` in web/); the default ./web/dist is
+// served only when it has been built, so API-only development keeps working
+// (use the Vite dev server for the UI then).
+func resolveWebDist(cfg config.Config) (string, error) {
+	if cfg.WebDist == "" {
+		return "", nil
+	}
+	info, err := os.Stat(filepath.Join(cfg.WebDist, "index.html"))
+	if err == nil && info.Mode().IsRegular() {
+		log.Printf("api: serving web UI from %s", cfg.WebDist)
+		return cfg.WebDist, nil
+	}
+	if cfg.WebDistRequired {
+		return "", fmt.Errorf("WEB_DIST=%s has no index.html; build the web UI with `npm run build` in web/", cfg.WebDist)
+	}
+	log.Printf("api: web UI not built at %s; serving the API only", cfg.WebDist)
+	return "", nil
 }

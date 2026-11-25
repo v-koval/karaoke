@@ -1,4 +1,10 @@
+import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
-import { APP_NAME } from './scaffold'
+import { App } from './App'
+import './styles.css'
 
-createRoot(document.getElementById('root')!).render(<main>{APP_NAME}</main>)
+createRoot(document.getElementById('root')!).render(
+  <StrictMode>
+    <App />
+  </StrictMode>,
+)

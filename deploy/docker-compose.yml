@@ -19,7 +19,7 @@ services:
     environment:
       MINIO_ROOT_USER: karaoke
       MINIO_ROOT_PASSWORD: karaoke-local-only
-      MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:8080
+      MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:8080,http://localhost:5173
     ports: ["${KARAOKE_MINIO_API_PORT:-9100}:9000", "${KARAOKE_MINIO_CONSOLE_PORT:-9101}:9001"]
     volumes: ["minio-data:/data"]
 volumes:

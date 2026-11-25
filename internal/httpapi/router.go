@@ -29,6 +29,10 @@ type Dependencies struct {
 	// Packages, when set together with Auth, mounts SoundFont (admin
 	// management, staff listing), preview, render and package routes.
 	Packages packages.API
+	// WebDist, when set, serves the built SPA from that directory for every
+	// non-API GET/HEAD request (see SPAHandler). API paths (/v1, /internal,
+	// /healthz) are never answered with the SPA.
+	WebDist string
 }
 
 func NewRouter(deps Dependencies) http.Handler {
@@ -38,7 +42,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		_, _ = w.Write([]byte(`{"status":"ok"}`))
 	})
 	if deps.Auth == nil {
-		return mux
+		return withSPA(jsonNotFound(mux), deps.WebDist)
 	}
 	auth.NewHandler(deps.Auth).Register(mux)
 	if deps.Productions != nil {
@@ -55,5 +59,21 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.
-	return deps.Auth.Middleware(mux)
+	return withSPA(deps.Auth.Middleware(jsonNotFound(mux)), deps.WebDist)
+}
+
+// withSPA routes API paths to api and everything else to the SPA, when one
+// is configured.
+func withSPA(api http.Handler, webDist string) http.Handler {
+	if webDist == "" {
+		return api
+	}
+	spa := SPAHandler(webDist)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isAPIPath(r.URL.Path) {
+			api.ServeHTTP(w, r)
+			return
+		}
+		spa.ServeHTTP(w, r)
+	})
 }

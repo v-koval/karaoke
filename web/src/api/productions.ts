@@ -1,0 +1,134 @@
+import { ApiError, apiFetch } from './client'
+
+// Shapes mirror internal/productions/model.go.
+
+export type ProductionStatus =
+  | 'uploaded'
+  | 'processing'
+  | 'needs_editing'
+  | 'rendering'
+  | 'published'
+  | 'failed'
+  | 'cancelled'
+
+export type Language = 'ru' | 'en'
+
+export interface Production {
+  id: string
+  title: string
+  artist: string
+  language: Language
+  status: ProductionStatus
+  created_by: string
+  source_id: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface CreateProductionInput {
+  title: string
+  artist: string
+  language: Language
+}
+
+export interface UploadRequest {
+  filename: string
+  content_type: string
+  size: number
+}
+
+/** Presigned direct PUT. Headers are signed and must be sent verbatim. */
+export interface UploadTicket {
+  production_id: string
+  key: string
+  method: string
+  url: string
+  headers: Record<string, string>
+  expires_at: string
+}
+
+export interface CompleteResult {
+  job: { id: string; status?: string; kind?: string }
+  source: { id: string }
+  created: boolean
+}
+
+/** Source extensions the API accepts (internal/productions/service.go allowedExts). */
+export const SOURCE_EXTENSIONS = ['.mp3', '.wav', '.flac', '.ogg', '.m4a', '.mp4', '.mkv', '.webm'] as const
+
+const base = '/v1/productions'
+const at = (id: string) => `${base}/${encodeURIComponent(id)}`
+
+export async function listProductions(signal?: AbortSignal): Promise<Production[]> {
+  const res = await apiFetch<{ items: Production[] }>(base, { signal })
+  return res.items
+}
+
+export function getProduction(id: string, signal?: AbortSignal): Promise<Production> {
+  return apiFetch<Production>(at(id), { signal })
+}
+
+export function createProduction(input: CreateProductionInput, signal?: AbortSignal): Promise<Production> {
+  return apiFetch<Production>(base, { method: 'POST', body: JSON.stringify(input), signal })
+}
+
+export function requestSourceUpload(id: string, req: UploadRequest, signal?: AbortSignal): Promise<UploadTicket> {
+  return apiFetch<UploadTicket>(`${at(id)}/source-upload`, { method: 'POST', body: JSON.stringify(req), signal })
+}
+
+export function completeSourceUpload(id: string, key: string, signal?: AbortSignal): Promise<CompleteResult> {
+  return apiFetch<CompleteResult>(`${at(id)}/source-complete`, { method: 'POST', body: JSON.stringify({ key }), signal })
+}
+
+// Browsers refuse to let scripts set these; XHR derives Content-Length from
+// the body, which matches the signed declared size.
+const FORBIDDEN_HEADERS = new Set([
+  'accept-charset', 'accept-encoding', 'access-control-request-headers', 'access-control-request-method',
+  'connection', 'content-length', 'cookie', 'date', 'dnt', 'expect', 'host', 'keep-alive', 'origin',
+  'referer', 'te', 'trailer', 'transfer-encoding', 'upgrade', 'via',
+])
+
+function settable(name: string): boolean {
+  const n = name.toLowerCase()
+  return !FORBIDDEN_HEADERS.has(n) && !n.startsWith('proxy-') && !n.startsWith('sec-')
+}
+
+export interface PutOptions {
+  onProgress?: (percent: number) => void
+  signal?: AbortSignal
+}
+
+/** PUTs the file straight to object storage with the ticket's signed headers. */
+export function putSource(ticket: UploadTicket, file: Blob, opts: PutOptions = {}): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (opts.signal?.aborted) {
+      reject(new DOMException('Upload aborted', 'AbortError'))
+      return
+    }
+    const xhr = new XMLHttpRequest()
+    const onAbort = () => xhr.abort()
+    const done = () => opts.signal?.removeEventListener('abort', onAbort)
+    xhr.open(ticket.method || 'PUT', ticket.url)
+    for (const [name, value] of Object.entries(ticket.headers ?? {})) {
+      if (settable(name)) xhr.setRequestHeader(name, value)
+    }
+    xhr.upload.addEventListener('progress', (ev) => {
+      if (ev.lengthComputable && ev.total > 0) opts.onProgress?.(Math.min(100, Math.floor((ev.loaded / ev.total) * 100)))
+    })
+    xhr.addEventListener('load', () => {
+      done()
+      if (xhr.status >= 200 && xhr.status < 300) resolve()
+      else reject(new ApiError(xhr.status, 'storage_rejected', 'Object storage rejected the upload'))
+    })
+    xhr.addEventListener('error', () => {
+      done()
+      reject(new ApiError(0, 'network_error', 'Upload connection failed'))
+    })
+    xhr.addEventListener('abort', () => {
+      done()
+      reject(new DOMException('Upload aborted', 'AbortError'))
+    })
+    opts.signal?.addEventListener('abort', onAbort)
+    xhr.send(file)
+  })
+}
