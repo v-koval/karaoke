@@ -62,6 +62,13 @@ describe('apiFetch', () => {
     expect(err).toMatchObject({ status, code: `code_${status}`, message: 'm', fields: [{ path: '$' }] })
   })
 
+  it('keeps extra problem members such as conflict versions', async () => {
+    const body = { code: 'version_conflict', message: 'm', current_revision_id: 'r2', current_version: 7 }
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(jsonResponse(409, body)))
+    const err = await apiFetch('/v1/x', { method: 'POST' }).catch((e: unknown) => e)
+    expect((err as ApiError).details).toEqual(body)
+  })
+
   it('falls back to http_error when the body is not problem JSON', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('<html>', { status: 502 })))
     await expect(apiFetch('/v1/x')).rejects.toMatchObject({ status: 502, code: 'http_error' })

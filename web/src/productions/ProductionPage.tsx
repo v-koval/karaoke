@@ -6,7 +6,10 @@ import { useOptionalAuth } from '../auth/AuthProvider'
 import { JobProgress } from './JobProgress'
 import { formatDateTime, LANGUAGE_LABELS } from './labels'
 
-/** Production details with live processing progress. The editor is a later task. */
+// Statuses whose production has a current revision that can be edited.
+const EDITABLE = new Set(['needs_editing', 'rendering', 'published'])
+
+/** Production details with live processing progress and a link to the editor. */
 export function ProductionPage() {
   const { id = '' } = useParams()
   const auth = useOptionalAuth()
@@ -43,9 +46,10 @@ export function ProductionPage() {
             {production.artist || 'Исполнитель не указан'} · {LANGUAGE_LABELS[production.language] ?? production.language} ·
             создано {formatDateTime(production.created_at)}
           </p>
-          {production.status === 'needs_editing' && (
+          {EDITABLE.has(production.status) && (
             <p className="card notice" role="note">
-              Черновик готов к редактированию. Редактор партитуры и текста пока недоступен в этой версии.
+              {production.status === 'needs_editing' ? 'Черновик готов к редактированию. ' : ''}
+              <Link to={`/productions/${encodeURIComponent(production.id)}/editor`}>Открыть редактор</Link>
             </p>
           )}
         </>

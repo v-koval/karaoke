@@ -7,6 +7,8 @@ export class ApiError extends Error {
     public code: string,
     message: string,
     public fields?: unknown,
+    /** The whole problem body, e.g. current_version on a 409 conflict. */
+    public details: Record<string, unknown> = {},
   ) {
     super(message)
     this.name = 'ApiError'
@@ -68,12 +70,13 @@ export async function apiFetch<T>(path: string, init: ApiInit = {}): Promise<T> 
     }
   }
   if (!response.ok) {
-    const problem = (data && typeof data === 'object' ? data : {}) as { code?: unknown; message?: unknown; fields?: unknown }
+    const problem = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>
     throw new ApiError(
       response.status,
       typeof problem.code === 'string' ? problem.code : 'http_error',
       typeof problem.message === 'string' ? problem.message : response.statusText || `HTTP ${response.status}`,
       problem.fields,
+      problem,
     )
   }
   return data as T

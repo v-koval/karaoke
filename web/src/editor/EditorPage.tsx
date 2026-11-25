@@ -1,0 +1,283 @@
+import { useEffect, useMemo, useState, type KeyboardEvent } from 'react'
+import { Link, useParams } from 'react-router-dom'
+import { getProduction, type Production } from '../api/productions'
+import { NoteInspector } from './NoteInspector'
+import { PianoRoll } from './PianoRoll'
+import { RevisionProvider, useRevision, type SaveStatus } from './RevisionProvider'
+import { beatLengthAt, copyNotesAction, newId, type NoteRef } from './scoreReducer'
+import { TempoEditor } from './TempoEditor'
+import { TrackPanel } from './TrackPanel'
+import { useMediaQuery } from './useMediaQuery'
+import './editor.css'
+
+/** /productions/:id/editor — loads the current revision and autosaves edits as child revisions. */
+export function EditorPage() {
+  const { id = '' } = useParams()
+  return (
+    <RevisionProvider key={id} productionId={id}>
+      <EditorBody productionId={id} />
+    </RevisionProvider>
+  )
+}
+
+const STATUS_TEXT: Record<SaveStatus['state'], string> = {
+  saved: 'Сохранено',
+  pending: 'Есть несохранённые изменения',
+  saving: 'Сохранение…',
+  offline: 'Нет связи — изменения пока только в этой вкладке',
+  conflict: 'Конфликт версий — автосохранение остановлено',
+  invalid: 'Изменения не сохранены: ошибки проверки',
+  error: 'Не удалось сохранить',
+}
+
+function isTextTarget(target: EventTarget): boolean {
+  const el = target as HTMLElement
+  return el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName)
+}
+
+function EditorBody({ productionId }: { productionId: string }) {
+  const rev = useRevision()
+  const wide = useMediaQuery('(min-width: 768px)')
+  const [production, setProduction] = useState<Production | null>(null)
+  const [activeId, setActiveId] = useState<string | null>(null)
+  const [rawSelection, setSelection] = useState<NoteRef[]>([])
+  const [soloed, setSoloed] = useState<ReadonlySet<string>>(new Set())
+  const [reloadError, setReloadError] = useState(false)
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    getProduction(productionId, ctrl.signal).then(setProduction, () => {
+      // The title is cosmetic; revision loading reports real errors.
+    })
+    return () => ctrl.abort()
+  }, [productionId])
+
+  // Warn before leaving with unsaved edits.
+  useEffect(() => {
+    if (!rev.dirty) return
+    const onBeforeUnload = (ev: BeforeUnloadEvent) => ev.preventDefault()
+    window.addEventListener('beforeunload', onBeforeUnload)
+    return () => window.removeEventListener('beforeunload', onBeforeUnload)
+  }, [rev.dirty])
+
+  const score = rev.score
+  const activeTrackId = score?.tracks.some((t) => t.id === activeId) ? activeId! : (score?.tracks[0]?.id ?? '')
+  // Drop selected notes that no longer exist (after delete or undo).
+  const selection = useMemo(
+    () => rawSelection.filter((r) => score?.tracks.find((t) => t.id === r.trackId)?.notes.some((n) => n.id === r.noteId)),
+    [rawSelection, score],
+  )
+
+  const reload = async () => {
+    const message = rev.save.state === 'conflict'
+      ? 'Загрузить текущую версию с сервера? Ваши несохранённые изменения будут отброшены (сначала можно скачать локальную копию).'
+      : null
+    if (message && !window.confirm(message)) return
+    setReloadError(false)
+    try {
+      await rev.reloadFromServer()
+      setSelection([])
+    } catch {
+      setReloadError(true)
+    }
+  }
+
+  const header = (
+    <header className="editor-header">
+      <p>
+        <Link to={`/productions/${encodeURIComponent(productionId)}`}>← К постановке</Link>
+      </p>
+      <h1>Редактор{production ? `: ${production.title}` : ''}</h1>
+      {rev.revision && (
+        <p className="muted">
+          Ревизия {rev.revision.number} · версия {rev.revision.version}
+        </p>
+      )}
+    </header>
+  )
+
+  if (rev.load !== 'ready' || !score) {
+    return (
+      <div className="page editor-page">
+        {header}
+        {rev.load === 'loading' && <p className="muted">Загрузка редактора…</p>}
+        {rev.load === 'no-revision' && (
+          <p className="card notice" role="note">
+            Черновик ещё не готов: у постановки нет текущей ревизии. Дождитесь окончания обработки.
+          </p>
+        )}
+        {rev.load === 'error' && (
+          <div role="alert">
+            <p>Не удалось загрузить ревизию.</p>
+            <button type="button" onClick={() => void reload()}>
+              Повторить
+            </button>
+          </div>
+        )}
+      </div>
+    )
+  }
+
+  const undo = () => rev.dispatch({ type: 'history/undo' })
+  const redo = () => rev.dispatch({ type: 'history/redo' })
+  const onKeyDown = (ev: KeyboardEvent<HTMLDivElement>) => {
+    if (!(ev.ctrlKey || ev.metaKey) || ev.altKey || isTextTarget(ev.target)) return
+    const key = ev.key.toLowerCase()
+    if (key === 'z') {
+      ev.preventDefault()
+      if (ev.shiftKey) redo()
+      else undo()
+    } else if (key === 'y' && !ev.shiftKey) {
+      ev.preventDefault()
+      redo()
+    }
+  }
+
+  const selectedNotes = selection
+    .map((r) => score.tracks.find((t) => t.id === r.trackId)?.notes.find((n) => n.id === r.noteId))
+    .filter((n) => n !== undefined)
+
+  const addNote = () => {
+    const last = selectedNotes.length ? Math.max(...selectedNotes.map((n) => n.start_ms + n.duration_ms)) : 0
+    const startMs = last >= score.duration_ms ? 0 : last
+    const noteId = newId()
+    rev.dispatch({
+      type: 'note/added',
+      trackId: activeTrackId,
+      note: { id: noteId, pitch: 60, start_ms: startMs, duration_ms: beatLengthAt(score, startMs), velocity: 100 },
+    })
+    setSelection([{ trackId: activeTrackId, noteId }])
+  }
+
+  const copy = () => {
+    const from = Math.min(...selectedNotes.map((n) => n.start_ms))
+    const to = Math.max(...selectedNotes.map((n) => n.start_ms + n.duration_ms))
+    const action = copyNotesAction(selection, to - from)
+    rev.dispatch(action)
+    if (action.type === 'notes/copied') setSelection(action.notes.map((n) => ({ trackId: n.trackId, noteId: n.newId })))
+  }
+
+  const remove = () => {
+    rev.dispatch({ type: 'notes/deleted', notes: selection })
+    setSelection([])
+  }
+
+  const toggleSolo = (trackId: string) =>
+    setSoloed((prev) => {
+      const next = new Set(prev)
+      if (next.has(trackId)) next.delete(trackId)
+      else next.add(trackId)
+      return next
+    })
+
+  const save = rev.save
+  return (
+    <div className="page editor-page" onKeyDown={onKeyDown}>
+      {header}
+      <div className="save-bar">
+        <p role="status" aria-live="polite" className={`save-state save-${save.state}`}>
+          {STATUS_TEXT[save.state]}
+        </p>
+        {(save.state === 'offline' || save.state === 'error') && (
+          <button type="button" onClick={rev.retry}>
+            Повторить сохранение
+          </button>
+        )}
+      </div>
+
+      {save.state === 'conflict' && (
+        <div className="card conflict" role="alert">
+          <p>
+            <strong>Конфликт версий.</strong> На сервере уже есть более новая ревизия
+            {save.conflict?.currentVersion ? ` (версия ${save.conflict.currentVersion})` : ''}. Ваши изменения не сохранены на
+            сервере и не будут перезаписаны автоматически. Скачайте локальную копию или загрузите версию с сервера.
+          </p>
+          <div className="actions">
+            <button type="button" onClick={rev.downloadLocalCopy}>
+              Скачать локальную копию (JSON)
+            </button>
+            <button type="button" onClick={() => void reload()}>
+              Загрузить версию с сервера
+            </button>
+          </div>
+          {reloadError && <p className="field-error">Не удалось загрузить версию с сервера. Повторите попытку.</p>}
+        </div>
+      )}
+
+      {save.state === 'invalid' && save.fieldErrors.length > 0 && (
+        <div className="card conflict" role="alert">
+          <p>Сервер или проверка отклонили изменения:</p>
+          <ul>
+            {save.fieldErrors.map((f, i) => (
+              <li key={i}>
+                {f.path}: {f.message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {!wide ? (
+        <p className="card notice" role="note">
+          Пианоролл доступен на экранах шириной от 768 px (планшет или компьютер). На телефоне можно следить за статусом
+          сохранения; редактирование нот здесь недоступно.
+        </p>
+      ) : score.tracks.length === 0 ? (
+        <p className="card notice">В партитуре нет дорожек.</p>
+      ) : (
+        <div className="editor-layout">
+          <TrackPanel
+            score={score}
+            activeTrackId={activeTrackId}
+            onActivate={(trackId) => {
+              setActiveId(trackId)
+              setSelection([])
+            }}
+            soloed={soloed}
+            onToggleSolo={toggleSolo}
+            dispatch={rev.dispatch}
+          />
+          <div className="editor-main">
+            <div className="editor-toolbar" role="toolbar" aria-label="Инструменты нот">
+              <button type="button" onClick={undo} disabled={!rev.history?.past.length}>
+                Отменить
+              </button>
+              <button type="button" onClick={redo} disabled={!rev.history?.future.length}>
+                Повторить
+              </button>
+              <button type="button" onClick={addNote}>
+                Добавить ноту
+              </button>
+              <button type="button" onClick={copy} disabled={selection.length === 0}>
+                Копировать
+              </button>
+              <button
+                type="button"
+                onClick={() => rev.dispatch({ type: 'notes/quantized', notes: selection })}
+                disabled={selection.length === 0}
+                title="Сдвинуть начало выбранных нот к ближайшей доле, сохранив длительность"
+              >
+                Квантовать
+              </button>
+              <button type="button" onClick={remove} disabled={selection.length === 0}>
+                Удалить
+              </button>
+            </div>
+            <PianoRoll
+              score={score}
+              activeTrackId={activeTrackId}
+              selection={selection}
+              onSelect={setSelection}
+              dispatch={rev.dispatch}
+              soloed={soloed}
+            />
+          </div>
+          <div className="editor-side">
+            <NoteInspector score={score} selection={selection} dispatch={rev.dispatch} />
+            <TempoEditor score={score} dispatch={rev.dispatch} />
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

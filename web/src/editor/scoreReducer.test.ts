@@ -1,0 +1,283 @@
+import { describe, expect, it, vi } from 'vitest'
+import {
+  addNoteAction,
+  beatLengthAt,
+  beatTimes,
+  copyNotesAction,
+  createHistory,
+  HISTORY_LIMIT,
+  newId,
+  scoreReducer,
+  validateScore,
+  type ScoreHistory,
+} from './scoreReducer'
+import { BASS, D1, DRUMS, makeScore, N1, N2, NEW1, NEW2 } from './testFixtures'
+
+const initial = () => createHistory(makeScore())
+const bass = (h: ScoreHistory) => h.present.tracks[0]
+const note = (h: ScoreHistory, id = N1) => bass(h).notes.find((n) => n.id === id)!
+
+describe('scoreReducer notes', () => {
+  it('moves a note and supports undo', () => {
+    const start = initial()
+    const moved = scoreReducer(start, { type: 'note/moved', trackId: BASS, noteId: N1, pitch: 45, startMs: 500 })
+    expect(moved.present.tracks[0].notes[0]).toMatchObject({ pitch: 45, start_ms: 500, duration_ms: 500 })
+    expect(scoreReducer(moved, { type: 'history/undo' }).present).toEqual(makeScore())
+  })
+
+  it('adds a note with the given lowercase UUID', () => {
+    const next = scoreReducer(initial(), {
+      type: 'note/added', trackId: BASS, note: { id: NEW1, pitch: 60, start_ms: 2000, duration_ms: 400, velocity: 100 },
+    })
+    expect(bass(next).notes).toHaveLength(3)
+    expect(note(next, NEW1)).toEqual({ id: NEW1, pitch: 60, start_ms: 2000, duration_ms: 400, velocity: 100 })
+  })
+
+  it('creates add-note actions with crypto.randomUUID ids', () => {
+    const spy = vi.spyOn(crypto, 'randomUUID').mockReturnValue(NEW1.toUpperCase() as `${string}-${string}-${string}-${string}-${string}`)
+    const action = addNoteAction(BASS, { pitch: 60, startMs: 0, durationMs: 100, velocity: 90 })
+    expect(spy).toHaveBeenCalled()
+    expect(action).toEqual({ type: 'note/added', trackId: BASS, note: { id: NEW1, pitch: 60, start_ms: 0, duration_ms: 100, velocity: 90 } })
+    expect(newId()).toBe(NEW1)
+  })
+
+  it('rejects duplicate or malformed note ids', () => {
+    const start = initial()
+    for (const id of [N1, 'not-a-uuid', NEW1.toUpperCase()]) {
+      const next = scoreReducer(start, { type: 'note/added', trackId: BASS, note: { id, pitch: 60, start_ms: 0, duration_ms: 10, velocity: 90 } })
+      expect(next).toBe(start)
+    }
+  })
+
+  it('resizes a note and clamps its end to the score duration', () => {
+    const next = scoreReducer(initial(), { type: 'note/resized', trackId: BASS, noteId: N2, durationMs: 99999 })
+    expect(note(next, N2)).toMatchObject({ start_ms: 1000, duration_ms: 3000 })
+    const tiny = scoreReducer(initial(), { type: 'note/resized', trackId: BASS, noteId: N2, durationMs: -5 })
+    expect(note(tiny, N2).duration_ms).toBe(1)
+  })
+
+  it('clamps pitch, start and keeps duration when moving past the end', () => {
+    const next = scoreReducer(initial(), { type: 'note/moved', trackId: BASS, noteId: N1, pitch: 300, startMs: 3900 })
+    expect(note(next)).toMatchObject({ pitch: 127, start_ms: 3500, duration_ms: 500 })
+    const low = scoreReducer(initial(), { type: 'note/moved', trackId: BASS, noteId: N1, pitch: -4, startMs: -100 })
+    expect(note(low)).toMatchObject({ pitch: 0, start_ms: 0 })
+  })
+
+  it('rounds fractional values to integers', () => {
+    const next = scoreReducer(initial(), { type: 'note/moved', trackId: BASS, noteId: N1, pitch: 45.6, startMs: 10.4 })
+    expect(note(next)).toMatchObject({ pitch: 46, start_ms: 10 })
+  })
+
+  it('copies notes with new ids and an offset', () => {
+    const ids = [NEW1, NEW2]
+    expect(copyNotesAction([{ trackId: BASS, noteId: N1 }, { trackId: BASS, noteId: N2 }], 1000, () => ids.shift()!)).toEqual({
+      type: 'notes/copied', offsetMs: 1000,
+      notes: [{ trackId: BASS, noteId: N1, newId: NEW1 }, { trackId: BASS, noteId: N2, newId: NEW2 }],
+    })
+    const ok = scoreReducer(initial(), {
+      type: 'notes/copied', offsetMs: 1000,
+      notes: [{ trackId: BASS, noteId: N1, newId: NEW1 }, { trackId: BASS, noteId: N2, newId: NEW2 }],
+    })
+    expect(note(ok, NEW1)).toEqual({ id: NEW1, pitch: 48, start_ms: 1000, duration_ms: 500, velocity: 90 })
+    expect(note(ok, NEW2)).toEqual({ id: NEW2, pitch: 50, start_ms: 2000, duration_ms: 250, velocity: 80 })
+    expect(bass(ok).notes).toHaveLength(4)
+  })
+
+  it('rejects copies that reuse a new id', () => {
+    const start = initial()
+    const next = scoreReducer(start, {
+      type: 'notes/copied', offsetMs: 1000,
+      notes: [{ trackId: BASS, noteId: N1, newId: NEW1 }, { trackId: BASS, noteId: N2, newId: NEW1 }],
+    })
+    expect(next).toBe(start)
+  })
+
+  it('deletes notes across tracks in one undo step', () => {
+    const next = scoreReducer(initial(), { type: 'notes/deleted', notes: [{ trackId: BASS, noteId: N1 }, { trackId: DRUMS, noteId: D1 }] })
+    expect(bass(next).notes.map((n) => n.id)).toEqual([N2])
+    expect(next.present.tracks[1].notes).toEqual([])
+    expect(scoreReducer(next, { type: 'history/undo' }).present).toEqual(makeScore())
+  })
+
+  it('edits and clamps velocity', () => {
+    expect(note(scoreReducer(initial(), { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 0 })).velocity).toBe(1)
+    expect(note(scoreReducer(initial(), { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 500 })).velocity).toBe(127)
+    expect(note(scoreReducer(initial(), { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 64 })).velocity).toBe(64)
+  })
+
+  it('ignores unknown ids and non-finite numbers without touching history', () => {
+    const start = initial()
+    expect(scoreReducer(start, { type: 'note/moved', trackId: BASS, noteId: NEW1, pitch: 1, startMs: 1 })).toBe(start)
+    expect(scoreReducer(start, { type: 'note/moved', trackId: NEW1, noteId: N1, pitch: 1, startMs: 1 })).toBe(start)
+    expect(scoreReducer(start, { type: 'note/moved', trackId: BASS, noteId: N1, pitch: Number.NaN, startMs: 1 })).toBe(start)
+    expect(scoreReducer(start, { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: Number.POSITIVE_INFINITY })).toBe(start)
+    expect(scoreReducer(start, { type: 'notes/deleted', notes: [] })).toBe(start)
+    // @ts-expect-error unknown action
+    expect(scoreReducer(start, { type: 'bogus' })).toBe(start)
+  })
+
+  it('does not record no-op edits', () => {
+    const start = initial()
+    expect(scoreReducer(start, { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 90 })).toBe(start)
+  })
+})
+
+describe('scoreReducer quantize', () => {
+  it('snaps starts to the nearest beat and preserves duration', () => {
+    let h = scoreReducer(initial(), { type: 'note/moved', trackId: BASS, noteId: N1, pitch: 48, startMs: 740 })
+    h = scoreReducer(h, { type: 'note/moved', trackId: BASS, noteId: N2, pitch: 50, startMs: 1260 })
+    const q = scoreReducer(h, { type: 'notes/quantized', notes: [{ trackId: BASS, noteId: N1 }, { trackId: BASS, noteId: N2 }] })
+    expect(note(q)).toMatchObject({ start_ms: 500, duration_ms: 500 })
+    expect(note(q, N2)).toMatchObject({ start_ms: 1500, duration_ms: 250 })
+  })
+
+  it('uses the tempo map', () => {
+    let h = scoreReducer(initial(), { type: 'tempo/added', timeMs: 1000, bpm: 60 })
+    h = scoreReducer(h, { type: 'note/moved', trackId: BASS, noteId: N2, pitch: 50, startMs: 2400 })
+    const q = scoreReducer(h, { type: 'notes/quantized', notes: [{ trackId: BASS, noteId: N2 }] })
+    expect(note(q, N2).start_ms).toBe(2000)
+  })
+
+  it('keeps quantized notes inside the score', () => {
+    const h = scoreReducer(initial(), { type: 'note/moved', trackId: BASS, noteId: N1, pitch: 48, startMs: 3400 })
+    const q = scoreReducer(h, { type: 'notes/quantized', notes: [{ trackId: BASS, noteId: N1 }] })
+    expect(note(q)).toMatchObject({ start_ms: 3500, duration_ms: 500 })
+  })
+
+  it('reports the beat length in effect at a time', () => {
+    const s = makeScore()
+    s.tempos = [{ time_ms: 0, bpm: 120 }, { time_ms: 1000, bpm: 90 }]
+    expect(beatLengthAt(s, 999)).toBe(500)
+    expect(beatLengthAt(s, 1000)).toBe(667)
+  })
+
+  it('lists beat times per tempo segment', () => {
+    const s = makeScore()
+    s.duration_ms = 3000
+    s.tempos = [{ time_ms: 0, bpm: 120 }, { time_ms: 1250, bpm: 60 }]
+    expect(beatTimes(s)).toEqual([0, 500, 1000, 1250, 2250, 3000])
+  })
+})
+
+describe('scoreReducer tracks', () => {
+  it('updates name, program, volume, pan and mute', () => {
+    const next = scoreReducer(initial(), { type: 'track/updated', trackId: BASS, changes: { name: ' Бас ', program: 34, volume: 90, pan: 10, muted: true } })
+    expect(bass(next)).toMatchObject({ name: 'Бас', program: 34, volume: 90, pan: 10, muted: true })
+  })
+
+  it('clamps program, volume and pan', () => {
+    const next = scoreReducer(initial(), { type: 'track/updated', trackId: BASS, changes: { program: 200, volume: -1, pan: 128 } })
+    expect(bass(next)).toMatchObject({ program: 127, volume: 0, pan: 127 })
+  })
+
+  it('rejects empty names', () => {
+    const start = initial()
+    expect(scoreReducer(start, { type: 'track/updated', trackId: BASS, changes: { name: '   ' } })).toBe(start)
+  })
+
+  it('enforces drum channel rules', () => {
+    const start = initial()
+    expect(scoreReducer(start, { type: 'track/updated', trackId: BASS, changes: { channel: 9 } })).toBe(start)
+    expect(scoreReducer(start, { type: 'track/updated', trackId: DRUMS, changes: { channel: 2 } })).toBe(start)
+    expect(scoreReducer(start, { type: 'track/updated', trackId: BASS, changes: { channel: 16 } })).toBe(start)
+    expect(bass(scoreReducer(start, { type: 'track/updated', trackId: BASS, changes: { channel: 3 } })).channel).toBe(3)
+  })
+})
+
+describe('scoreReducer tempos', () => {
+  it('adds tempos in chronological order', () => {
+    let h = scoreReducer(initial(), { type: 'tempo/added', timeMs: 2000, bpm: 90 })
+    h = scoreReducer(h, { type: 'tempo/added', timeMs: 1000, bpm: 100 })
+    expect(h.present.tempos).toEqual([{ time_ms: 0, bpm: 120 }, { time_ms: 1000, bpm: 100 }, { time_ms: 2000, bpm: 90 }])
+  })
+
+  it('updates a tempo and re-sorts', () => {
+    let h = scoreReducer(initial(), { type: 'tempo/added', timeMs: 1000, bpm: 100 })
+    h = scoreReducer(h, { type: 'tempo/added', timeMs: 2000, bpm: 90 })
+    h = scoreReducer(h, { type: 'tempo/updated', index: 2, timeMs: 500, bpm: 95.5 })
+    expect(h.present.tempos).toEqual([{ time_ms: 0, bpm: 120 }, { time_ms: 500, bpm: 95.5 }, { time_ms: 1000, bpm: 100 }])
+  })
+
+  it('rejects invalid tempo edits', () => {
+    const start = scoreReducer(initial(), { type: 'tempo/added', timeMs: 1000, bpm: 100 })
+    const cases = [
+      { type: 'tempo/added', timeMs: 1000, bpm: 90 },
+      { type: 'tempo/added', timeMs: 1500, bpm: 19 },
+      { type: 'tempo/added', timeMs: 1500, bpm: 401 },
+      { type: 'tempo/added', timeMs: -1, bpm: 100 },
+      { type: 'tempo/updated', index: 0, timeMs: 10 },
+      { type: 'tempo/updated', index: 1, timeMs: 0 },
+      { type: 'tempo/updated', index: 5, bpm: 100 },
+      { type: 'tempo/removed', index: 0 },
+    ] as const
+    for (const action of cases) expect(scoreReducer(start, action)).toBe(start)
+  })
+
+  it('removes a tempo but keeps at least one', () => {
+    const start = initial()
+    expect(scoreReducer(start, { type: 'tempo/removed', index: 0 })).toBe(start)
+    const h = scoreReducer(scoreReducer(start, { type: 'tempo/added', timeMs: 1000, bpm: 100 }), { type: 'tempo/removed', index: 1 })
+    expect(h.present.tempos).toEqual([{ time_ms: 0, bpm: 120 }])
+  })
+})
+
+describe('history', () => {
+  it('redoes an undone edit and a new edit clears the future', () => {
+    const a = scoreReducer(initial(), { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 10 })
+    const undone = scoreReducer(a, { type: 'history/undo' })
+    expect(undone.future).toHaveLength(1)
+    expect(note(scoreReducer(undone, { type: 'history/redo' })).velocity).toBe(10)
+    const b = scoreReducer(undone, { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 20 })
+    expect(b.future).toEqual([])
+    expect(scoreReducer(b, { type: 'history/redo' })).toBe(b)
+  })
+
+  it('ignores undo and redo at the ends', () => {
+    const start = initial()
+    expect(scoreReducer(start, { type: 'history/undo' })).toBe(start)
+    expect(scoreReducer(start, { type: 'history/redo' })).toBe(start)
+  })
+
+  it('keeps at most 100 past entries', () => {
+    let h = initial()
+    for (let v = 1; v <= 120; v++) h = scoreReducer(h, { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: v })
+    expect(HISTORY_LIMIT).toBe(100)
+    expect(h.past).toHaveLength(100)
+    expect(h.past[0].tracks[0].notes[0].velocity).toBe(20)
+  })
+
+  it('resets to a loaded score', () => {
+    const a = scoreReducer(initial(), { type: 'note/velocity', trackId: BASS, noteId: N1, velocity: 10 })
+    const reset = scoreReducer(a, { type: 'history/reset', score: makeScore() })
+    expect(reset).toEqual(createHistory(makeScore()))
+  })
+
+  it('never mutates previous states', () => {
+    const start = initial()
+    const frozen = JSON.stringify(start)
+    scoreReducer(start, { type: 'note/moved', trackId: BASS, noteId: N1, pitch: 60, startMs: 100 })
+    scoreReducer(start, { type: 'notes/deleted', notes: [{ trackId: BASS, noteId: N2 }] })
+    scoreReducer(start, { type: 'tempo/added', timeMs: 100, bpm: 100 })
+    expect(JSON.stringify(start)).toBe(frozen)
+  })
+})
+
+describe('validateScore', () => {
+  it('accepts the fixture', () => {
+    expect(validateScore(makeScore())).toEqual([])
+  })
+
+  it('reports Russian messages for invalid documents', () => {
+    const s = makeScore()
+    s.tempos = [{ time_ms: 10, bpm: 10 }]
+    s.tracks[0].channel = 9
+    s.tracks[0].notes[0].start_ms = 3900
+    const messages = validateScore(s).map((e) => e.message)
+    expect(messages).toEqual(expect.arrayContaining([
+      'Первый темп должен начинаться с 0 мс',
+      'Темп должен быть от 20 до 400 BPM',
+      'Канал 10 зарезервирован для ударных',
+      'Нота выходит за длительность партитуры',
+    ]))
+  })
+})

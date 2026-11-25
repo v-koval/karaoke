@@ -1,0 +1,251 @@
+/* Score editor. Uses the shell's colour tokens from styles.css. */
+
+/* Wider than ordinary pages: the piano roll benefits from every pixel. */
+.page.editor-page {
+  max-width: 100rem;
+}
+
+.editor-header h1 {
+  margin: 0.25rem 0;
+  overflow-wrap: anywhere;
+}
+
+.save-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 1rem;
+  margin: 0.5rem 0;
+}
+
+.save-state {
+  margin: 0;
+  padding: 0.25rem 0.75rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+}
+
+.save-saved {
+  border-color: var(--ok);
+}
+
+.save-pending,
+.save-saving {
+  border-color: var(--accent);
+}
+
+.save-offline,
+.save-conflict,
+.save-invalid,
+.save-error {
+  border-color: var(--danger);
+}
+
+.conflict {
+  border-color: var(--danger);
+  margin: 0.5rem 0;
+}
+
+.conflict .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.conflict ul {
+  margin: 0.25rem 0 0;
+  padding-left: 1.25rem;
+  overflow-wrap: anywhere;
+}
+
+.editor-layout {
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 220px) minmax(0, 1fr);
+  grid-template-areas:
+    'tracks main'
+    'side side';
+  align-items: start;
+}
+
+@media (min-width: 1200px) {
+  .editor-layout {
+    grid-template-columns: minmax(0, 220px) minmax(0, 1fr) minmax(0, 260px);
+    grid-template-areas: 'tracks main side';
+  }
+}
+
+.track-panel {
+  grid-area: tracks;
+}
+
+.editor-main {
+  grid-area: main;
+  min-width: 0;
+}
+
+.editor-side {
+  grid-area: side;
+  display: grid;
+  gap: 1rem;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr));
+  align-items: start;
+  min-width: 0;
+}
+
+.editor-panel {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.75rem;
+  min-width: 0;
+}
+
+.editor-panel h2 {
+  font-size: 1rem;
+  margin: 0 0 0.5rem;
+}
+
+.editor-panel .field {
+  display: grid;
+  gap: 0.2rem;
+  margin-bottom: 0.5rem;
+}
+
+.editor-panel input,
+.editor-panel select {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.field-error {
+  color: var(--danger);
+  font-size: 0.875rem;
+}
+
+.small {
+  font-size: 0.875rem;
+}
+
+.track-list {
+  list-style: none;
+  margin: 0 0 0.5rem;
+  padding: 0;
+  display: grid;
+  gap: 0.25rem;
+}
+
+.track-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    'name m s'
+    'kind m s';
+  align-items: center;
+  gap: 0 0.4rem;
+  padding: 0.25rem;
+  border-radius: var(--radius);
+}
+
+.track-list li.active {
+  background: var(--surface-2);
+}
+
+.track-select {
+  grid-area: name;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.track-select[aria-pressed='true'] {
+  border-color: var(--accent);
+}
+
+.track-kind {
+  grid-area: kind;
+  font-size: 0.75rem;
+}
+
+.track-list .check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.15rem;
+}
+
+.track-list .check input {
+  width: auto;
+}
+
+.editor-toolbar,
+.roll-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.5rem;
+}
+
+.roll-scroll {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex: 1 1 140px;
+  min-width: 0;
+}
+
+.roll-scroll input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.roll-canvas-wrap {
+  width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+}
+
+.roll-canvas {
+  display: block;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.roll-hint {
+  font-size: 0.8125rem;
+}
+
+.tempo-list {
+  margin: 0 0 0.5rem;
+  padding: 0;
+  list-style: none;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.tempo-list li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 0.4rem;
+  align-items: end;
+}
+
+.tempo-list li .field {
+  margin-bottom: 0;
+}
+
+.tempo-add {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  gap: 0.4rem;
+  align-items: end;
+}
+
+.tempo-add button,
+.tempo-add .field-error {
+  grid-column: 1 / -1;
+}

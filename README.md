@@ -23,19 +23,21 @@ make down    # stops local services
 
 ## Web UI
 
-The staff UI (React, `web/`) covers login, source upload and processing progress. Use Node 22.
+The staff UI (React, `web/`) covers login, source upload, processing progress and the score editor. Use Node 22.
 
 ```sh
 cd web && npm ci
 npm run dev     # Vite on http://localhost:5173, proxies /v1 and /healthz to the API on localhost:8080
 npm test        # Vitest component and API-client tests
 npm run build   # type-checks and writes web/dist
+npm run generate:contracts   # regenerates src/editor/types.ts from contracts/*.schema.json
 ```
 
 - Development: run the Go API (`go run ./cmd/api` with `.env` loaded) and `npm run dev`; open http://localhost:5173.
 - Production: `npm run build`, then the API serves `web/dist` itself on `LISTEN_ADDRESS` (`WEB_DIST`, default `./web/dist` relative to the API's working directory). Client routes fall back to `index.html`; `/v1`, `/internal` and `/healthz` never do (unknown API paths answer JSON 404). If `WEB_DIST` is set explicitly the API refuses to start without `index.html`; with the default it serves the API only and logs that the UI is not built. `WEB_DIST=off` disables the UI.
 - Sources are uploaded by the browser straight to MinIO with a presigned PUT, so the MinIO API must allow the UI origin via CORS (`MINIO_API_CORS_ALLOW_ORIGIN` in `deploy/docker-compose.yml` allows `http://localhost:8080` and `http://localhost:5173`; recreate the `minio` container after changing it) and `S3_PUBLIC_ENDPOINT` must be reachable from the browser.
-- Sessions are HttpOnly cookies; the UI never stores tokens in browser storage. The score/lyrics editor and package player are not part of the UI yet.
+- Sessions are HttpOnly cookies; the UI never stores tokens in browser storage.
+- Score editor (`/productions/{id}/editor`, linked from the production page): piano roll with tracks (name, General MIDI program, MIDI channel — drums only on channel 10, pitched never — volume, pan, mute; solo is editor-only and never saved), note add/move/resize/copy/delete, velocity, quantize to the tempo map, tempo events, undo/redo (100 steps). Edits autosave 500 ms after the last change as a new immutable child revision with the loaded `base_version`; the published revision and its packages are never modified. If someone else saved first (409), autosave stops and your edits stay in the tab: download them as JSON or explicitly reload the server's current revision (which discards them) — nothing is overwritten silently. Offline edits are kept and retried. Below 768 px only the save status is shown; edit on a tablet or desktop. Lyrics editing, preview and the package player are not part of the UI yet.
 
 ## Warnings
 

@@ -3,6 +3,7 @@ import { BrowserRouter, Navigate, NavLink, Outlet, Route, Routes } from 'react-r
 import { AuthProvider, useAuth } from './auth/AuthProvider'
 import { LoginPage } from './auth/LoginPage'
 import { RequireStaff } from './auth/RequireStaff'
+import { EditorPage } from './editor/EditorPage'
 import { ProductionPage } from './productions/ProductionPage'
 import { ProductionsPage } from './productions/ProductionsPage'
 import { UploadPage } from './productions/UploadPage'
@@ -69,6 +70,7 @@ export function AppRoutes() {
         <Route path="/productions" element={<ProductionsPage />} />
         <Route path="/productions/new" element={<UploadPage />} />
         <Route path="/productions/:id" element={<ProductionPage />} />
+        <Route path="/productions/:id/editor" element={<EditorPage />} />
       </Route>
       <Route path="/" element={<Navigate to="/productions" replace />} />
       <Route path="*" element={<p className="page">Страница не найдена.</p>} />

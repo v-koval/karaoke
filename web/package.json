@@ -6,7 +6,8 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "generate:contracts": "node scripts/generate-contracts.mjs"
   },
   "dependencies": {
     "react": "^19.3.1",
