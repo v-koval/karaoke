@@ -64,6 +64,14 @@ func within(root, target string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
+// staticCandidate maps a slash-separated path relative to root onto the
+// filesystem and reports whether the result stays inside root (before any
+// symlink is resolved).
+func staticCandidate(root, rel string) (string, bool) {
+	candidate := filepath.Join(root, filepath.FromSlash(rel))
+	return candidate, within(root, candidate)
+}
+
 // SPAHandler serves the built single-page app in dist: existing regular files
 // as static assets, and index.html for client-side routes (paths without a
 // file extension). Only GET and HEAD are allowed. Paths are cleaned and every
@@ -120,8 +128,8 @@ func SPAHandler(dist string) http.Handler {
 			return
 		}
 		if rel := strings.TrimPrefix(clean, "/"); rel != "" && rel != "index.html" {
-			candidate := filepath.Join(root, filepath.FromSlash(rel))
-			if !within(root, candidate) {
+			candidate, ok := staticCandidate(root, rel)
+			if !ok {
 				http.NotFound(w, r)
 				return
 			}

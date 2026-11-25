@@ -2,11 +2,14 @@ package httpapi
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	"karaoke/internal/auth"
@@ -188,3 +191,109 @@ func TestRouterWithoutWebDistIsAPIOnly(t *testing.T) {
 }
 
 var _ productions.API = noProductions{}
+
+func TestWithin(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "dist")
+	for _, tc := range []struct {
+		name, target string
+		want         bool
+	}{
+		{"equal", root, true},
+		{"child", filepath.Join(root, "assets", "app.js"), true},
+		{"child with dot-dot prefix name", filepath.Join(root, "..foo"), true},
+		{"parent", filepath.Dir(root), false},
+		{"outside via parent", filepath.Join(root, "..", "secret.txt"), false},
+		{"sibling sharing prefix", root + "-other", false},
+		{"sibling file sharing prefix", filepath.Join(root+"-other", "x.txt"), false},
+	} {
+		if got := within(root, tc.target); got != tc.want {
+			t.Errorf("%s: within(%q, %q) = %v, want %v", tc.name, root, tc.target, got, tc.want)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if within(`C:\dist`, `D:\dist\x`) {
+			t.Error("other volume reported inside")
+		}
+	}
+}
+
+// staticCandidate is the first containment check, applied to the cleaned
+// request path before the filesystem is touched. It must refuse escapes on
+// its own, independent of the earlier backslash/colon/NUL guard.
+func TestStaticCandidateRefusesEscape(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "dist")
+	if c, ok := staticCandidate(root, "assets/app.js"); !ok || c != filepath.Join(root, "assets", "app.js") {
+		t.Fatalf("inside path: %q %v", c, ok)
+	}
+	escapes := []string{"../secret.txt", "assets/../../secret.txt", "../dist-other/x.txt"}
+	if runtime.GOOS == "windows" {
+		escapes = append(escapes, `..\secret.txt`, `assets\..\..\secret.txt`)
+	}
+	for _, rel := range escapes {
+		if c, ok := staticCandidate(root, rel); ok {
+			t.Errorf("%q escaped to %q", rel, c)
+		}
+	}
+}
+
+// symlinkOrSkip creates a symlink, skipping only when the platform refuses
+// (no privilege or unsupported); any other failure is fatal.
+func symlinkOrSkip(t *testing.T, target, link string) {
+	t.Helper()
+	err := os.Symlink(target, link)
+	if err == nil {
+		return
+	}
+	var errno syscall.Errno
+	privilege := runtime.GOOS == "windows" && errors.As(err, &errno) && uintptr(errno) == 1314 // ERROR_PRIVILEGE_NOT_HELD
+	if privilege || errors.Is(err, os.ErrPermission) || errors.Is(err, errors.ErrUnsupported) {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	t.Fatalf("symlink %s -> %s: %v", link, target, err)
+}
+
+func TestSPASymlinksCannotEscapeDist(t *testing.T) {
+	dist := makeDist(t)
+	root := filepath.Dir(dist)
+	outDir := filepath.Join(root, "outdir")
+	if err := os.MkdirAll(outDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "file.js"), []byte("DIR-SECRET"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	symlinkOrSkip(t, filepath.Join(root, "secret.txt"), filepath.Join(dist, "assets", "leak.js"))
+	symlinkOrSkip(t, outDir, filepath.Join(dist, "assets", "outside"))
+	symlinkOrSkip(t, filepath.Join(dist, "assets", "app.js"), filepath.Join(dist, "assets", "alias.js"))
+
+	h := SPAHandler(dist)
+	for _, p := range []string{"/assets/leak.js", "/assets/outside/file.js", "/assets/outside/"} {
+		for _, m := range []string{http.MethodGet, http.MethodHead} {
+			rec := serve(h, m, p)
+			if strings.Contains(rec.Body.String(), "SECRET") {
+				t.Errorf("%s %s served outside content: %d %q", m, p, rec.Code, rec.Body)
+			}
+			if p != "/assets/outside/" && rec.Code != http.StatusNotFound {
+				t.Errorf("%s %s: status %d, want 404", m, p, rec.Code)
+			}
+		}
+	}
+	// A link that stays inside dist is still served.
+	rec := serve(h, http.MethodGet, "/assets/alias.js")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "APP-JS") {
+		t.Fatalf("in-dist symlink %d %q", rec.Code, rec.Body)
+	}
+}
+
+// Backslashes, colons and NUL never reach the filesystem or the index
+// fallback: they are Windows path syntax (separators, drives, alternate data
+// streams) or invalid in file names.
+func TestSPARefusesWindowsPathSyntax(t *testing.T) {
+	h := SPAHandler(makeDist(t))
+	for _, p := range []string{`/productions\new`, `/assets\app.js`, "/C:", "/index.html::$DATA", "/a:b", "/prod\x00uctions"} {
+		rec := serve(h, http.MethodGet, p)
+		if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "SPA-INDEX") || strings.Contains(rec.Body.String(), "APP-JS") {
+			t.Errorf("%q: %d %q", p, rec.Code, rec.Body)
+		}
+	}
+}
