@@ -1,0 +1,100 @@
+// Package config loads API process configuration from the environment.
+package config
+
+import (
+	"fmt"
+	"os"
+	"strconv"
+	"time"
+)
+
+type Config struct {
+	DatabaseURL      string
+	S3Endpoint       string
+	S3PublicEndpoint string
+	S3Region         string
+	S3Bucket         string
+	S3AccessKey      string
+	S3SecretKey      string
+	WorkerToken      string
+	SessionTTL       time.Duration
+	MaxSourceBytes   int64
+	MaxDurationMS    int64
+	ListenAddress    string
+}
+
+func required(name string) (string, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return "", fmt.Errorf("%s is required", name)
+	}
+	return v, nil
+}
+
+func withDefault(name, def string) string {
+	if v := os.Getenv(name); v != "" {
+		return v
+	}
+	return def
+}
+
+func positiveInt(name string, def int64) (int64, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("%s must be an integer", name)
+	}
+	if n <= 0 {
+		return 0, fmt.Errorf("%s must be positive", name)
+	}
+	return n, nil
+}
+
+// Load reads and validates configuration. Errors never include secret values.
+func Load() (Config, error) {
+	var c Config
+	var err error
+	for _, f := range []struct {
+		dst  *string
+		name string
+	}{
+		{&c.DatabaseURL, "DATABASE_URL"},
+		{&c.WorkerToken, "WORKER_TOKEN"},
+		{&c.S3Endpoint, "S3_ENDPOINT"},
+		{&c.S3Region, "S3_REGION"},
+		{&c.S3Bucket, "S3_BUCKET"},
+		{&c.S3AccessKey, "S3_ACCESS_KEY"},
+		{&c.S3SecretKey, "S3_SECRET_KEY"},
+	} {
+		if *f.dst, err = required(f.name); err != nil {
+			return Config{}, err
+		}
+	}
+	if len(c.WorkerToken) < 32 {
+		return Config{}, fmt.Errorf("WORKER_TOKEN must be at least 32 characters")
+	}
+	c.S3PublicEndpoint = withDefault("S3_PUBLIC_ENDPOINT", c.S3Endpoint)
+	c.ListenAddress = withDefault("LISTEN_ADDRESS", ":8080")
+
+	c.SessionTTL = 24 * time.Hour
+	if v := os.Getenv("SESSION_TTL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			return Config{}, fmt.Errorf("SESSION_TTL is not a valid duration")
+		}
+		if d <= 0 {
+			return Config{}, fmt.Errorf("SESSION_TTL must be positive")
+		}
+		c.SessionTTL = d
+	}
+	if c.MaxSourceBytes, err = positiveInt("MAX_SOURCE_BYTES", 1073741824); err != nil {
+		return Config{}, err
+	}
+	if c.MaxDurationMS, err = positiveInt("MAX_DURATION_MS", 1200000); err != nil {
+		return Config{}, err
+	}
+	return c, nil
+}
