@@ -26,7 +26,7 @@ function message(err: unknown): string {
  * Production title, artist and language, saved explicitly with PATCH
  * /v1/productions/{id}. Unsaved or failed changes are registered with the
  * revision provider, so the leave guard blocks navigation and "save and exit"
- * stores them too.
+ * stores them too — including edits typed while a save was in flight.
  */
 export function MetadataForm({ production, onSaved }: { production: Production; onSaved(p: Production): void }) {
   const rev = useRevision()
@@ -43,7 +43,12 @@ export function MetadataForm({ production, onSaved }: { production: Production; 
 
   const dirty = !same(draft, fromProduction(production))
 
-  const save = useCallback((): Promise<void> => {
+  /**
+   * Sends the current draft once (or joins the request already in flight).
+   * On success the server's values become the clean draft — unless the user
+   * typed more meanwhile, in which case the newer draft is kept (still dirty).
+   */
+  const sendOnce = useCallback((): Promise<void> => {
     if (inFlight.current) return inFlight.current
     const sent = draftRef.current
     setState('saving')
@@ -51,8 +56,17 @@ export function MetadataForm({ production, onSaved }: { production: Production; 
     const p = updateProduction(serverRef.current.id, { title: sent.title, artist: sent.artist, language: sent.language })
       .then(
         (updated) => {
+          serverRef.current = updated
           onSaved(updated)
-          setState('saved')
+          if (same(draftRef.current, sent)) {
+            // Adopt server normalization (e.g. trimmed text) as the clean draft.
+            const clean = fromProduction(updated)
+            draftRef.current = clean
+            setDraft(clean)
+            setState('saved')
+          } else {
+            setState('idle')
+          }
         },
         (err: unknown) => {
           if (err instanceof ApiError && err.status === 401) expire?.()
@@ -68,20 +82,36 @@ export function MetadataForm({ production, onSaved }: { production: Production; 
     return p
   }, [onSaved, expire])
 
+  /**
+   * Saves until the latest draft is stored: waits for a request in flight,
+   * then sends whatever was typed meanwhile, one request at a time. Rejects
+   * on the first failure, keeping the newer draft. Used by saveNow() and the
+   * leave guard.
+   */
+  const drain = useCallback(async (): Promise<void> => {
+    for (;;) {
+      if (inFlight.current) await inFlight.current
+      if (same(draftRef.current, fromProduction(serverRef.current))) return
+      await sendOnce()
+    }
+  }, [sendOnce])
+
   const { registerExternal } = rev
   useEffect(() => {
-    registerExternal('metadata', dirty ? { dirty: true, save } : null)
-  }, [dirty, save, registerExternal])
+    registerExternal('metadata', dirty ? { dirty: true, save: drain } : null)
+  }, [dirty, drain, registerExternal])
   useEffect(() => () => registerExternal('metadata', null), [registerExternal])
 
   const change = (patch: Partial<Draft>) => {
-    setDraft((d) => ({ ...d, ...patch }))
+    const next = { ...draftRef.current, ...patch }
+    draftRef.current = next
+    setDraft(next)
     if (state === 'saved') setState('idle')
   }
 
   const onSubmit = (ev: FormEvent) => {
     ev.preventDefault()
-    save().catch(() => {})
+    sendOnce().catch(() => {})
   }
 
   return (

@@ -151,6 +151,102 @@ describe('EditorPage metadata', () => {
   })
 })
 
+function deferredResponse() {
+  let resolve!: (r: Response) => void
+  const promise = new Promise<Response>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+const titleInput = () => screen.getByLabelText('Название') as HTMLInputElement
+const leaveDialog = () => screen.queryByRole('dialog', { name: 'Есть несохранённые изменения' })
+
+describe('EditorPage metadata normalization and draining', () => {
+  it('adopts server-normalized values after a save so nothing stays falsely dirty', async () => {
+    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ title: 'Song' }) } })
+    fireEvent.change(titleInput(), { target: { value: 'Song ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
+    await settle()
+    expect(body(callsTo(fetchMock, 'PATCH', PRODUCTION_PATH)[0]).title).toBe('Song ')
+    expect(titleInput()).toHaveValue('Song')
+    expect(screen.getByText('Метаданные сохранены')).toBeInTheDocument()
+    act(() => {
+      void router.navigate(`/productions/${PRODUCTION}`)
+    })
+    await settle()
+    expect(leaveDialog()).toBeNull()
+    expect(screen.getByText('Карточка постановки')).toBeInTheDocument()
+  })
+
+  it('keeps a title typed while the save was in flight and stays dirty', async () => {
+    const first = deferredResponse()
+    await open({ [`PATCH ${PRODUCTION_PATH}`]: () => first.promise })
+    fireEvent.change(titleInput(), { target: { value: 'Song ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
+    await settle()
+    fireEvent.change(titleInput(), { target: { value: 'Song 2' } })
+    first.resolve(json(200, production({ title: 'Song' })))
+    await settle()
+    expect(titleInput()).toHaveValue('Song 2')
+    expect(screen.getByText('Метаданные не сохранены')).toBeInTheDocument()
+    act(() => {
+      void router.navigate(`/productions/${PRODUCTION}`)
+    })
+    await settle()
+    expect(leaveDialog()).not.toBeNull()
+  })
+
+  it('save and exit waits for metadata typed during an in-flight save to be saved too', async () => {
+    const first = deferredResponse()
+    const second = deferredResponse()
+    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: [() => first.promise, () => second.promise] })
+    fireEvent.change(titleInput(), { target: { value: 'A' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
+    await settle()
+    fireEvent.change(titleInput(), { target: { value: 'B' } })
+    act(() => {
+      void router.navigate(`/productions/${PRODUCTION}`)
+    })
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить и выйти' }))
+    await settle()
+    first.resolve(json(200, production({ title: 'A' })))
+    await settle()
+    const patches = callsTo(fetchMock, 'PATCH', PRODUCTION_PATH)
+    expect(patches).toHaveLength(2)
+    expect(body(patches[1]).title).toBe('B')
+    expect(screen.queryByText('Карточка постановки')).toBeNull()
+    expect(leaveDialog()).not.toBeNull()
+    second.resolve(json(200, production({ title: 'B' })))
+    await settle()
+    expect(screen.getByText('Карточка постановки')).toBeInTheDocument()
+  })
+
+  it('keeps navigation blocked and the newer draft when the later save fails', async () => {
+    const first = deferredResponse()
+    const fetchMock = await open({
+      [`PATCH ${PRODUCTION_PATH}`]: [() => first.promise, { status: 500, body: { code: 'internal_error', message: 'Сбой сервера' } }],
+    })
+    fireEvent.change(titleInput(), { target: { value: 'A' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
+    await settle()
+    fireEvent.change(titleInput(), { target: { value: 'B' } })
+    act(() => {
+      void router.navigate(`/productions/${PRODUCTION}`)
+    })
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Сохранить и выйти' }))
+    first.resolve(json(200, production({ title: 'A' })))
+    await settle()
+    expect(callsTo(fetchMock, 'PATCH', PRODUCTION_PATH)).toHaveLength(2)
+    expect(leaveDialog()).not.toBeNull()
+    expect(screen.getByText('Не удалось сохранить — изменения не потеряны.')).toBeInTheDocument()
+    expect(titleInput()).toHaveValue('B')
+    expect(screen.queryByText('Карточка постановки')).toBeNull()
+  })
+})
+
 describe('EditorPage shared media time', () => {
   it('drives the piano roll playhead and the active lyric line from the preview media element', async () => {
     const times = new WeakMap<HTMLMediaElement, number>()
