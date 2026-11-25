@@ -190,8 +190,13 @@ class _Stage:
         manifest_asset = self.upload(MANIFEST_NAME, path, "application/json", "stage_manifest")
         return HandlerResult(output=output, assets=[*artifacts, manifest_asset], warnings=warnings)
 
-    def reuse(self) -> HandlerResult | None:
-        """Return the stored result if its manifest and every artifact verify."""
+    def reuse(self, expected: Mapping[str, Any] | None = None) -> HandlerResult | None:
+        """Return the stored result if its manifest and every artifact verify.
+
+        ``expected`` lists output fields that depend on job parameters (the
+        input hash covers only kind and input): each must be present in the
+        stored output with exactly this value, otherwise the stage recomputes.
+        """
         reuse_dir = self.ws / "reuse"
         reuse_dir.mkdir()
         manifest_path = reuse_dir / MANIFEST_NAME
@@ -205,6 +210,9 @@ class _Stage:
                 and manifest.get("input_hash") == self.job.input_hash and isinstance(manifest.get("output"), dict)
                 and isinstance(manifest.get("artifacts"), list) and manifest["artifacts"]):
             return self._reject("manifest does not describe this input")
+        for field, value in (expected or {}).items():
+            if field not in manifest["output"] or manifest["output"][field] != value:
+                return self._reject(f"stored {field} does not match the job parameters")
         artifacts = manifest["artifacts"]
         warnings = manifest.get("warnings", [])
         if not (isinstance(warnings, list) and all(_is_warning(w) for w in warnings)):
@@ -250,15 +258,17 @@ class _Stage:
         return None
 
 
-def _run(stage_name: str, body: Callable[[_Stage], HandlerResult], settings: Settings, ctx: JobContext) -> HandlerResult:
+def _run(stage_name: str, body: Callable[[_Stage], HandlerResult], settings: Settings, ctx: JobContext,
+         expect: Callable[[Any, Settings], Mapping[str, Any]] | None = None) -> HandlerResult:
     ctx.check()
+    expected = expect(ctx.job, settings) if expect is not None else None
     root = settings.workspace_root
     if root is not None:
         Path(root).mkdir(parents=True, exist_ok=True)
     ws = Path(tempfile.mkdtemp(prefix=f"karaoke-{stage_name}-", dir=root))
     try:
         stage = _Stage(ctx, settings, stage_name, ws)
-        reused = stage.reuse()
+        reused = stage.reuse(expected)
         if reused is not None:
             return reused
         return body(stage)
@@ -352,12 +362,26 @@ def _transcribe_lyrics(transcriber: Any, stage: _Stage) -> HandlerResult:
     return stage.finish(output, [asset], warnings)
 
 
+def _separate_expect(job: Any, settings: Settings) -> dict[str, Any]:
+    return {"model": demucs.validate_model(job.parameters.get("demucs_model") or settings.demucs_model)}
+
+
+def _lyrics_expect(job: Any, settings: Settings) -> dict[str, Any]:
+    """Resolved model, and the explicit language when the job names one (auto-detection has none to compare)."""
+    expected: dict[str, Any] = {"model": whisper.validate_model(job.parameters.get("whisper_model") or settings.whisper_model)}
+    language = whisper.validate_language(job.parameters.get("language"))
+    if language is not None:
+        expected["language"] = language
+    return expected
+
+
 def make_handlers(settings: Settings, transcriber: Any = None) -> dict[str, Handler]:
     """Stage handlers; one lazily loading Whisper transcriber is shared by every lyrics job."""
     if transcriber is None:
         transcriber = whisper.WhisperTranscriber(settings.whisper_cpu_threads)
     return {
         "ingest": partial(_run, "ingest", _ingest, settings),
-        "separate": partial(_run, "separate", _separate, settings),
-        "transcribe_lyrics": partial(_run, "transcribe_lyrics", partial(_transcribe_lyrics, transcriber), settings),
+        "separate": partial(_run, "separate", _separate, settings, expect=_separate_expect),
+        "transcribe_lyrics": partial(_run, "transcribe_lyrics", partial(_transcribe_lyrics, transcriber), settings,
+                                     expect=_lyrics_expect),
     }

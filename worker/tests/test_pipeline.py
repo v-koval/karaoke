@@ -529,3 +529,72 @@ def test_transcribe_lyrics_rejects_invalid_language_parameter(client, settings, 
             lyrics_job(separated, parameters={"whisper_model": "small", "language": language}), transcriber=fake)
     assert (info.value.code, info.value.retryable) == (code, False)
     assert fake.calls == []
+
+
+# ---- parameter-sensitive reuse ----
+
+
+def _lyrics_params(language=None, model="small"):
+    params = {"demucs_model": "htdemucs", "whisper_model": model}
+    if language is not None:
+        params["language"] = language
+    return params
+
+
+def test_lyrics_reuse_requires_same_language(client, storage, settings, separated):
+    fake = FakeTranscriber("en")
+    _, first = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("en")), transcriber=fake)
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru")), transcriber=fake)
+    assert [c["language"] for c in fake.calls] == ["en", "ru"]
+    assert first.output["language"] == "en" and second.output["language"] == "ru"
+    doc = json.loads(storage.objects[second.output["lyrics"]["storage_key"]])
+    assert doc["language"] == "ru"
+    manifest = json.loads(storage.objects[f"productions/{PROD}/working/transcribe_lyrics/{LYR_HASH}/stage.json"])
+    assert manifest["output"]["language"] == "ru"
+
+
+def test_lyrics_reuse_requires_same_model(client, settings, separated):
+    fake = FakeTranscriber()
+    run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru", "tiny")), transcriber=fake)
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru", "small")), transcriber=fake)
+    assert [c["model"] for c in fake.calls] == ["tiny", "small"]
+    assert second.output["model"] == "small"
+
+
+def test_lyrics_reuse_with_same_parameters_skips_model_and_keeps_warnings(client, settings, separated):
+    fake = FakeTranscriber()
+    _, first = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru")), transcriber=fake)
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru")), transcriber=fake)
+    assert len(fake.calls) == 1
+    assert second.output == first.output and second.warnings == first.warnings and second.warnings
+
+
+@pytest.mark.parametrize("field", ["language", "model"])
+def test_lyrics_manifest_missing_parameter_field_recomputes(client, storage, settings, separated, field):
+    fake = FakeTranscriber()
+    run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru")), transcriber=fake)
+    key = f"productions/{PROD}/working/transcribe_lyrics/{LYR_HASH}/stage.json"
+    manifest = json.loads(storage.objects[key])
+    del manifest["output"][field]
+    storage.objects[key] = json.dumps(manifest).encode()
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru")), transcriber=fake)
+    assert len(fake.calls) == 2
+    assert second.output["language"] == "ru" and second.output["model"] == "small"
+
+
+def test_separate_reuse_requires_same_model(client, settings, ingested, fake_separate):
+    run("separate", client, settings, separate_job(ingested))
+    job = make_job("separate", input_hash=SEP_HASH, input=separate_job(ingested).input, parameters={"demucs_model": "htdemucs_ft"})
+    _, second = run("separate", client, settings, job)
+    assert [c["model"] for c in fake_separate.calls] == ["htdemucs", "htdemucs_ft"]
+    assert second.output["model"] == "htdemucs_ft"
+
+
+def test_separate_manifest_missing_model_recomputes(client, storage, settings, ingested, fake_separate):
+    run("separate", client, settings, separate_job(ingested))
+    key = f"productions/{PROD}/working/separate/{SEP_HASH}/stage.json"
+    manifest = json.loads(storage.objects[key])
+    del manifest["output"]["model"]
+    storage.objects[key] = json.dumps(manifest).encode()
+    run("separate", client, settings, separate_job(ingested))
+    assert len(fake_separate.calls) == 2
