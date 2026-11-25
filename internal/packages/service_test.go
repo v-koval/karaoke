@@ -56,6 +56,7 @@ type env struct {
 	store    *storage.S3
 	svc      *Service
 	jobs     *jobs.Service
+	verifier *Verifier
 	h        http.Handler
 	sessions sessionStore
 	toks     map[string][2]string
@@ -101,8 +102,8 @@ func newEnv(t *testing.T) *env {
 	e := &env{pool: pool, store: store, toks: map[string][2]string{},
 		sessions: sessionStore{mu: &sync.Mutex{}, sessions: map[string]auth.SessionRecord{}}}
 	e.svc = NewService(NewRepository(pool), store, Options{MaxSoundFontBytes: testMaxSoundFont, RendererVersion: "test-renderer-1"})
-	e.jobs = jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{Objects: store,
-		VerifyPackage: NewVerifier(store, contracts.Default()).Verify})
+	e.verifier = NewVerifier(store, contracts.Default())
+	e.jobs = jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{Objects: store, VerifyPackage: e.verifier.Verify})
 	mux := http.NewServeMux()
 	NewHandler(e.svc).Register(mux)
 	e.h = auth.NewService(e.sessions, auth.Options{TTL: time.Hour}).Middleware(mux)
@@ -377,7 +378,7 @@ type rendered struct {
 }
 
 // renderPackage plays the worker: it writes the nine files and the manifest
-// (last) under the job's package prefix in MinIO and returns the output.
+// (last) under the job's staging prefix in MinIO and returns the output.
 // mutate may change files or manifest before upload.
 func (e *env) renderPackage(t *testing.T, jobID string, mutate func(r *rendered)) rendered {
 	t.Helper()
@@ -410,7 +411,7 @@ func (e *env) renderPackage(t *testing.T, jobID string, mutate func(r *rendered)
 	if mutate != nil {
 		mutate(&r)
 	}
-	prefix := jobs.PackagePrefix(prodID, jobID)
+	prefix := jobs.StagingPrefix(prodID, jobID)
 	for _, p := range paths {
 		e.putObject(t, prefix+p, packageMIMEs[p], r.files[p])
 	}
@@ -939,7 +940,7 @@ func TestPublicationVerificationFailuresChangeNothing(t *testing.T) {
 		},
 		"missing file": func(t *testing.T) json.RawMessage {
 			out := e.renderPackage(t, res.Job.ID, nil).output
-			if err := e.store.Delete(ctx, jobs.PackagePrefix(p.ID, res.Job.ID)+"audio/accompaniment.m4a"); err != nil {
+			if err := e.store.Delete(ctx, jobs.StagingPrefix(p.ID, res.Job.ID)+"audio/accompaniment.m4a"); err != nil {
 				t.Fatal(err)
 			}
 			return out
@@ -1040,6 +1041,10 @@ SELECT production_id, revision_id, kind, input_hash, input FROM jobs WHERE id = 
 	if out["published_package_id"] != res.Job.ID || e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "1" {
 		t.Fatalf("duplicate publication %v", out)
 	}
+	// The existing package is returned without copying anything for the duplicate job.
+	if _, err := e.store.Head(ctx, jobs.PackagePrefix(p.ID, dup)+ManifestName); err != storage.ErrNotFound {
+		t.Fatalf("duplicate job copied a final package: %v", err)
+	}
 }
 
 func TestRenderFailureCancelAndRetryStatus(t *testing.T) {
@@ -1097,5 +1102,166 @@ func TestSourceDeletionDuringRenderCancelsItAndNeedsEditing(t *testing.T) {
 	}
 	if st := e.status(t, p.ID); st != "needs_editing" {
 		t.Fatalf("production %s", st)
+	}
+}
+
+// finalBytes hashes every final package object (manifest included).
+func (e *env) finalBytes(t *testing.T, productionID, packageID string) map[string]string {
+	t.Helper()
+	paths := []string{ManifestName}
+	for _, pf := range PackageFiles {
+		paths = append(paths, pf.Path)
+	}
+	out := map[string]string{}
+	for _, f := range paths {
+		b, err := e.store.ReadSmall(context.Background(), jobs.PackagePrefix(productionID, packageID)+f, 1<<20)
+		if err != nil {
+			t.Fatalf("final %s: %v", f, err)
+		}
+		out[f] = sha(b)
+	}
+	return out
+}
+
+func TestFinalPackageKeysNeverGetPresignedPutAndLeakedStagingURLCannotChangeThem(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("leak-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	_, res := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	tok := e.lease(t, res.Job.ID)
+	final := jobs.PackagePrefix(p.ID, res.Job.ID)
+	staging := jobs.StagingPrefix(p.ID, res.Job.ID)
+	for _, key := range []string{final + "video/final.mp4", final + ManifestName} {
+		if _, err := e.jobs.Sign(ctx, jobs.SignInput{JobID: res.Job.ID, LeaseToken: tok, Key: key, Operation: "PUT", ContentType: "video/mp4", Size: 10}); err == nil {
+			t.Fatalf("final key %s was signed for PUT", key)
+		}
+	}
+	r := e.renderPackage(t, res.Job.ID, nil)
+	// A staging PUT URL issued during the render (e.g. leaked from the worker).
+	leaked, err := e.jobs.Sign(ctx, jobs.SignInput{JobID: res.Job.ID, LeaseToken: tok, Key: staging + "video/final.mp4", Operation: "PUT",
+		ContentType: "video/mp4", Size: int64(len(r.files["video/final.mp4"]))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+		t.Fatal(err)
+	}
+	before := e.finalBytes(t, p.ID, res.Job.ID)
+	if before["video/final.mp4"] != sha(r.files["video/final.mp4"]) {
+		t.Fatal("final video differs from the verified staging bytes")
+	}
+	evil := bytes.Repeat([]byte("X"), len(r.files["video/final.mp4"]))
+	if c := httpPut(t, leaked.Method, leaked.URL, leaked.Headers, evil); c != 200 {
+		t.Fatalf("leaked staging URL should still write staging: %d", c)
+	}
+	if got, _ := e.store.ReadSmall(ctx, staging+"video/final.mp4", 1<<20); !bytes.Equal(got, evil) {
+		t.Fatal("staging was not overwritten")
+	}
+	after := e.finalBytes(t, p.ID, res.Job.ID)
+	for k, v := range before {
+		if after[k] != v {
+			t.Fatalf("final %s changed", k)
+		}
+	}
+	// Published downloads still serve the verified bytes.
+	rec := e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID+"/files/video/final.mp4", nil)
+	if c, b := httpGet(t, rec.Header().Get("Location")); c != 200 || !bytes.Equal(b, r.files["video/final.mp4"]) {
+		t.Fatalf("published file changed (%d)", c)
+	}
+	rec = e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID+"/download", nil)
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(zr.File) != 10 {
+		t.Fatalf("zip entries %d", len(zr.File))
+	}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		b, _ := io.ReadAll(rc)
+		rc.Close()
+		if sha(b) != before[f.Name] {
+			t.Fatalf("zip entry %s changed", f.Name)
+		}
+	}
+	// Assets and the package manifest metadata reference final keys only.
+	if n := e.scalar(t, `SELECT count(*)::text FROM assets WHERE production_id = $1::uuid AND storage_key LIKE '%/working/render_package/%'`, p.ID); n != "0" {
+		t.Fatalf("staging assets recorded: %s", n)
+	}
+	if e.scalar(t, `SELECT a.storage_key FROM packages k JOIN assets a ON a.id = k.manifest_asset_id WHERE k.id = $1::uuid`, res.Job.ID) != final+ManifestName {
+		t.Fatal("manifest asset is not the final key")
+	}
+}
+
+func TestCopyPreconditionFailureLeavesNoPackageAndRetryReplacesPartialCopy(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("copy-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	_, res := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderPackage(t, res.Job.ID, nil)
+	staging := jobs.StagingPrefix(p.ID, res.Job.ID)
+	final := jobs.PackagePrefix(p.ID, res.Job.ID)
+	// Between verification and its copy, a staged object is overwritten.
+	e.verifier.beforeCopy = func(path string) {
+		if path == "video/final.mp4" {
+			e.putObject(t, staging+path, "video/mp4", []byte("swapped after verification"))
+		}
+	}
+	err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+	e.verifier.beforeCopy = nil
+	var je *jobs.Error
+	if err == nil || asJobsError(err, &je) {
+		t.Fatalf("want a retryable (500) copy error, got %v", err)
+	}
+	if e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "0" ||
+		e.scalar(t, `SELECT count(*)::text FROM assets WHERE storage_key LIKE 'packages/%' AND production_id=$1::uuid`, p.ID) != "0" ||
+		e.scalar(t, `SELECT status::text FROM jobs WHERE id=$1::uuid`, res.Job.ID) != "leased" || e.status(t, p.ID) != "rendering" {
+		t.Fatal("copy failure changed state")
+	}
+	// Objects before the failed one were copied: an unpublished partial final copy.
+	if _, err := e.store.Head(ctx, final+"cover.jpg"); err != nil {
+		t.Fatalf("expected a partial final copy: %v", err)
+	}
+	if _, err := e.store.Head(ctx, final+"video/final.mp4"); err != storage.ErrNotFound {
+		t.Fatalf("swapped object reached the final prefix: %v", err)
+	}
+	// A retry re-stages the bytes and publishes once, reusing or replacing the partial copy.
+	r2 := e.renderPackage(t, res.Job.ID, nil)
+	if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r2.output}); err != nil {
+		t.Fatal(err)
+	}
+	got := e.finalBytes(t, p.ID, res.Job.ID)
+	for _, f := range PackageFiles {
+		if got[f.Path] != sha(r2.files[f.Path]) {
+			t.Fatalf("final %s is not the verified bytes", f.Path)
+		}
+	}
+	if e.status(t, p.ID) != "published" || e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "1" {
+		t.Fatal("retry did not publish the verified package")
+	}
+}
+
+func TestPartialFinalCopyWithWrongBytesIsReplacedBeforePublication(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("partial-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	_, res := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderPackage(t, res.Job.ID, nil)
+	final := jobs.PackagePrefix(p.ID, res.Job.ID)
+	// An unpublished leftover with unexpected content (no package row exists yet).
+	e.putObject(t, final+"lyrics/cues.vtt", "text/vtt", []byte("stale partial copy"))
+	if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.finalBytes(t, p.ID, res.Job.ID); got["lyrics/cues.vtt"] != sha(r.files["lyrics/cues.vtt"]) {
+		t.Fatal("stale partial copy was published")
 	}
 }

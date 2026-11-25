@@ -168,7 +168,7 @@ def run(kind, job, client, settings):
     return handler(ctx)
 
 
-PREFIX = f"packages/{PROD}/{JOB_ID}/"
+PREFIX = f"productions/{PROD}/working/render_package/{JOB_ID}/"  # staging: the API copies to packages/
 
 
 def test_render_package_uploads_nine_files_then_manifest_last(api, client, settings, media):

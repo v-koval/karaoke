@@ -19,8 +19,10 @@ encoded as ``preview.m4a`` (AAC 192k) under
 "source": {"key", "sha256", "media_kind", "duration_ms"}, "soundfont",
 "production": {"title", "artist", "language", "duration_ms"}, "cover":
 null | <artifact>, "allow_empty_score", "model_versions"}``. It writes the nine
-package files and ``manifest.json`` (uploaded last) under
-``packages/{production}/{package_id}/``. Output: ``{"package_id",
+package files and ``manifest.json`` (uploaded last) under the staging prefix
+``productions/{production}/working/render_package/{job id}/``; the worker can
+never write the final ``packages/{production}/{package_id}/`` prefix, which
+only the API's verified server-side copy fills. Output: ``{"package_id",
 "revision_id", "render_config_hash", "duration_ms", "manifest": <artifact>,
 "renderer_versions"}``; the API re-verifies every object before publishing
 and records the assets itself, so the completion carries no assets.
@@ -157,6 +159,13 @@ def _run(body, settings: Any, ctx: JobContext) -> HandlerResult:
         shutil.rmtree(ws, ignore_errors=True)
 
 
+def staging_prefix(production_id: str, job_id: str) -> str:
+    """The only prefix a render_package job may write; the API copies verified objects to packages/."""
+    if not (_UUID.match(production_id) and _UUID.match(job_id)):
+        raise _invalid("staging prefix needs a production UUID and a job UUID")
+    return f"productions/{production_id}/working/render_package/{job_id}/"
+
+
 def preview_key(production_id: str, input_hash: str) -> str:
     if not (_UUID.match(production_id) and _HEX64.match(input_hash)):
         raise _invalid("preview key needs a production UUID and an input hash")
@@ -289,7 +298,7 @@ def render_package(r: _Render) -> HandlerResult:
     mf.verify_files(manifest, root)
     manifest_path = mf.write_manifest(manifest, r.ws / mf.MANIFEST_NAME)
 
-    prefix = f"packages/{job.production_id}/{job.id}/"
+    prefix = staging_prefix(job.production_id, job.id)
     for entry in manifest["files"]:
         r.upload(prefix + entry["path"], root.joinpath(*entry["path"].split("/")), entry["mime"], "package_file")
     r.checkpoint(95)

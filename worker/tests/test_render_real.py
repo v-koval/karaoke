@@ -128,7 +128,7 @@ def render(tmp_path, media_kind, source_bytes):
     result = pipeline.make_handlers(settings, transcriber=object())["render_package"](JobContext(job=job, client=client))
     elapsed = time.monotonic() - started
     out = tmp_path / "out"
-    prefix = f"packages/{PROD}/{job_id}/"
+    prefix = f"productions/{PROD}/working/render_package/{job_id}/"  # staging prefix
     for key, data in api.objects.items():
         if key.startswith(prefix):
             target = out.joinpath(*key[len(prefix):].split("/"))

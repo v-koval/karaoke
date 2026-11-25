@@ -109,11 +109,12 @@ func TestRenderPackageSignScope(t *testing.T) {
 	rev := e.revision(t, p, ed, 1)
 	id, _ := e.enqueueRender(t, p, rev, "render_package")
 	tok := e.lease(t, id)
-	prefix := "packages/" + p.ID + "/" + id + "/"
+	staging := "productions/" + p.ID + "/working/render_package/" + id + "/"
+	final := "packages/" + p.ID + "/" + id + "/"
 	for _, in := range []SignInput{
-		{Key: prefix + "video/final.mp4", Operation: "PUT", ContentType: "video/mp4", Size: 10},
-		{Key: prefix + "manifest.json", Operation: "PUT", ContentType: "application/json", Size: 10},
-		{Key: prefix + "manifest.json", Operation: "GET"},
+		{Key: staging + "video/final.mp4", Operation: "PUT", ContentType: "video/mp4", Size: 10},
+		{Key: staging + "manifest.json", Operation: "PUT", ContentType: "application/json", Size: 10},
+		{Key: staging + "manifest.json", Operation: "GET"},
 		{Key: p.SourceKey, Operation: "GET"},
 		{Key: testSoundFontKey, Operation: "GET"},
 		{Key: "productions/" + p.ID + "/covers/cover.png", Operation: "GET"},
@@ -123,10 +124,14 @@ func TestRenderPackageSignScope(t *testing.T) {
 			t.Errorf("%s %s: %v", in.Operation, in.Key, err)
 		}
 	}
+	// The final package prefix never gets a presigned PUT (nor GET) for the worker.
 	for _, in := range []SignInput{
-		{Key: "packages/" + p.ID + "/" + "11111111-1111-4111-8111-111111111111/x", Operation: "PUT", ContentType: "video/mp4", Size: 1},
-		{Key: "packages/" + other.ID + "/" + id + "/x", Operation: "PUT", ContentType: "video/mp4", Size: 1},
-		{Key: "productions/" + p.ID + "/working/render_package/x", Operation: "PUT", ContentType: "video/mp4", Size: 1},
+		{Key: final + "video/final.mp4", Operation: "PUT", ContentType: "video/mp4", Size: 10},
+		{Key: final + "manifest.json", Operation: "PUT", ContentType: "application/json", Size: 10},
+		{Key: final + "manifest.json", Operation: "GET"},
+		{Key: "productions/" + p.ID + "/working/render_package/11111111-1111-4111-8111-111111111111/x", Operation: "PUT", ContentType: "video/mp4", Size: 1},
+		{Key: "productions/" + other.ID + "/working/render_package/" + id + "/x", Operation: "PUT", ContentType: "video/mp4", Size: 1},
+		{Key: "productions/" + p.ID + "/working/ingest/x", Operation: "PUT", ContentType: "video/mp4", Size: 1},
 		{Key: p.SourceKey, Operation: "PUT", ContentType: "audio/mpeg", Size: 1},
 		{Key: other.SourceKey, Operation: "GET"},
 		{Key: "productions/" + p.ID + "/covers/other.png", Operation: "GET"},

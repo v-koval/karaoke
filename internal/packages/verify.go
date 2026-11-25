@@ -71,13 +71,17 @@ type VerifierStore interface {
 	ReadSmall(ctx context.Context, key string, max int64) ([]byte, error)
 	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
 	StreamSHA256(ctx context.Context, key, ifMatch string) (storage.Digest, error)
+	Copy(ctx context.Context, src, dst, ifMatch string) error
 }
 
 // Verifier implements jobs.PackageVerifier: it trusts nothing the worker
-// reports and re-reads every object from storage.
+// reports and re-reads every staged object from storage; its Finalize step
+// copies the verified bytes to the immutable final keys.
 type Verifier struct {
 	store VerifierStore
 	v     *contracts.Validator
+	// beforeCopy is a test hook called before each final copy.
+	beforeCopy func(path string)
 }
 
 func NewVerifier(store VerifierStore, v *contracts.Validator) *Verifier {
@@ -139,12 +143,15 @@ type manifestDoc struct {
 
 // Verify checks a render_package output of job against storage and the job
 // input, in this order: output identity (package = job, revision, config hash,
-// manifest key under the job's package prefix); the manifest object (size and
-// SHA-256 as reported, the manifest contract, identity, metadata and SoundFont
-// equal to the job input, exactly the nine package files with their MIME
-// types and safe relative paths); then every file object (HEAD size and
-// content type, streamed SHA-256 conditional on the HEAD ETag). Only then is a
-// publication returned.
+// manifest key = the job's staging prefix + manifest.json); the staged
+// manifest (size and SHA-256 as reported, the manifest contract, identity,
+// metadata and SoundFont equal to the job input, exactly the nine package
+// files with their MIME types and safe relative paths); then every staged
+// file (HEAD size and content type, streamed SHA-256 conditional on the HEAD
+// ETag). Only then is a publication returned. Its Finalize copies each staged
+// object with CopySourceIfMatch on the verified ETag to
+// packages/{production}/{package_id}/{path} (manifest last) and re-verifies
+// the final size, type and SHA-256; final keys are never presigned.
 func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.RawMessage) (*jobs.PackagePublication, error) {
 	var out packageOutput
 	if err := json.Unmarshal(output, &out); err != nil || out.Manifest == nil {
@@ -154,7 +161,8 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 	if err := json.Unmarshal(job.Input, &in); err != nil {
 		return nil, badOutput("render_package input is malformed")
 	}
-	prefix := jobs.PackagePrefix(job.ProductionID, job.ID)
+	prefix := jobs.StagingPrefix(job.ProductionID, job.ID)
+	final := jobs.PackagePrefix(job.ProductionID, job.ID)
 	if out.PackageID != job.ID || in.PackageID != job.ID || out.RevisionID != job.RevisionID || in.RevisionID != job.RevisionID ||
 		out.RenderConfigHash != job.InputHash || in.RenderConfigHash != job.InputHash {
 		return nil, badOutput("render_package output does not match the job's package, revision and render configuration")
@@ -162,6 +170,13 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 	m := *out.Manifest
 	if m.StorageKey != prefix+ManifestName || m.SizeBytes <= 0 || m.SizeBytes > MaxManifestBytes || !hex64.MatchString(m.SHA256) {
 		return nil, badOutput("the manifest artifact must be %s%s", prefix, ManifestName)
+	}
+	manifestInfo, err := v.store.Head(ctx, m.StorageKey)
+	if errors.Is(err, storage.ErrNotFound) {
+		return nil, badOutput("the manifest object does not exist")
+	}
+	if err != nil {
+		return nil, fmt.Errorf("packages: head manifest: %w", err)
 	}
 	raw, err := v.store.ReadSmall(ctx, m.StorageKey, MaxManifestBytes)
 	switch {
@@ -209,41 +224,81 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 			return nil, badOutput("the manifest must list exactly the nine package files with their MIME types")
 		}
 		seen[f.Path] = true
-		files = append(files, jobs.PackageFile{Path: f.Path, MIME: f.MIME, StorageKey: prefix + f.Path, SizeBytes: f.SizeBytes, SHA256: f.SHA256})
+		files = append(files, jobs.PackageFile{Path: f.Path, MIME: f.MIME, StorageKey: final + f.Path, SourceKey: prefix + f.Path,
+			SizeBytes: f.SizeBytes, SHA256: f.SHA256})
 	}
-	for _, f := range files {
-		if err := v.verifyObject(ctx, f); err != nil {
+	for i := range files {
+		etag, err := v.verifyObject(ctx, files[i].SourceKey, files[i])
+		if err != nil {
 			return nil, err
 		}
+		files[i].SourceETag = etag
 	}
-	return &jobs.PackagePublication{
+	manifestFile := jobs.PackageFile{Path: ManifestName, MIME: "application/json", StorageKey: final + ManifestName, SourceKey: m.StorageKey,
+		SourceETag: manifestInfo.ETag, SizeBytes: m.SizeBytes, SHA256: m.SHA256}
+	pub := &jobs.PackagePublication{
 		PackageID: job.ID, RevisionID: job.RevisionID, ConfigHash: job.InputHash, SoundFontID: in.SoundFont.ID,
-		DurationMS: doc.DurationMS, RequestedBy: in.RequestedBy, Manifest: canonical,
-		ManifestKey: jobs.PackageFile{Path: ManifestName, MIME: "application/json", StorageKey: m.StorageKey, SizeBytes: m.SizeBytes, SHA256: m.SHA256},
-		Files:       files,
-	}, nil
+		DurationMS: doc.DurationMS, RequestedBy: in.RequestedBy, Manifest: canonical, ManifestKey: manifestFile, Files: files,
+	}
+	pub.Finalize = func(ctx context.Context) error {
+		for _, f := range append(append([]jobs.PackageFile{}, files...), manifestFile) {
+			if err := v.copyVerified(ctx, f); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return pub, nil
 }
 
-func (v *Verifier) verifyObject(ctx context.Context, f jobs.PackageFile) error {
-	info, err := v.store.Head(ctx, f.StorageKey)
-	if errors.Is(err, storage.ErrNotFound) {
-		return badOutput("package file %s does not exist", f.Path)
+// copyVerified makes the final object f.StorageKey hold exactly the verified
+// staged bytes. An unpublished final object that already has the expected
+// size, type and SHA-256 (a partial copy of an earlier attempt) is kept;
+// anything else is replaced by a server-side copy conditional on the staged
+// ETag recorded during verification, so a staged object changed after
+// verification is never copied. The final object is then re-verified. Every
+// failure is a plain (500, retryable) error.
+func (v *Verifier) copyVerified(ctx context.Context, f jobs.PackageFile) error {
+	if _, err := v.verifyObject(ctx, f.StorageKey, f); err == nil {
+		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("packages: head %s: %w", f.Path, err)
+	if v.beforeCopy != nil {
+		v.beforeCopy(f.Path)
 	}
-	if info.Size != f.SizeBytes || info.ContentType != f.MIME {
-		return badOutput("package file %s does not match its recorded size and MIME type", f.Path)
+	if err := v.store.Copy(ctx, f.SourceKey, f.StorageKey, f.SourceETag); err != nil {
+		if errors.Is(err, storage.ErrPreconditionFailed) || errors.Is(err, storage.ErrNotFound) {
+			return fmt.Errorf("packages: staged %s changed after verification; render again", f.Path)
+		}
+		return fmt.Errorf("packages: copy %s: %w", f.Path, err)
 	}
-	d, err := v.store.StreamSHA256(ctx, f.StorageKey, info.ETag)
-	switch {
-	case errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrPreconditionFailed):
-		return badOutput("package file %s changed during verification", f.Path)
-	case err != nil:
-		return fmt.Errorf("packages: hash %s: %w", f.Path, err)
-	}
-	if d.Size != f.SizeBytes || d.SHA256 != f.SHA256 {
-		return badOutput("package file %s does not match its recorded SHA-256", f.Path)
+	if _, err := v.verifyObject(ctx, f.StorageKey, f); err != nil {
+		return fmt.Errorf("packages: final %s does not match the verified bytes: %v", f.Path, err)
 	}
 	return nil
+}
+
+// verifyObject checks that key holds f's size, MIME type and SHA-256 and
+// returns the ETag the hash was computed under.
+func (v *Verifier) verifyObject(ctx context.Context, key string, f jobs.PackageFile) (string, error) {
+	info, err := v.store.Head(ctx, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		return "", badOutput("package file %s does not exist", f.Path)
+	}
+	if err != nil {
+		return "", fmt.Errorf("packages: head %s: %w", f.Path, err)
+	}
+	if info.Size != f.SizeBytes || info.ContentType != f.MIME {
+		return "", badOutput("package file %s does not match its recorded size and MIME type", f.Path)
+	}
+	d, err := v.store.StreamSHA256(ctx, key, info.ETag)
+	switch {
+	case errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrPreconditionFailed):
+		return "", badOutput("package file %s changed during verification", f.Path)
+	case err != nil:
+		return "", fmt.Errorf("packages: hash %s: %w", f.Path, err)
+	}
+	if d.Size != f.SizeBytes || d.SHA256 != f.SHA256 {
+		return "", badOutput("package file %s does not match its recorded SHA-256", f.Path)
+	}
+	return info.ETag, nil
 }

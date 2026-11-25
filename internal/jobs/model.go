@@ -158,13 +158,17 @@ type PackageJob struct {
 	Input        json.RawMessage
 }
 
-// PackageFile is one verified package object.
+// PackageFile is one verified package object. StorageKey is its final key
+// under PackagePrefix; SourceKey/SourceETag name the verified staged object
+// it is copied from.
 type PackageFile struct {
 	Path       string
 	MIME       string
 	StorageKey string
 	SizeBytes  int64
 	SHA256     string
+	SourceKey  string
+	SourceETag string
 }
 
 // PackagePublication is a fully verified package ready to be published in the
@@ -179,6 +183,12 @@ type PackagePublication struct {
 	Manifest    json.RawMessage
 	ManifestKey PackageFile
 	Files       []PackageFile
+	// Finalize copies the verified staged objects to their final keys
+	// (conditional on the verified ETags) and verifies the final bytes. It
+	// runs inside the completion transaction, only when no package exists for
+	// the revision and configuration; a failure rolls everything back and is
+	// reported as a retryable 500.
+	Finalize func(ctx context.Context) error
 }
 
 // PackageVerifier re-verifies a render_package output against storage (every

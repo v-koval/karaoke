@@ -419,7 +419,10 @@ WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
 }
 
 // publishPackage records a verified package inside the completion
-// transaction (production and job rows locked): its manifest and file assets,
+// transaction (production and job rows locked): it first runs p.Finalize (the
+// server-side copy of the verified staged objects to the immutable final
+// keys, which only happens here, under the locks, when no package exists
+// yet), then writes its manifest and file assets (final keys),
 // the packages row (version = the production's next package version) and the
 // published revision. Publication is idempotent by (revision, render config):
 // if that package already exists (an earlier identical job), it is returned
@@ -437,6 +440,12 @@ func publishPackage(ctx context.Context, tx pgx.Tx, l leased, p *PackagePublicat
 		return existing, nil
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	if p.Finalize == nil {
+		return "", errInvalidPackageOutput
+	}
+	if err := p.Finalize(ctx); err != nil {
 		return "", err
 	}
 	insert := func(kind string, f PackageFile) (string, error) {

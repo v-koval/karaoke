@@ -213,10 +213,18 @@ func PreviewPrefix(productionID, inputHash string) string {
 	return WorkingPrefix(productionID) + "render_preview/" + inputHash + "/"
 }
 
-// PackagePrefix is the only prefix a render_package job may write: its own
-// package packages/{production}/{package_id}/ (package_id = job id).
+// PackagePrefix is the immutable final prefix of a published package
+// packages/{production}/{package_id}/ (package_id = job id). Only the API's
+// server-side copy writes it; no presigned URL ever covers it.
 func PackagePrefix(productionID, packageID string) string {
 	return "packages/" + productionID + "/" + packageID + "/"
+}
+
+// StagingPrefix is the only prefix a render_package job may write:
+// productions/{production}/working/render_package/{job id}/. Staged objects
+// are verified and then copied to PackagePrefix by the API.
+func StagingPrefix(productionID, jobID string) string {
+	return WorkingPrefix(productionID) + "render_package/" + jobID + "/"
 }
 
 // underPrefix reports whether key is a valid key strictly below prefix.
@@ -648,10 +656,10 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (storage.PresignedRequ
 //   - render_preview: PUT only under its own preview prefix
 //     (working/render_preview/{input_hash}/), GET under the working prefix and
 //     of the input's immutable SoundFont key;
-//   - render_package: PUT only under its own package prefix
-//     packages/{production}/{job id}/ (and only when the input names this job
-//     as the package), GET of that prefix and of the input's source,
-//     SoundFont and cover keys.
+//   - render_package: PUT only under its own staging prefix
+//     working/render_package/{job id}/ (and only when the input names this
+//     job as the package), GET of that prefix and of the input's source,
+//     SoundFont and cover keys. The final packages/ prefix is never signed.
 func allowedKeys(l leased, key string) (putOK, getOK bool) {
 	var input struct {
 		SourceKey string `json:"source_key"`
@@ -673,7 +681,7 @@ func allowedKeys(l leased, key string) (putOK, getOK bool) {
 	case "render_preview":
 		return underPrefix(key, PreviewPrefix(l.ProductionID, l.InputHash)), working || isSoundFont
 	case "render_package":
-		own := input.PackageID == l.ID && underPrefix(key, PackagePrefix(l.ProductionID, l.ID))
+		own := input.PackageID == l.ID && underPrefix(key, StagingPrefix(l.ProductionID, l.ID))
 		return own, own || isSource || isSoundFont || isCover
 	default:
 		return working, working || isSource
