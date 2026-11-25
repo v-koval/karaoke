@@ -8,7 +8,7 @@
 
 **Architecture:** A Go modular monolith owns auth, PostgreSQL metadata, job leases, revisions and publication. A single Python worker performs media/ML stages through narrow adapters and stores artifacts in MinIO using signed URLs. A React/TypeScript SPA provides staff-only upload, monitoring, score/lyrics editing, preview, publication and package playback; JSON Schema contracts keep package data consistent across all three codebases.
 
-**Tech Stack:** Go 1.24+, PostgreSQL 16, MinIO/S3, Python 3.11, uv, FFmpeg, Demucs, faster-whisper, Basic Pitch, librosa, mido, music21, FluidSynth, React 19, TypeScript, Vite, Vitest, Playwright, Docker Compose.
+**Tech Stack:** Go 1.26+, PostgreSQL 16, MinIO/S3, Python 3.11, uv, FFmpeg, Demucs, faster-whisper, Basic Pitch, librosa, mido, music21, FluidSynth, React 19, TypeScript, Vite, Vitest, Playwright, Docker Compose.
 
 **Source specification:** `docs/superpowers/specs/2026-11-25-karaoke-pipeline-editor-design.md`
 
@@ -139,7 +139,7 @@ Create `go.mod`:
 ```go
 module karaoke
 
-go 1.24
+go 1.26.0
 ```
 
 Create `worker/pyproject.toml`:
@@ -213,7 +213,7 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:${KARAOKE_POSTGRES_PORT:-15433}:5432"]
     volumes: ["postgres-data:/var/lib/postgresql/data"]
   minio:
     image: minio/minio:latest
@@ -232,7 +232,7 @@ volumes:
 Create `.env.example`:
 
 ```dotenv
-DATABASE_URL=postgres://karaoke:karaoke@localhost:5432/karaoke?sslmode=disable
+DATABASE_URL=postgres://karaoke:karaoke@127.0.0.1:15433/karaoke?sslmode=disable
 S3_ENDPOINT=http://localhost:9000
 S3_PUBLIC_ENDPOINT=http://localhost:9000
 S3_REGION=us-east-1
@@ -267,7 +267,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
-        with: {go-version: '1.24.x'}
+        with: {go-version: '1.26.x'}
       - run: go test ./...
   python:
     runs-on: ubuntu-latest
@@ -320,7 +320,7 @@ Expected: `uv.lock` and `web/package-lock.json` are reproducible lock artifacts;
 
 - [ ] **Step 6: Document and commit the baseline**
 
-Create `README.md` with prerequisites (Docker, Go 1.24, Python 3.11, uv, Node 22, FFmpeg, FluidSynth), exact `make up` and `make test` commands, and a warning that real models are CPU-intensive.
+Create `README.md` with prerequisites (Docker, Go 1.26, Python 3.11, uv, Node 22, FFmpeg, FluidSynth), exact `make up` and `make test` commands, and a warning that real models are CPU-intensive.
 
 Run:
 
@@ -650,7 +650,7 @@ git add contracts worker && git commit -m "feat: add versioned score and lyrics 
 **Files:**
 - Create: `internal/config/config.go`, `internal/config/config_test.go`
 - Create: `internal/httpapi/router.go`, `internal/httpapi/router_test.go`, `cmd/api/main.go`
-- Create: `internal/database/migrate.go`, `migrations/migrations.go`, `migrations/000001_initial.up.sql`, `migrations/000001_initial.down.sql`
+- Create: `internal/database/migrate.go`, `migrations/migrations.go`, `migrations/000001_initial.sql`
 
 - [ ] **Step 1: Write failing configuration and health tests**
 
@@ -724,7 +724,7 @@ func NewRouter() http.Handler {
 
 - [ ] **Step 4: Add the initial migration**
 
-Create `migrations/000001_initial.up.sql`:
+Create a single combined `migrations/000001_initial.sql` (goose treats separate `.up.sql`/`.down.sql` files with the same version as a duplicate and panics). It holds the `-- +goose Up` section followed by the `-- +goose Down` section:
 
 ```sql
 -- +goose Up
@@ -882,7 +882,7 @@ CREATE TABLE deletion_tasks (
 );
 ```
 
-Create `migrations/000001_initial.down.sql`:
+Then, in the same file, after the Up section:
 
 ```sql
 -- +goose Down
@@ -916,7 +916,7 @@ import "embed"
 var FS embed.FS
 ```
 
-`internal/database/migrate.go` calls `goose.SetBaseFS(migrations.FS)` and `goose.Up` during API startup. Use a `cmd/api -migrate-down` development-only flag guarded by `ALLOW_MIGRATION_DOWN=true` for the down/up verification.
+`internal/database/migrate.go` calls `goose.SetBaseFS(migrations.FS)` and `goose.Up` during API startup. Use a `cmd/api -migrate-down` development-only flag guarded by `ALLOW_MIGRATION_DOWN=true`, which rolls back all migrations to version 0, for the down/up verification. `-migrate-only` runs Up and exits.
 
 - [ ] **Step 5: Verify and commit**
 
@@ -1925,7 +1925,7 @@ COPY web/ ./
 COPY contracts/ /src/contracts/
 RUN npm run generate:contracts && npm run build
 
-FROM golang:1.24-bookworm AS go-build
+FROM golang:1.26-bookworm AS go-build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -1967,7 +1967,7 @@ Pin the base and infrastructure images by digest using these commands:
 ```bash
 docker buildx imagetools inspect postgres:16-alpine --format '{{json .Manifest}}'
 docker buildx imagetools inspect minio/minio:latest --format '{{json .Manifest}}'
-docker buildx imagetools inspect golang:1.24-bookworm --format '{{json .Manifest}}'
+docker buildx imagetools inspect golang:1.26-bookworm --format '{{json .Manifest}}'
 docker buildx imagetools inspect node:22-bookworm-slim --format '{{json .Manifest}}'
 docker buildx imagetools inspect python:3.11-slim-bookworm --format '{{json .Manifest}}'
 docker buildx imagetools inspect alpine:3.21 --format '{{json .Manifest}}'

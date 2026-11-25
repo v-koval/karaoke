@@ -11,7 +11,7 @@ services:
       interval: 2s
       timeout: 2s
       retries: 30
-    ports: ["5432:5432"]
+    ports: ["127.0.0.1:${KARAOKE_POSTGRES_PORT:-15433}:5432"]
     volumes: ["postgres-data:/var/lib/postgresql/data"]
   minio:
     image: minio/minio:latest
