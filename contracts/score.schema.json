@@ -14,12 +14,12 @@
   "$defs": {
     "tempo": {
       "type": "object", "required": ["time_ms", "bpm"], "additionalProperties": false,
-      "properties": {"time_ms": {"type": "integer", "minimum": 0}, "bpm": {"type": "number", "exclusiveMinimum": 0}}
+      "properties": {"time_ms": {"type": "integer", "minimum": 0}, "bpm": {"type": "number", "minimum": 20, "maximum": 400}}
     },
     "note": {
       "type": "object", "required": ["id", "pitch", "start_ms", "duration_ms", "velocity"], "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "pitch": {"type": "integer", "minimum": 0, "maximum": 127},
         "start_ms": {"type": "integer", "minimum": 0},
         "duration_ms": {"type": "integer", "minimum": 1},
@@ -31,7 +31,7 @@
       "required": ["id", "name", "kind", "channel", "program", "volume", "pan", "muted", "notes"],
       "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "name": {"type": "string", "minLength": 1},
         "kind": {"enum": ["pitched", "drums"]},
         "channel": {"type": "integer", "minimum": 0, "maximum": 15},

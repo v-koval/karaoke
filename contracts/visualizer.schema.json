@@ -7,9 +7,9 @@
   "properties": {
     "schema_version": {"const": 1},
     "theme": {"enum": ["dark", "light"]},
-    "background": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
-    "foreground": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "background": {"type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "foreground": {"type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9A-Fa-f]{6}$"},
     "show_wave": {"type": "boolean"},
-    "cover_asset": {"type": "string", "format": "uuid"}
+    "cover_asset": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
   }
 }

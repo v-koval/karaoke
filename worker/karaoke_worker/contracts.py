@@ -19,3 +19,8 @@ def validate_contract(name: str, value: dict) -> None:
         error = errors[0]
         path = ".".join(str(part) for part in error.path)
         raise ValueError(f"{name} contract at {path}: {error.message}")
+
+
+def contract_json_dumps(value: object) -> str:
+    """Serialize contract JSON; NaN/Infinity are rejected (ValueError)."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)

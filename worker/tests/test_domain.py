@@ -144,3 +144,96 @@ def test_visualizer_rejects_bad_cover_asset_uuid():
              "foreground": "#FFFFFF", "show_wave": True, "cover_asset": "not-a-uuid"}
     with pytest.raises(ValueError, match="visualizer contract"):
         validate_contract("visualizer", value)
+
+
+@pytest.mark.parametrize("bpm", [float("nan"), float("inf"), float("-inf"), 19.99, 400.01, 0])
+def test_score_rejects_non_finite_or_out_of_range_bpm(bpm):
+    score = load("score_valid.json")
+    score["tempos"][0]["bpm"] = bpm
+    with pytest.raises(ValueError):
+        validate_score(score)
+
+
+@pytest.mark.parametrize("bpm", [20, 400])
+def test_score_accepts_bpm_bounds(bpm):
+    score = load("score_valid.json")
+    score["tempos"][0]["bpm"] = bpm
+    validate_score(score)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_lyrics_rejects_non_finite_line_confidence(bad):
+    lyrics = load("lyrics_valid.json")
+    lyrics["lines"][0]["confidence"] = bad
+    with pytest.raises(ValueError):
+        validate_lyrics(lyrics)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_lyrics_rejects_non_finite_word_confidence(bad):
+    lyrics = load("lyrics_valid.json")
+    lyrics["lines"][0]["words"][0]["confidence"] = bad
+    with pytest.raises(ValueError):
+        validate_lyrics(lyrics)
+
+
+def test_contract_json_dumps_rejects_nan_and_keeps_unicode():
+    from karaoke_worker.contracts import contract_json_dumps
+    assert contract_json_dumps({"text": "Привет"}) == '{"text": "Привет"}'
+    with pytest.raises(ValueError):
+        contract_json_dumps({"x": float("nan")})
+    with pytest.raises(ValueError):
+        contract_json_dumps({"x": float("inf")})
+
+
+BAD_UUIDS = ["12345678-1234-5678-1234-5678-12345678",
+             "D0F43CF6-FB6C-4F17-B5FD-366084C2A502",
+             "d0f43cf6-fb6c-4f17-b5fd-366084c2a502\n"]
+
+
+@pytest.mark.parametrize("bad", BAD_UUIDS)
+def test_score_rejects_non_canonical_uuids(bad):
+    score = load("score_valid.json")
+    score["tracks"][0]["id"] = bad
+    with pytest.raises(ValueError):
+        validate_score(score)
+    score = load("score_valid.json")
+    score["tracks"][0]["notes"][0]["id"] = bad
+    with pytest.raises(ValueError):
+        validate_score(score)
+
+
+@pytest.mark.parametrize("bad", BAD_UUIDS)
+def test_lyrics_rejects_non_canonical_uuids(bad):
+    lyrics = load("lyrics_valid.json")
+    lyrics["lines"][0]["id"] = bad
+    with pytest.raises(ValueError):
+        validate_lyrics(lyrics)
+
+
+@pytest.mark.parametrize("bad", BAD_UUIDS)
+def test_visualizer_rejects_non_canonical_cover_uuid(bad):
+    from karaoke_worker.contracts import validate_contract
+    value = {"schema_version": 1, "theme": "dark", "background": "#000000",
+             "foreground": "#FFFFFF", "show_wave": True, "cover_asset": bad}
+    with pytest.raises(ValueError):
+        validate_contract("visualizer", value)
+
+
+def test_visualizer_accepts_lowercase_uuid_cover():
+    from karaoke_worker.contracts import validate_contract
+    validate_contract("visualizer", {
+        "schema_version": 1, "theme": "dark", "background": "#000000",
+        "foreground": "#FFFFFF", "show_wave": True,
+        "cover_asset": "d0f43cf6-fb6c-4f17-b5fd-366084c2a502"})
+
+
+@pytest.mark.parametrize("field", ["background", "foreground"])
+@pytest.mark.parametrize("bad", ["#000000\n", "#0000000", "#00000"])
+def test_visualizer_rejects_bad_colour(field, bad):
+    from karaoke_worker.contracts import validate_contract
+    value = {"schema_version": 1, "theme": "dark", "background": "#000000",
+             "foreground": "#FFFFFF", "show_wave": True}
+    value[field] = bad
+    with pytest.raises(ValueError):
+        validate_contract("visualizer", value)

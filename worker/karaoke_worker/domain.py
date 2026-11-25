@@ -1,8 +1,12 @@
+import math
+
 from karaoke_worker.contracts import validate_contract
 
 def validate_score(score: dict) -> None:
     validate_contract("score", score)
     tempos = score["tempos"]
+    if any(not math.isfinite(t["bpm"]) for t in tempos):
+        raise ValueError("tempo bpm must be finite")
     if tempos[0]["time_ms"] != 0:
         raise ValueError("first tempo must start at zero")
     if any(a["time_ms"] >= b["time_ms"] for a, b in zip(tempos, tempos[1:])):
@@ -34,9 +38,13 @@ def validate_lyrics(lyrics: dict) -> None:
             raise ValueError("invalid line timing")
         if line["start_ms"] < previous_end:
             raise ValueError("overlapping lines")
+        if not math.isfinite(line["confidence"]):
+            raise ValueError("line confidence must be finite")
         previous_end = line["end_ms"]
         previous_word_end = line["start_ms"]
         for word in line["words"]:
+            if not math.isfinite(word["confidence"]):
+                raise ValueError("word confidence must be finite")
             if word["start_ms"] >= word["end_ms"]:
                 raise ValueError("invalid word timing")
             if word["start_ms"] < line["start_ms"] or word["end_ms"] > line["end_ms"]:

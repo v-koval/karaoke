@@ -23,7 +23,7 @@
     "line": {
       "type": "object", "required": ["id", "text", "start_ms", "end_ms", "confidence", "words"], "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "text": {"type": "string"},
         "start_ms": {"type": "integer", "minimum": 0},
         "end_ms": {"type": "integer", "minimum": 1},

@@ -434,12 +434,12 @@ Create `contracts/score.schema.json` requiring all shown fields and rejecting ad
   "$defs": {
     "tempo": {
       "type": "object", "required": ["time_ms", "bpm"], "additionalProperties": false,
-      "properties": {"time_ms": {"type": "integer", "minimum": 0}, "bpm": {"type": "number", "exclusiveMinimum": 0}}
+      "properties": {"time_ms": {"type": "integer", "minimum": 0}, "bpm": {"type": "number", "minimum": 20, "maximum": 400}}
     },
     "note": {
       "type": "object", "required": ["id", "pitch", "start_ms", "duration_ms", "velocity"], "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "pitch": {"type": "integer", "minimum": 0, "maximum": 127},
         "start_ms": {"type": "integer", "minimum": 0},
         "duration_ms": {"type": "integer", "minimum": 1},
@@ -451,7 +451,7 @@ Create `contracts/score.schema.json` requiring all shown fields and rejecting ad
       "required": ["id", "name", "kind", "channel", "program", "volume", "pan", "muted", "notes"],
       "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "name": {"type": "string", "minLength": 1},
         "kind": {"enum": ["pitched", "drums"]},
         "channel": {"type": "integer", "minimum": 0, "maximum": 15},
@@ -496,7 +496,7 @@ Create `contracts/lyrics.schema.json`:
       "type": "object", "required": ["id", "text", "start_ms", "end_ms", "confidence", "words"],
       "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "text": {"type": "string"},
         "start_ms": {"type": "integer", "minimum": 0},
         "end_ms": {"type": "integer", "minimum": 1},
@@ -520,10 +520,10 @@ Create `contracts/visualizer.schema.json`:
   "properties": {
     "schema_version": {"const": 1},
     "theme": {"enum": ["dark", "light"]},
-    "background": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
-    "foreground": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "background": {"type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "foreground": {"type": "string", "minLength": 7, "maxLength": 7, "pattern": "^#[0-9A-Fa-f]{6}$"},
     "show_wave": {"type": "boolean"},
-    "cover_asset": {"type": "string", "format": "uuid"}
+    "cover_asset": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"}
   }
 }
 ```
@@ -550,9 +550,12 @@ from pathlib import Path
 from jsonschema import Draft202012Validator, FormatChecker
 
 ROOT = Path(__file__).resolve().parents[2] / "contracts"
+CONTRACT_NAMES = frozenset({"score", "lyrics", "visualizer", "manifest"})
 
 @lru_cache
 def validator(name: str) -> Draft202012Validator:
+    if name not in CONTRACT_NAMES:
+        raise ValueError(f"unknown contract: {name!r}")
     schema = json.loads((ROOT / f"{name}.schema.json").read_text(encoding="utf-8"))
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
@@ -562,16 +565,26 @@ def validate_contract(name: str, value: dict) -> None:
         error = errors[0]
         path = ".".join(str(part) for part in error.path)
         raise ValueError(f"{name} contract at {path}: {error.message}")
+
+def contract_json_dumps(value: object) -> str:
+    """Serialize contract JSON; NaN/Infinity are rejected (ValueError)."""
+    return json.dumps(value, ensure_ascii=False, allow_nan=False)
 ```
+
+All code that persists or uploads contract JSON must call `contract_json_dumps` so non-standard NaN/Infinity never cross Go/JS boundaries. Tempo `bpm` is bounded to 20..400 (MIDI-safe) and `domain.py` additionally rejects non-finite bpm and line/word confidence with `math.isfinite`. UUID fields use `format: uuid` plus the lowercase canonical pattern, so case-variant duplicate IDs are rejected by schema; visualizer colours have `minLength`/`maxLength` 7.
 
 Create `domain.py`:
 
 ```python
+import math
+
 from karaoke_worker.contracts import validate_contract
 
 def validate_score(score: dict) -> None:
     validate_contract("score", score)
     tempos = score["tempos"]
+    if any(not math.isfinite(t["bpm"]) for t in tempos):
+        raise ValueError("tempo bpm must be finite")
     if tempos[0]["time_ms"] != 0:
         raise ValueError("first tempo must start at zero")
     if any(a["time_ms"] >= b["time_ms"] for a, b in zip(tempos, tempos[1:])):
@@ -603,9 +616,13 @@ def validate_lyrics(lyrics: dict) -> None:
             raise ValueError("invalid line timing")
         if line["start_ms"] < previous_end:
             raise ValueError("overlapping lines")
+        if not math.isfinite(line["confidence"]):
+            raise ValueError("line confidence must be finite")
         previous_end = line["end_ms"]
         previous_word_end = line["start_ms"]
         for word in line["words"]:
+            if not math.isfinite(word["confidence"]):
+                raise ValueError("word confidence must be finite")
             if word["start_ms"] >= word["end_ms"]:
                 raise ValueError("invalid word timing")
             if word["start_ms"] < line["start_ms"] or word["end_ms"] > line["end_ms"]:
@@ -1548,8 +1565,8 @@ Create `contracts/manifest.schema.json`:
   "additionalProperties": false,
   "properties": {
     "format_version": {"const": 1},
-    "package_id": {"type": "string", "format": "uuid"},
-    "revision_id": {"type": "string", "format": "uuid"},
+    "package_id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "revision_id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
     "title": {"type": "string", "minLength": 1},
     "artist": {"type": "string"},
     "language": {"enum": ["ru", "en"]},
@@ -1557,7 +1574,7 @@ Create `contracts/manifest.schema.json`:
     "soundfont": {
       "type": "object", "required": ["id", "version", "sha256"], "additionalProperties": false,
       "properties": {
-        "id": {"type": "string", "format": "uuid"},
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
         "version": {"type": "string", "minLength": 1},
         "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
       }
