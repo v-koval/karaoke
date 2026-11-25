@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { cancelJob, isActiveJob, listJobs, retryJob, type Job } from '../api/jobs'
@@ -17,9 +17,12 @@ export interface PublishDialogProps {
   saveNow(): Promise<void>
   /** The newest stored revision, read after saving. */
   latestRevisionId(): string | null
+  /** Called when the dialog closes; the caller returns focus to its trigger. */
   onClose(): void
   pollMs?: number
 }
+
+const FOCUSABLE = 'a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 export const POLL_MS = 1000
 const RENDER_KIND = 'render_package'
@@ -81,7 +84,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const ctrlRef = useRef<AbortController | null>(null)
   const disposed = useRef(false)
-  const firstField = useRef<HTMLSelectElement>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
 
   const silent = audibleNoteCount(score) === 0
 
@@ -192,13 +195,44 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
         // Not knowing about a running job only means it is found on render.
       },
     )
-    firstField.current?.focus()
+    dialogRef.current?.focus()
     return () => {
       disposed.current = true
       ctrl.abort()
       stopPolling()
     }
   }, [productionId, pollMs, stopPolling, track])
+
+  // A focused control that becomes disabled or disappears (loading, rendering)
+  // drops focus to <body>, behind the backdrop: bring it back to the dialog.
+  // Focus held elsewhere (the editor's leave dialog stacked above) is left alone.
+  useEffect(() => {
+    const dialog = dialogRef.current
+    const active = document.activeElement
+    if (dialog && (active === null || active === document.body)) dialog.focus()
+  })
+
+  /** Keeps Tab/Shift+Tab inside the dialog (keydown only, so the editor's leave dialog keeps priority). */
+  const trapTab = (e: KeyboardEvent<HTMLDivElement>) => {
+    const dialog = dialogRef.current
+    if (e.key !== 'Tab' || !dialog) return
+    const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)]
+    const active = document.activeElement
+    if (items.length === 0) {
+      e.preventDefault()
+      dialog.focus()
+      return
+    }
+    const first = items[0]
+    const last = items[items.length - 1]
+    if (e.shiftKey && (active === first || active === dialog || !items.includes(active as HTMLElement))) {
+      e.preventDefault()
+      last.focus()
+    } else if (!e.shiftKey && (active === last || !dialog.contains(active))) {
+      e.preventDefault()
+      first.focus()
+    }
+  }
 
   const busy = phase === 'saving' || phase === 'requesting' || phase === 'rendering' || phase === 'finishing'
   const canSubmit = !busy && phase !== 'done' && !!soundFontId && reviewed && (!silent || silenceOk)
@@ -289,12 +323,17 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   return (
     <div className="publish-backdrop">
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="card publish-dialog"
         role="dialog"
         aria-modal="true"
         aria-labelledby={`${ids}-title`}
         onKeyDown={(e) => {
-          if (e.key === 'Escape') close()
+          if (e.key === 'Escape') {
+            e.stopPropagation()
+            close()
+          } else trapTab(e)
         }}
       >
         <h2 id={`${ids}-title`}>Публикация пакета</h2>
@@ -306,7 +345,6 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
         <div className="field">
           <label htmlFor={`${ids}-sf`}>SoundFont</label>
           <select
-            ref={firstField}
             id={`${ids}-sf`}
             value={soundFontId}
             onChange={(e) => setSoundFontId(e.target.value)}

@@ -32,8 +32,19 @@ test('edit a note and a cue, review and publish, then play the package in sync',
   await wordStart.press('Enter')
 
   // Publish: explicit review, a SoundFont, pending edits saved first.
-  await page.getByRole('button', { name: 'Опубликовать…' }).click()
+  const trigger = page.getByRole('button', { name: 'Опубликовать…' })
+  await trigger.click()
   const dialog = page.getByRole('dialog', { name: 'Публикация пакета' })
+  // Keyboard: focus starts on the dialog, Tab/Shift+Tab stay inside, Escape returns to the trigger.
+  await expect(dialog).toBeFocused()
+  await page.keyboard.press('Shift+Tab')
+  await expect(dialog.getByRole('button', { name: 'Закрыть' })).toBeFocused()
+  await page.keyboard.press('Tab')
+  await expect(dialog.getByLabel('SoundFont')).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(dialog).toHaveCount(0)
+  await expect(trigger).toBeFocused()
+  await trigger.click()
   const publish = dialog.getByRole('button', { name: 'Отрендерить и опубликовать' })
   await expect(publish).toBeDisabled()
   await dialog.getByLabel('SoundFont').selectOption(SOUNDFONT)

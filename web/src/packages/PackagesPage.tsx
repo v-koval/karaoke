@@ -7,10 +7,6 @@ import { useOptionalAuth } from '../auth/AuthProvider'
 import { formatDateTime } from '../productions/labels'
 import './player.css'
 
-// Only productions that have been renderable can hold packages; a render
-// requires needs_editing, rendering or published (packages.renderableStatus).
-const MAY_HAVE_PACKAGES = new Set(['needs_editing', 'rendering', 'published'])
-
 interface Row {
   pkg: Package
   production: Production
@@ -27,7 +23,9 @@ export function formatDuration(ms: number): string {
 }
 
 async function loadRows(signal: AbortSignal): Promise<Row[]> {
-  const productions = (await listProductions(signal)).filter((p) => MAY_HAVE_PACKAGES.has(p.status))
+  // Every production is queried whatever its current status: packages are
+  // immutable and outlive later processing (a new source, a failed run).
+  const productions = await listProductions(signal)
   const perProduction = await Promise.all(
     productions.map(async (production) => {
       try {

@@ -276,6 +276,79 @@ describe('PublishDialog rendering', () => {
   })
 })
 
+describe('PublishDialog focus', () => {
+  const dialog = () => screen.getByRole('dialog', { name: 'Публикация пакета' })
+  const tab = (shiftKey = false) => fireEvent.keyDown(document.activeElement ?? document.body, { key: 'Tab', shiftKey })
+
+  it('focuses the dialog itself on open, even while SoundFonts are still loading', async () => {
+    const fetchMock = stubFetch({ 'GET /v1/soundfonts': () => new Promise<Response>(() => {}), [JOBS]: jobs() })
+    const router = createMemoryRouter([{
+      path: '*',
+      element: <PublishDialog productionId={PRODUCTION} score={makeScore()} dirty={false} saveNow={saveNow} latestRevisionId={() => REV1} onClose={onClose} />,
+    }])
+    render(<RouterProvider router={router} />)
+    await settle()
+    expect(fetchMock).toHaveBeenCalled()
+    expect(screen.getByLabelText('SoundFont')).toBeDisabled()
+    expect(document.activeElement).toBe(dialog())
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(onClose).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Tab and Shift+Tab inside the dialog', async () => {
+    await open()
+    const select = screen.getByLabelText('SoundFont')
+    const closeButton = screen.getByRole('button', { name: 'Закрыть' })
+    expect(document.activeElement).toBe(dialog())
+    // Shift+Tab from the dialog container wraps to the last control.
+    tab(true)
+    expect(document.activeElement).toBe(closeButton)
+    // Tab from the last control wraps to the first.
+    tab()
+    expect(document.activeElement).toBe(select)
+    tab(true)
+    expect(document.activeElement).toBe(closeButton)
+  })
+
+  it('skips disabled controls when wrapping', async () => {
+    await open()
+    // The publish button is disabled until confirmed: Shift+Tab from the
+    // first control lands on the last enabled one.
+    screen.getByLabelText('SoundFont').focus()
+    tab(true)
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Закрыть' }))
+  })
+
+  it('does not pull focus back from a dialog stacked above it (the editor leave dialog)', async () => {
+    await open({ [RENDER1]: accepted, [JOBS]: [jobs(), jobs(job('leased', 20)), jobs(job('leased', 60))] })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    const above = document.createElement('button')
+    document.body.appendChild(above)
+    try {
+      above.focus()
+      await settle(1000)
+      expect(screen.getByRole('progressbar', { name: 'Рендер пакета' })).toHaveAttribute('aria-valuenow', '60')
+      expect(document.activeElement).toBe(above)
+    } finally {
+      above.remove()
+    }
+  })
+
+  it('keeps focus inside when the focused control disappears during rendering', async () => {
+    await open({ [RENDER1]: accepted, [JOBS]: [jobs(), jobs(job('leased', 20))] })
+    confirmAll()
+    publishButton().focus()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    expect(screen.queryByRole('button', { name: 'Отрендерить и опубликовать' })).toBeNull()
+    expect(dialog().contains(document.activeElement)).toBe(true)
+  })
+})
+
 describe('publishing from the editor', () => {
   beforeEach(() => {
     stubCanvas()
@@ -310,5 +383,38 @@ describe('publishing from the editor', () => {
     fireEvent.click(screen.getByRole('link', { name: 'Открыть опубликованный пакет' }))
     await settle()
     expect(router.state.location.pathname).toBe(`/packages/${PKG}`)
+  })
+
+  it('returns focus to the publish trigger when the dialog closes', async () => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+      [`GET /v1/productions/${PRODUCTION}`]: {
+        status: 200,
+        body: { id: PRODUCTION, title: 'Калинка', artist: '', language: 'ru', status: 'needs_editing', created_by: 'u1', source_id: null, created_at: '2026-11-25T10:00:00Z', updated_at: '2026-11-25T10:00:00Z' },
+      },
+      [`GET /v1/productions/${PRODUCTION}/revisions`]: { status: 200, body: { items: [makeRevision({}, false)] } },
+      [`GET /v1/revisions/${REV1}`]: { status: 200, body: makeRevision() },
+      'GET /v1/soundfonts': SOUNDFONTS,
+      [JOBS]: jobs(),
+    })
+    const router = createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}/editor`] })
+    render(<RouterProvider router={router} />)
+    await settle()
+    const trigger = screen.getByRole('button', { name: 'Опубликовать…' })
+    trigger.focus()
+    fireEvent.click(trigger)
+    await settle()
+    const dialog = screen.getByRole('dialog', { name: 'Публикация пакета' })
+    expect(document.activeElement).toBe(dialog)
+    fireEvent.keyDown(dialog, { key: 'Escape' })
+    await settle()
+    expect(screen.queryByRole('dialog', { name: 'Публикация пакета' })).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    // And with the Close button.
+    fireEvent.click(trigger)
+    await settle()
+    fireEvent.click(within(screen.getByRole('dialog', { name: 'Публикация пакета' })).getByRole('button', { name: 'Закрыть' }))
+    await settle()
+    expect(document.activeElement).toBe(trigger)
   })
 })

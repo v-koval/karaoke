@@ -9,6 +9,10 @@ import { settle } from '../test/settle'
 const P1 = '5b7d0a52-0c2e-4c8f-9d3a-1f2e3d4c5b6a'
 const P2 = '6c8e1b63-1d3f-4d9a-8e4b-2a3f4e5d6c7b'
 const P3 = '7d9f2c74-2e4a-4eab-9f5c-3b4a5f6e7d8c'
+const P4 = '8eaf3d85-3f5b-4fbc-8a6d-4c5b6a7f8e9d'
+const P5 = '9fb04e96-4a6c-4acd-9b7e-5d6c7b8a9fae'
+const PKG3 = '9e8d7c6b-5a49-4837-8c6d-5e4f3a2b1c0d'
+const PKG4 = 'af9e8d7c-6b5a-4948-9d7e-6f5a4b3c2d1e'
 const PKG1 = '7c6b5a49-3827-4615-8a4b-3c2d1e0f9a8b'
 const PKG2 = '8d7c6b5a-4938-4726-9b5c-4d3e2f1a0b9c'
 
@@ -26,10 +30,22 @@ function openPage(extra: Record<string, RouteReply | RouteReply[]> = {}) {
     'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
     'GET /v1/productions': {
       status: 200,
-      body: { items: [production(P1, 'Калинка', 'published', 'Народная'), production(P2, 'Катюша', 'needs_editing'), production(P3, 'Новая', 'processing')] },
+      body: {
+        items: [
+          production(P1, 'Калинка', 'published', 'Народная'),
+          production(P2, 'Катюша', 'needs_editing'),
+          // Re-processing a new source or a failed run never removes published packages.
+          production(P3, 'Ремикс', 'processing'),
+          production(P4, 'Сбой', 'failed'),
+          production(P5, 'Новая', 'uploaded'),
+        ],
+      },
     },
     [`GET /v1/productions/${P1}/packages`]: { status: 200, body: { items: [pkg(PKG1, P1, 1, 5000, '2026-11-25T11:00:00Z'), pkg(PKG2, P1, 2, 125000, '2026-11-26T11:00:00Z')] } },
     [`GET /v1/productions/${P2}/packages`]: { status: 200, body: { items: [] } },
+    [`GET /v1/productions/${P3}/packages`]: { status: 200, body: { items: [pkg(PKG3, P3, 1, 60000, '2026-11-20T11:00:00Z')] } },
+    [`GET /v1/productions/${P4}/packages`]: { status: 200, body: { items: [pkg(PKG4, P4, 3, 61000, '2026-11-19T11:00:00Z')] } },
+    [`GET /v1/productions/${P5}/packages`]: { status: 200, body: { items: [] } },
     ...extra,
   })
   const router = createMemoryRouter(routes, { initialEntries: ['/packages'] })
@@ -60,12 +76,12 @@ describe('package API helpers', () => {
 })
 
 describe('PackagesPage', () => {
-  it('lists staff packages of renderable productions, newest first', async () => {
+  it('lists the packages of every listed production, whatever its status, newest first', async () => {
     const { fetchMock } = openPage()
     await settle()
     expect(screen.getByRole('heading', { name: 'Опубликованные пакеты' })).toBeInTheDocument()
     const items = screen.getAllByRole('listitem')
-    expect(items).toHaveLength(2)
+    expect(items).toHaveLength(4)
     expect(within(items[0]).getByRole('link', { name: /Калинка/ })).toHaveAttribute('href', `/packages/${PKG2}`)
     expect(items[0]).toHaveTextContent('Народная')
     expect(items[0]).toHaveTextContent('Версия 2')
@@ -73,8 +89,11 @@ describe('PackagesPage', () => {
     expect(within(items[1]).getByRole('link', { name: /Калинка/ })).toHaveAttribute('href', `/packages/${PKG1}`)
     expect(items[1]).toHaveTextContent('0:05')
     expect(items[1].querySelector('time')).toHaveAttribute('dateTime', '2026-11-25T11:00:00Z')
-    // A production still processing cannot have packages and is not queried.
-    expect(callsTo(fetchMock, 'GET', `/v1/productions/${P3}/packages`)).toHaveLength(0)
+    // Packages are immutable: those of a production now processing or failed stay listed.
+    expect(within(items[2]).getByRole('link', { name: /Ремикс/ })).toHaveAttribute('href', `/packages/${PKG3}`)
+    expect(within(items[3]).getByRole('link', { name: /Сбой/ })).toHaveAttribute('href', `/packages/${PKG4}`)
+    expect(items[3]).toHaveTextContent('Версия 3')
+    for (const id of [P1, P2, P3, P4, P5]) expect(callsTo(fetchMock, 'GET', `/v1/productions/${id}/packages`)).toHaveLength(1)
     expect(screen.queryByRole('searchbox')).toBeNull()
   })
 
@@ -92,7 +111,12 @@ describe('PackagesPage', () => {
   })
 
   it('shows an empty state', async () => {
-    openPage({ [`GET /v1/productions/${P1}/packages`]: { status: 200, body: { items: [] } } })
+    const none = { status: 200, body: { items: [] } }
+    openPage({
+      [`GET /v1/productions/${P1}/packages`]: none,
+      [`GET /v1/productions/${P3}/packages`]: none,
+      [`GET /v1/productions/${P4}/packages`]: none,
+    })
     await settle()
     expect(screen.getByText('Опубликованных пакетов пока нет.')).toBeInTheDocument()
   })
@@ -100,6 +124,8 @@ describe('PackagesPage', () => {
   it('shows an error and retries', async () => {
     openPage({
       [`GET /v1/productions/${P1}/packages`]: [{ status: 500, body: { code: 'internal_error', message: 'x' } }, { status: 200, body: { items: [] } }],
+      [`GET /v1/productions/${P3}/packages`]: { status: 200, body: { items: [] } },
+      [`GET /v1/productions/${P4}/packages`]: { status: 200, body: { items: [] } },
     })
     await settle()
     expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить пакеты')
@@ -111,6 +137,6 @@ describe('PackagesPage', () => {
   it('skips a production removed while listing', async () => {
     openPage({ [`GET /v1/productions/${P2}/packages`]: { status: 404, body: { code: 'not_found', message: 'x' } } })
     await settle()
-    expect(screen.getAllByRole('listitem')).toHaveLength(2)
+    expect(screen.getAllByRole('listitem')).toHaveLength(4)
   })
 })
