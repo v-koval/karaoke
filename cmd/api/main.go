@@ -17,10 +17,12 @@ import (
 
 	"karaoke/internal/auth"
 	"karaoke/internal/config"
+	"karaoke/internal/contracts"
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
 	"karaoke/internal/jobs"
 	"karaoke/internal/productions"
+	"karaoke/internal/revisions"
 	"karaoke/internal/storage"
 )
 
@@ -94,12 +96,20 @@ func run() error {
 		log.Printf("api: bootstrap admin account created")
 	}
 
-	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store})
+	// One validator (compiled embedded schemas) checks worker drafts and
+	// editor saves alike.
+	validator, err := contracts.New()
+	if err != nil {
+		return fmt.Errorf("compile contracts: %w", err)
+	}
+	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
+		ValidateDraft: validator.ValidateDraft})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth:        authSvc,
 		Productions: productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes}),
 		Jobs:        jobSvc,
 		WorkerToken: cfg.WorkerToken,
+		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
 	}), ReadHeaderTimeout: 10 * time.Second}
 
 	// The lease reaper requeues expired leases every 30s (claims also reap).

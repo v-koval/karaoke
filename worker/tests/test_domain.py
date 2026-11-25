@@ -237,3 +237,99 @@ def test_visualizer_rejects_bad_colour(field, bad):
     value[field] = bad
     with pytest.raises(ValueError):
         validate_contract("visualizer", value)
+
+
+# ---- canonical field paths (shared with internal/contracts in Go) ----
+
+CROSS = json.loads((ROOT / "testdata" / "validation_errors.json").read_text(encoding="utf-8"))
+
+
+def _apply(doc, pointer, value, delete=False):
+    parts = pointer.lstrip("/").split("/")
+    node = doc
+    for part in parts[:-1]:
+        node = node[int(part)] if isinstance(node, list) else node[part]
+    last = parts[-1]
+    if isinstance(node, list):
+        index = int(last)
+        if index == len(node):
+            node.append(value)
+        else:
+            node[index] = value
+    elif delete:
+        del node[last]
+    else:
+        node[last] = value
+
+
+def _validate(contract, doc):
+    from karaoke_worker.domain import validate_visualizer
+    {"score": validate_score, "lyrics": validate_lyrics, "visualizer": validate_visualizer}[contract](doc)
+
+
+@pytest.mark.parametrize("case", CROSS["cases"], ids=[c["name"] for c in CROSS["cases"]])
+def test_cross_language_field_paths(case):
+    from karaoke_worker.contracts import ContractError
+    doc = copy.deepcopy(CROSS["bases"][case["contract"]])
+    for pointer, value in case.get("set", []):
+        _apply(doc, pointer, copy.deepcopy(value))
+    for pointer in case.get("delete", []):
+        _apply(doc, pointer, None, delete=True)
+    with pytest.raises(ContractError) as info:
+        _validate(case["contract"], doc)
+    err = info.value
+    assert err.contract == case["contract"]
+    assert err.path == case["path"]
+    if "message" in case:
+        assert err.message == case["message"]
+    assert str(err) == f"{case['contract']} contract at {case['path']}: {err.message}"
+
+
+@pytest.mark.parametrize("contract", ["score", "lyrics", "visualizer"])
+def test_cross_language_bases_are_valid(contract):
+    _validate(contract, copy.deepcopy(CROSS["bases"][contract]))
+
+
+def test_contract_error_is_a_value_error_with_dollar_root():
+    from karaoke_worker.contracts import ContractError, validate_contract
+    with pytest.raises(ValueError) as info:
+        validate_contract("visualizer", {})
+    assert isinstance(info.value, ContractError)
+    assert info.value.path == "$"
+    assert str(info.value).startswith("visualizer contract at $: ")
+
+
+def test_semantic_error_paths_keep_existing_phrases():
+    lyrics = load("lyrics_valid.json")
+    lyrics["lines"][0]["words"][0]["end_ms"] = 2000
+    with pytest.raises(ValueError, match=r"lyrics contract at \$\.lines\[0\]\.words\[0\]\.end_ms: word outside line"):
+        validate_lyrics(lyrics)
+    score = load("score_valid.json")
+    score["tracks"][0]["notes"][0]["start_ms"] = 5000
+    with pytest.raises(ValueError, match=r"score contract at \$\.tracks\[0\]\.notes\[0\]\.start_ms: note outside duration"):
+        validate_score(score)
+
+
+def test_non_finite_bpm_reports_its_path():
+    from karaoke_worker.contracts import ContractError
+    score = load("score_valid.json")
+    score["tempos"][0]["bpm"] = float("nan")
+    with pytest.raises(ContractError) as info:
+        validate_score(score)
+    assert info.value.path == "$.tempos[0].bpm"
+
+
+def test_schema_errors_sort_array_indexes_numerically():
+    from karaoke_worker.contracts import ContractError
+    score = load("score_valid.json")
+    note = score["tracks"][0]["notes"][0]
+    notes = []
+    for i in range(11):
+        n = dict(note, id=f"00000000-0000-4000-8000-0000000000{10 + i}", start_ms=0, duration_ms=1, velocity=1)
+        if i in (2, 10):
+            n["pitch"] = 200
+        notes.append(n)
+    score["tracks"][0]["notes"] = notes
+    with pytest.raises(ContractError) as info:
+        validate_score(score)
+    assert info.value.path == "$.tracks[0].notes[2].pitch"

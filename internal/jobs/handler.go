@@ -88,6 +88,10 @@ func writeError(w http.ResponseWriter, r *http.Request, err error) {
 	var je *Error
 	if errors.As(err, &je) {
 		if st, ok := kindStatus[je.Kind]; ok {
+			if len(je.Fields) > 0 {
+				writeJSON(w, st, map[string]any{"code": je.Code, "message": je.Message, "fields": je.Fields})
+				return
+			}
 			writeProblem(w, st, je.Code, je.Message)
 			return
 		}

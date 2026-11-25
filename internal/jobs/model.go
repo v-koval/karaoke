@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/contracts"
 	"karaoke/internal/storage"
 )
 
@@ -158,10 +159,13 @@ const (
 )
 
 // Error is a client-facing error with a stable code and a safe message.
+// Fields, when set, lists contract violations (document, canonical path,
+// message) and is returned as "fields" in the problem body.
 type Error struct {
 	Kind    Kind
 	Code    string
 	Message string
+	Fields  []contracts.FieldError
 }
 
 func (e *Error) Error() string { return e.Code + ": " + e.Message }

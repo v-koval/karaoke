@@ -11,6 +11,7 @@ import (
 	"karaoke/internal/auth"
 	"karaoke/internal/jobs"
 	"karaoke/internal/productions"
+	"karaoke/internal/revisions"
 )
 
 func TestHealthz(t *testing.T) {
@@ -97,5 +98,30 @@ func TestRouterMountsJobRoutes(t *testing.T) {
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/internal/v1/jobs/claim", strings.NewReader(`{"worker_id":"w"}`)))
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "unauthenticated") {
 		t.Fatalf("internal claim without token %d %s", rec.Code, rec.Body)
+	}
+}
+
+type noRevisions struct{ revisions.API }
+
+func TestRouterMountsRevisionRoutes(t *testing.T) {
+	r := NewRouter(Dependencies{Auth: auth.NewService(emptyStore{}, auth.Options{}), Revisions: noRevisions{}})
+	for _, rt := range [][2]string{
+		{"GET", "/v1/productions/11111111-2222-4333-8444-555555555555/revisions"},
+		{"GET", "/v1/revisions/11111111-2222-4333-8444-555555555555"},
+		{"POST", "/v1/revisions/11111111-2222-4333-8444-555555555555/children"},
+		{"GET", "/v1/revisions/11111111-2222-4333-8444-555555555555/diff?against=x"},
+	} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(rt[0], rt[1], strings.NewReader("{}")))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%v: %d", rt, rec.Code)
+		}
+	}
+	// Without the dependency the routes are not mounted.
+	rec := httptest.NewRecorder()
+	NewRouter(Dependencies{Auth: auth.NewService(emptyStore{}, auth.Options{})}).ServeHTTP(rec,
+		httptest.NewRequest("GET", "/v1/revisions/11111111-2222-4333-8444-555555555555", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("unmounted %d", rec.Code)
 	}
 }

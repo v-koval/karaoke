@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/contracts"
 	"karaoke/internal/storage"
 )
 
@@ -310,5 +311,29 @@ func TestStaffRoutes(t *testing.T) {
 	hs.h.ServeHTTP(w, r)
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("cancel without csrf: %d", w.Code)
+	}
+}
+
+func TestCompleteContractViolationReturnsFields(t *testing.T) {
+	hs := newHarness(t)
+	hs.api.err = &Error{Kind: KindInvalid, Code: "invalid_output", Message: "The score or lyrics draft violates its contract",
+		Fields: []contracts.FieldError{{Document: "score", Path: "$.tracks[0].notes[0].start_ms", Message: "note outside duration"}}}
+	rec := hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/"+jid+"/complete", `{"lease_token":"t","output":{"a":1}}`)
+	if rec.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("status %d", rec.Code)
+	}
+	var body struct {
+		Code   string                 `json:"code"`
+		Fields []contracts.FieldError `json:"fields"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body.Code != "invalid_output" || len(body.Fields) != 1 ||
+		body.Fields[0].Path != "$.tracks[0].notes[0].start_ms" || body.Fields[0].Document != "score" {
+		t.Fatalf("body %s", rec.Body)
+	}
+	// Errors without fields keep the plain {code, message} shape.
+	hs.api.err = ErrLeaseLost
+	rec = hs.worker("Bearer "+workerToken, "POST", "/internal/v1/jobs/"+jid+"/complete", `{"lease_token":"t","output":{"a":1}}`)
+	if rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), "fields") {
+		t.Fatalf("lease lost %d %s", rec.Code, rec.Body)
 	}
 }

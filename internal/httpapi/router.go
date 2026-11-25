@@ -7,6 +7,7 @@ import (
 	"karaoke/internal/auth"
 	"karaoke/internal/jobs"
 	"karaoke/internal/productions"
+	"karaoke/internal/revisions"
 )
 
 // Dependencies are the collaborators the router wires into routes. Later
@@ -21,6 +22,9 @@ type Dependencies struct {
 	// "Authorization: Bearer <WorkerToken>" (never a staff session).
 	Jobs        jobs.API
 	WorkerToken string
+	// Revisions, when set together with Auth, mounts the staff revision
+	// routes (/v1/productions/{id}/revisions and /v1/revisions/...).
+	Revisions revisions.API
 }
 
 func NewRouter(deps Dependencies) http.Handler {
@@ -38,6 +42,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.Jobs != nil {
 		jobs.NewHandler(deps.Jobs, deps.WorkerToken).Register(mux)
+	}
+	if deps.Revisions != nil {
+		revisions.NewHandler(deps.Revisions).Register(mux)
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes such as soundfont management.

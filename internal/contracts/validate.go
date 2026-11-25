@@ -1,0 +1,505 @@
+// Package contracts validates score, lyrics and visualizer documents against
+// the embedded JSON Schemas (karaoke/contracts, Draft 2020-12) and the
+// semantic invariants of karaoke_worker.domain, in the same order and with the
+// same canonical field paths: "$" is the document root, ".key" an object member
+// and "[i]" an array item, e.g. "$.tracks[0].notes[0].start_ms".
+// contracts/testdata/validation_errors.json pins the paths for both languages.
+package contracts
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"golang.org/x/text/language"
+	"golang.org/x/text/message"
+
+	schemas "karaoke/contracts"
+)
+
+// Names are the contracts this package validates.
+var Names = []string{"score", "lyrics", "visualizer"}
+
+// FieldError is one violation. Document names the contract (score, lyrics or
+// visualizer); Path is the canonical field path inside that document.
+type FieldError struct {
+	Document string `json:"document"`
+	Path     string `json:"path"`
+	Message  string `json:"message"`
+}
+
+// ValidationError lists the violations of one or more documents. Schema
+// violations are all reported (sorted by path); semantic checks stop at the
+// first violation of a document, like the Python worker.
+type ValidationError struct {
+	Fields []FieldError
+}
+
+func (e *ValidationError) Error() string {
+	if len(e.Fields) == 0 {
+		return "contract validation failed"
+	}
+	f := e.Fields[0]
+	return fmt.Sprintf("%s contract at %s: %s", f.Document, f.Path, f.Message)
+}
+
+// IsValidation reports whether err is (or wraps) a *ValidationError.
+func IsValidation(err error) bool {
+	var ve *ValidationError
+	return errors.As(err, &ve)
+}
+
+// Validator holds the compiled schemas; it is safe for concurrent use.
+type Validator struct {
+	schemas map[string]*jsonschema.Schema
+}
+
+// New compiles the embedded schemas.
+func New() (*Validator, error) {
+	c := jsonschema.NewCompiler()
+	c.DefaultDraft(jsonschema.Draft2020)
+	c.AssertFormat()
+	urls := map[string]string{}
+	for _, name := range Names {
+		b, err := schemas.FS.ReadFile(name + ".schema.json")
+		if err != nil {
+			return nil, fmt.Errorf("contracts: read %s schema: %w", name, err)
+		}
+		doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(b))
+		if err != nil {
+			return nil, fmt.Errorf("contracts: parse %s schema: %w", name, err)
+		}
+		id, _ := doc.(map[string]any)["$id"].(string)
+		if id == "" {
+			return nil, fmt.Errorf("contracts: %s schema has no $id", name)
+		}
+		if err := c.AddResource(id, doc); err != nil {
+			return nil, fmt.Errorf("contracts: add %s schema: %w", name, err)
+		}
+		urls[name] = id
+	}
+	v := &Validator{schemas: map[string]*jsonschema.Schema{}}
+	for name, id := range urls {
+		s, err := c.Compile(id)
+		if err != nil {
+			return nil, fmt.Errorf("contracts: compile %s schema: %w", name, err)
+		}
+		v.schemas[name] = s
+	}
+	return v, nil
+}
+
+var (
+	defaultOnce sync.Once
+	defaultV    *Validator
+	defaultErr  error
+)
+
+// Default returns a shared Validator. The schemas are embedded and covered by
+// tests, so a compile failure is a build defect and panics.
+func Default() *Validator {
+	defaultOnce.Do(func() { defaultV, defaultErr = New() })
+	if defaultErr != nil {
+		panic(defaultErr)
+	}
+	return defaultV
+}
+
+// Documents are canonical encodings of validated documents: object keys
+// sorted, numbers exactly as sent, no NUL characters. They are safe to store
+// as PostgreSQL jsonb.
+type Documents struct {
+	Score, Lyrics, Visualizer json.RawMessage
+}
+
+// Validate checks one document and returns its canonical encoding. An unknown
+// contract name is a plain error; violations are *ValidationError.
+func (v *Validator) Validate(contract string, raw []byte) (json.RawMessage, error) {
+	s, ok := v.schemas[contract]
+	if !ok {
+		return nil, fmt.Errorf("contracts: unknown contract %q", contract)
+	}
+	fail := func(path, msg string) error {
+		return &ValidationError{Fields: []FieldError{{Document: contract, Path: path, Message: msg}}}
+	}
+	doc, msg := decode(raw)
+	if msg != "" {
+		return nil, fail("$", msg)
+	}
+	if err := s.Validate(doc); err != nil {
+		var se *jsonschema.ValidationError
+		if !errors.As(err, &se) {
+			return nil, err
+		}
+		return nil, &ValidationError{Fields: schemaFields(contract, doc, se)}
+	}
+	if path := findNUL(doc, "$"); path != "" {
+		return nil, fail(path, "text must not contain NUL characters")
+	}
+	var path string
+	switch contract {
+	case "score":
+		path, msg = checkScore(doc.(map[string]any))
+	case "lyrics":
+		path, msg = checkLyrics(doc.(map[string]any))
+	}
+	if msg != "" {
+		return nil, fail(path, msg)
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(doc); err != nil {
+		return nil, err
+	}
+	return json.RawMessage(bytes.TrimRight(buf.Bytes(), "\n")), nil
+}
+
+// ValidateDraft checks the score and lyrics a transcribe_score job produced
+// (the jobs.DraftValidator hook).
+func (v *Validator) ValidateDraft(score, lyrics json.RawMessage) error {
+	_, err := v.ValidateRevision(score, lyrics, nil)
+	return err
+}
+
+// ValidateRevision checks every given document (a nil visualizer is skipped)
+// and returns their canonical encodings. Violations of all documents are
+// combined into one *ValidationError.
+func (v *Validator) ValidateRevision(score, lyrics, visualizer json.RawMessage) (Documents, error) {
+	var out Documents
+	var all ValidationError
+	for _, d := range []struct {
+		name string
+		raw  json.RawMessage
+		dst  *json.RawMessage
+	}{{"score", score, &out.Score}, {"lyrics", lyrics, &out.Lyrics}, {"visualizer", visualizer, &out.Visualizer}} {
+		if d.raw == nil && d.name == "visualizer" {
+			continue
+		}
+		canon, err := v.Validate(d.name, d.raw)
+		var ve *ValidationError
+		switch {
+		case errors.As(err, &ve):
+			all.Fields = append(all.Fields, ve.Fields...)
+		case err != nil:
+			return Documents{}, err
+		default:
+			*d.dst = canon
+		}
+	}
+	if len(all.Fields) > 0 {
+		return Documents{}, &all
+	}
+	return out, nil
+}
+
+// decode parses exactly one JSON object with exact numbers. It returns a
+// message when raw is not a single UTF-8 JSON object, or holds an unpaired
+// UTF-16 surrogate escape (which Go would silently replace and jsonb rejects).
+func decode(raw []byte) (any, string) {
+	const notObject = "document must be exactly one UTF-8 JSON object"
+	if !utf8.Valid(raw) {
+		return nil, notObject
+	}
+	if unpairedSurrogate(raw) {
+		return nil, "text must not contain unpaired UTF-16 surrogate escapes"
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, notObject
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, notObject
+	}
+	if _, ok := v.(map[string]any); !ok {
+		return nil, notObject
+	}
+	return v, ""
+}
+
+func hex4(b []byte, i int) (rune, bool) {
+	if i+4 > len(b) {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(string(b[i:i+4]), 16, 32)
+	return rune(n), err == nil
+}
+
+// unpairedSurrogate scans \u escapes (backslashes only occur inside strings
+// in JSON) for a high surrogate not followed by a low one, or a lone low one.
+func unpairedSurrogate(b []byte) bool {
+	for i := 0; i < len(b); i++ {
+		if b[i] != '\\' {
+			continue
+		}
+		i++
+		if i >= len(b) || b[i] != 'u' {
+			continue
+		}
+		r, ok := hex4(b, i+1)
+		if !ok {
+			return false // malformed: the decoder rejects it
+		}
+		i += 4
+		switch {
+		case r >= 0xDC00 && r <= 0xDFFF:
+			return true
+		case r >= 0xD800 && r <= 0xDBFF:
+			if i+6 < len(b) && b[i+1] == '\\' && b[i+2] == 'u' {
+				if r2, ok := hex4(b, i+3); ok && r2 >= 0xDC00 && r2 <= 0xDFFF {
+					i += 6
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
+var printer = message.NewPrinter(language.English)
+
+// schemaFields flattens the schema error tree into its leaves, with
+// canonical paths, sorted by path (array indexes numerically).
+func schemaFields(contract string, doc any, root *jsonschema.ValidationError) []FieldError {
+	type leaf struct {
+		key  []pathPart
+		path string
+		msg  string
+	}
+	var leaves []leaf
+	var walk func(e *jsonschema.ValidationError)
+	walk = func(e *jsonschema.ValidationError) {
+		if len(e.Causes) > 0 {
+			for _, c := range e.Causes {
+				walk(c)
+			}
+			return
+		}
+		key := resolvePath(doc, e.InstanceLocation)
+		leaves = append(leaves, leaf{key: key, path: renderPath(key), msg: e.ErrorKind.LocalizedString(printer)})
+	}
+	walk(root)
+	sort.SliceStable(leaves, func(i, j int) bool {
+		if c := comparePath(leaves[i].key, leaves[j].key); c != 0 {
+			return c < 0
+		}
+		return leaves[i].msg < leaves[j].msg
+	})
+	out := make([]FieldError, 0, len(leaves))
+	for _, l := range leaves {
+		out = append(out, FieldError{Document: contract, Path: l.path, Message: l.msg})
+	}
+	return out
+}
+
+// pathPart is an object member (index < 0) or an array index.
+type pathPart struct {
+	key   string
+	index int
+}
+
+// resolvePath walks the instance to tell array indexes from member names.
+func resolvePath(doc any, loc []string) []pathPart {
+	parts := make([]pathPart, 0, len(loc))
+	cur := doc
+	for _, seg := range loc {
+		switch c := cur.(type) {
+		case []any:
+			i, err := strconv.Atoi(seg)
+			if err == nil && i >= 0 && i < len(c) {
+				parts = append(parts, pathPart{index: i})
+				cur = c[i]
+				continue
+			}
+		case map[string]any:
+			cur = c[seg]
+		default:
+			cur = nil
+		}
+		parts = append(parts, pathPart{key: seg, index: -1})
+	}
+	return parts
+}
+
+func renderPath(parts []pathPart) string {
+	var sb strings.Builder
+	sb.WriteString("$")
+	for _, p := range parts {
+		if p.index >= 0 {
+			sb.WriteString("[" + strconv.Itoa(p.index) + "]")
+		} else {
+			sb.WriteString("." + p.key)
+		}
+	}
+	return sb.String()
+}
+
+// comparePath orders like the worker: element by element, indexes before
+// member names, indexes numerically, names lexically; a prefix sorts first.
+func comparePath(a, b []pathPart) int {
+	for i := 0; i < len(a) && i < len(b); i++ {
+		x, y := a[i], b[i]
+		switch {
+		case x.index >= 0 && y.index >= 0:
+			if x.index != y.index {
+				return x.index - y.index
+			}
+		case x.index >= 0:
+			return -1
+		case y.index >= 0:
+			return 1
+		default:
+			if c := strings.Compare(x.key, y.key); c != 0 {
+				return c
+			}
+		}
+	}
+	return len(a) - len(b)
+}
+
+// findNUL returns the path of the first string (in document order, object
+// members sorted by name) that contains U+0000, or "".
+func findNUL(v any, path string) string {
+	switch x := v.(type) {
+	case string:
+		if strings.ContainsRune(x, 0) {
+			return path
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(x))
+		for k := range x {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if p := findNUL(x[k], path+"."+k); p != "" {
+				return p
+			}
+		}
+	case []any:
+		for i, item := range x {
+			if p := findNUL(item, path+"["+strconv.Itoa(i)+"]"); p != "" {
+				return p
+			}
+		}
+	}
+	return ""
+}
+
+// num reads a schema-validated JSON number exactly.
+func num(v any) *big.Rat {
+	r := new(big.Rat)
+	if n, ok := v.(json.Number); ok {
+		if _, ok := r.SetString(n.String()); ok {
+			return r
+		}
+	}
+	return r
+}
+
+func obj(v any) map[string]any { m, _ := v.(map[string]any); return m }
+func arr(v any) []any          { a, _ := v.([]any); return a }
+
+// checkScore mirrors karaoke_worker.domain.validate_score. Non-finite BPM
+// cannot occur in JSON, so that Python check has no Go counterpart.
+func checkScore(score map[string]any) (string, string) {
+	tempos := arr(score["tempos"])
+	if num(obj(tempos[0])["time_ms"]).Sign() != 0 {
+		return "$.tempos[0].time_ms", "first tempo must start at zero"
+	}
+	for i := 1; i < len(tempos); i++ {
+		if num(obj(tempos[i-1])["time_ms"]).Cmp(num(obj(tempos[i])["time_ms"])) >= 0 {
+			return fmt.Sprintf("$.tempos[%d].time_ms", i), "tempo times must be strictly increasing"
+		}
+	}
+	duration := num(score["duration_ms"])
+	trackIDs := map[string]bool{}
+	noteIDs := map[string]bool{}
+	for t, tv := range arr(score["tracks"]) {
+		track := obj(tv)
+		at := fmt.Sprintf("$.tracks[%d]", t)
+		id, _ := track["id"].(string)
+		if trackIDs[id] {
+			return at + ".id", "duplicate track id"
+		}
+		trackIDs[id] = true
+		if (track["kind"] == "drums") != (num(track["channel"]).Cmp(big.NewRat(9, 1)) == 0) {
+			return at + ".channel", "drums require channel 9 and pitched tracks reject it"
+		}
+		for n, nv := range arr(track["notes"]) {
+			note := obj(nv)
+			nat := fmt.Sprintf("%s.notes[%d]", at, n)
+			nid, _ := note["id"].(string)
+			if noteIDs[nid] {
+				return nat + ".id", "duplicate note id"
+			}
+			noteIDs[nid] = true
+			start := num(note["start_ms"])
+			end := new(big.Rat).Add(start, num(note["duration_ms"]))
+			if end.Cmp(duration) > 0 {
+				if start.Cmp(duration) >= 0 {
+					return nat + ".start_ms", "note outside duration"
+				}
+				return nat + ".duration_ms", "note outside duration"
+			}
+		}
+	}
+	return "", ""
+}
+
+// checkLyrics mirrors karaoke_worker.domain.validate_lyrics. Confidence values
+// are always finite in JSON.
+func checkLyrics(lyrics map[string]any) (string, string) {
+	duration := num(lyrics["duration_ms"])
+	previousEnd := new(big.Rat)
+	lineIDs := map[string]bool{}
+	for l, lv := range arr(lyrics["lines"]) {
+		line := obj(lv)
+		at := fmt.Sprintf("$.lines[%d]", l)
+		id, _ := line["id"].(string)
+		if lineIDs[id] {
+			return at + ".id", "duplicate line id"
+		}
+		lineIDs[id] = true
+		start, end := num(line["start_ms"]), num(line["end_ms"])
+		if start.Cmp(end) >= 0 || end.Cmp(duration) > 0 {
+			return at + ".end_ms", "invalid line timing"
+		}
+		if start.Cmp(previousEnd) < 0 {
+			return at + ".start_ms", "overlapping lines"
+		}
+		previousEnd = end
+		previousWordEnd := start
+		for w, wv := range arr(line["words"]) {
+			word := obj(wv)
+			wat := fmt.Sprintf("%s.words[%d]", at, w)
+			ws, we := num(word["start_ms"]), num(word["end_ms"])
+			if ws.Cmp(we) >= 0 {
+				return wat + ".end_ms", "invalid word timing"
+			}
+			if ws.Cmp(start) < 0 {
+				return wat + ".start_ms", "word outside line"
+			}
+			if we.Cmp(end) > 0 {
+				return wat + ".end_ms", "word outside line"
+			}
+			if ws.Cmp(previousWordEnd) < 0 {
+				return wat + ".start_ms", "overlapping words"
+			}
+			previousWordEnd = we
+		}
+	}
+	return "", ""
+}

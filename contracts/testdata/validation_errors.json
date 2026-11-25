@@ -1,0 +1,80 @@
+{
+  "description": "Cross-language contract validation cases. Go (internal/contracts) and Python (karaoke_worker.domain) must report the same first field path for each case, and the same message for semantic errors. Each case applies JSON Pointer operations to a base document: set (add or replace; an index equal to the array length appends) and delete.",
+  "bases": {
+    "score": {
+      "schema_version": 1, "duration_ms": 4000, "ppq": 480,
+      "tempos": [{"time_ms": 0, "bpm": 120.0}],
+      "tracks": [{
+        "id": "d0f43cf6-fb6c-4f17-b5fd-366084c2a502", "name": "Bass", "kind": "pitched", "channel": 1, "program": 33,
+        "volume": 100, "pan": 64, "muted": false,
+        "notes": [{"id": "8b2c7048-23ef-45aa-9767-efabf17fbf55", "pitch": 48, "start_ms": 0, "duration_ms": 500, "velocity": 90}]
+      }]
+    },
+    "lyrics": {
+      "schema_version": 1, "duration_ms": 4000, "language": "ru",
+      "lines": [{
+        "id": "219f3c3b-99b0-4970-a1ed-315f1630bb6b", "text": "Привет", "start_ms": 0, "end_ms": 500, "confidence": 0.9,
+        "words": [{"text": "Привет", "start_ms": 0, "end_ms": 500, "confidence": 0.9}]
+      }]
+    },
+    "visualizer": {"schema_version": 1, "theme": "dark", "background": "#000000", "foreground": "#FFFFFF", "show_wave": true}
+  },
+  "cases": [
+    {"name": "note_starts_after_duration", "contract": "score", "set": [["/tracks/0/notes/0/start_ms", 5000]],
+     "path": "$.tracks[0].notes[0].start_ms", "message": "note outside duration"},
+    {"name": "note_ends_after_duration", "contract": "score", "set": [["/tracks/0/notes/0/start_ms", 3800]],
+     "path": "$.tracks[0].notes[0].duration_ms", "message": "note outside duration"},
+    {"name": "duplicate_note_id", "contract": "score",
+     "set": [["/tracks/0/notes/1", {"id": "8b2c7048-23ef-45aa-9767-efabf17fbf55", "pitch": 50, "start_ms": 600, "duration_ms": 100, "velocity": 90}]],
+     "path": "$.tracks[0].notes[1].id", "message": "duplicate note id"},
+    {"name": "duplicate_track_id", "contract": "score",
+     "set": [["/tracks/1", {"id": "d0f43cf6-fb6c-4f17-b5fd-366084c2a502", "name": "Lead", "kind": "pitched", "channel": 2, "program": 0,
+              "volume": 100, "pan": 64, "muted": false, "notes": []}]],
+     "path": "$.tracks[1].id", "message": "duplicate track id"},
+    {"name": "drums_need_channel_9", "contract": "score", "set": [["/tracks/0/kind", "drums"]],
+     "path": "$.tracks[0].channel", "message": "drums require channel 9 and pitched tracks reject it"},
+    {"name": "first_tempo_not_zero", "contract": "score", "set": [["/tempos/0/time_ms", 10]],
+     "path": "$.tempos[0].time_ms", "message": "first tempo must start at zero"},
+    {"name": "tempos_not_increasing", "contract": "score", "set": [["/tempos/1", {"time_ms": 0, "bpm": 90}]],
+     "path": "$.tempos[1].time_ms", "message": "tempo times must be strictly increasing"},
+    {"name": "bpm_above_range", "contract": "score", "set": [["/tempos/0/bpm", 400.5]],
+     "path": "$.tempos[0].bpm"},
+    {"name": "note_additional_property", "contract": "score", "set": [["/tracks/0/notes/0/extra", 1]],
+     "path": "$.tracks[0].notes[0]"},
+    {"name": "note_invalid_uuid", "contract": "score", "set": [["/tracks/0/notes/0/id", "8B2C7048-23EF-45AA-9767-EFABF17FBF55"]],
+     "path": "$.tracks[0].notes[0].id"},
+    {"name": "root_missing_property", "contract": "score", "delete": ["/ppq"],
+     "path": "$"},
+    {"name": "root_additional_property", "contract": "lyrics", "set": [["/extra", true]],
+     "path": "$"},
+    {"name": "word_ends_after_line", "contract": "lyrics", "set": [["/lines/0/words/0/end_ms", 2000]],
+     "path": "$.lines[0].words[0].end_ms", "message": "word outside line"},
+    {"name": "word_starts_before_line", "contract": "lyrics", "set": [["/lines/0/start_ms", 100]],
+     "path": "$.lines[0].words[0].start_ms", "message": "word outside line"},
+    {"name": "overlapping_words", "contract": "lyrics",
+     "set": [["/lines/0/words/1", {"text": "мир", "start_ms": 400, "end_ms": 500, "confidence": 0.8}]],
+     "path": "$.lines[0].words[1].start_ms", "message": "overlapping words"},
+    {"name": "word_end_before_start", "contract": "lyrics", "set": [["/lines/0/words/0/start_ms", 500]],
+     "path": "$.lines[0].words[0].end_ms", "message": "invalid word timing"},
+    {"name": "line_after_duration", "contract": "lyrics", "set": [["/lines/0/end_ms", 5000]],
+     "path": "$.lines[0].end_ms", "message": "invalid line timing"},
+    {"name": "overlapping_lines", "contract": "lyrics",
+     "set": [["/lines/1", {"id": "5d0f2a64-1b7e-4c1a-8f43-9a1b2c3d4e5f", "text": "x", "start_ms": 400, "end_ms": 900, "confidence": 0.5, "words": []}]],
+     "path": "$.lines[1].start_ms", "message": "overlapping lines"},
+    {"name": "duplicate_line_id", "contract": "lyrics",
+     "set": [["/lines/1", {"id": "219f3c3b-99b0-4970-a1ed-315f1630bb6b", "text": "x", "start_ms": 600, "end_ms": 900, "confidence": 0.5, "words": []}]],
+     "path": "$.lines[1].id", "message": "duplicate line id"},
+    {"name": "word_confidence_above_one", "contract": "lyrics", "set": [["/lines/0/words/0/confidence", 1.5]],
+     "path": "$.lines[0].words[0].confidence"},
+    {"name": "nul_in_word_text", "contract": "lyrics", "set": [["/lines/0/words/0/text", "a\u0000b"]],
+     "path": "$.lines[0].words[0].text", "message": "text must not contain NUL characters"},
+    {"name": "nul_in_track_name", "contract": "score", "set": [["/tracks/0/name", "Bass\u0000"]],
+     "path": "$.tracks[0].name", "message": "text must not contain NUL characters"},
+    {"name": "visualizer_bad_colour", "contract": "visualizer", "set": [["/background", "red"]],
+     "path": "$.background"},
+    {"name": "visualizer_additional_property", "contract": "visualizer", "set": [["/extra", 1]],
+     "path": "$"},
+    {"name": "visualizer_uppercase_cover_uuid", "contract": "visualizer", "set": [["/cover_asset", "D0F43CF6-FB6C-4F17-B5FD-366084C2A502"]],
+     "path": "$.cover_asset"}
+  ]
+}

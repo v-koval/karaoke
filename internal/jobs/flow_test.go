@@ -403,3 +403,88 @@ func TestSignedWorkerURLsAgainstMinIO(t *testing.T) {
 		t.Fatalf("expiry not bounded: %v", until)
 	}
 }
+
+// TestScoreDraftsFromMinIOAreContractValidated completes a transcribe_score
+// job whose drafts live in real MinIO, read back through the internal S3
+// client and validated by the default (full Go contract) validator. A draft
+// with NUL text is a 422 with its field path and writes nothing; the corrected
+// draft becomes revision 1.
+func TestScoreDraftsFromMinIOAreContractValidated(t *testing.T) {
+	s3URL := os.Getenv("KARAOKE_TEST_S3_ENDPOINT")
+	if s3URL == "" {
+		t.Skip("KARAOKE_TEST_S3_ENDPOINT not set")
+	}
+	get := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	st, err := storage.New(storage.Config{Endpoint: s3URL, PublicEndpoint: s3URL, Region: "us-east-1",
+		Bucket: get("KARAOKE_TEST_S3_BUCKET", "karaoke-test"), AccessKey: get("KARAOKE_TEST_S3_ACCESS_KEY", "karaoke"),
+		SecretKey: get("KARAOKE_TEST_S3_SECRET_KEY", "karaoke-local-only")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := st.EnsureBucket(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	svc := NewService(e.repo, st, Options{})
+	p := e.production(t, e.user(t, "editor"))
+	put := func(rel, kind string, body []byte) AssetInput {
+		t.Helper()
+		key := WorkingPrefix(p.ID) + rel
+		t.Cleanup(func() { _ = st.Delete(context.Background(), key) })
+		req, err := st.PresignPut(ctx, storage.Internal, key, "application/json", int64(len(body)), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hr, _ := http.NewRequest(req.Method, req.URL, bytes.NewReader(body))
+		for k, v := range req.Headers {
+			hr.Header.Set(k, v)
+		}
+		resp, err := http.DefaultClient.Do(hr)
+		if err != nil || resp.StatusCode != 200 {
+			t.Fatalf("PUT %s: %v %v", key, resp, err)
+		}
+		resp.Body.Close()
+		return AssetInput{Kind: kind, StorageKey: key, MIME: "application/json", SizeBytes: int64(len(body)), SHA256: sha(string(body))}
+	}
+	lyricsArt := put("transcribe_lyrics/"+randHex(32)+"/lyrics.json", "lyrics", testLyrics("Hello"))
+	input, _ := json.Marshal(map[string]any{"source_key": p.SourceKey, "transcribe_lyrics": map[string]any{"lyrics": lyricsArt, "language": "en"}})
+	var id string
+	if err := e.pool.QueryRow(ctx, `INSERT INTO jobs (production_id, kind, input_hash, input) VALUES ($1::uuid, 'transcribe_score', $2, $3) RETURNING id::text`,
+		p.ID, randHex(32), input).Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	c, ok, err := svc.Claim(ctx, "w", allKinds)
+	if err != nil || !ok || c.ID != id {
+		t.Fatalf("claim %+v %v %v", c, ok, err)
+	}
+	output := func(name string, score []byte) json.RawMessage {
+		dir := "transcribe_score/" + c.InputHash + "/"
+		s := put(dir+name, "score", score)
+		m := put(dir+name+".mid", "midi", []byte("MThd"))
+		x := put(dir+name+".musicxml", "musicxml", []byte("<?xml?>"))
+		b, _ := json.Marshal(map[string]any{"score": s, "midi": m, "musicxml": x})
+		return b
+	}
+	nul := []byte(strings.Replace(string(testScore(60)), `"name":"Bass"`, `"name":"Ba\u0000ss"`, 1))
+	err = svc.Complete(ctx, id, CompleteInput{LeaseToken: c.LeaseToken, Output: output("bad.json", nul)})
+	var je *Error
+	if !errors.As(err, &je) || je.Code != "invalid_output" || len(je.Fields) == 0 || je.Fields[0].Path != "$.tracks[0].name" {
+		t.Fatalf("NUL draft: %#v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM revisions WHERE production_id=$1::uuid`, p.ID); n != 0 {
+		t.Fatalf("%d revisions", n)
+	}
+	if err := svc.Complete(ctx, id, CompleteInput{LeaseToken: c.LeaseToken, Output: output("score.json", testScore(60))}); err != nil {
+		t.Fatal(err)
+	}
+	revs := e.revisions(t, p.ID)
+	if len(revs) != 1 || !jsonEqual(t, revs[0].Score, testScore(60)) || e.currentRevision(t, p.ID) != revs[0].ID {
+		t.Fatalf("revisions %+v", revs)
+	}
+}

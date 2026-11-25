@@ -461,3 +461,55 @@ func TestPipelineChainCreatesInitialRevision(t *testing.T) {
 		t.Fatalf("revisions %+v", revs)
 	}
 }
+
+// The worker's drafts are validated against the full Go contracts (schema and
+// semantics) before anything is written: a contract violation is a
+// deterministic 422 invalid_output carrying the field paths, and no job,
+// asset, revision or production row changes. NUL text, which jsonb cannot
+// store, is a validation error rather than a retryable 500.
+func TestContractViolatingDraftIsRejectedWithFieldPaths(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	p := e.production(t, e.user(t, "editor"))
+	var outside map[string]any
+	_ = json.Unmarshal(testScore(60), &outside)
+	outside["tracks"].([]any)[0].(map[string]any)["notes"].([]any)[0].(map[string]any)["start_ms"] = 5000
+	badScore, _ := json.Marshal(outside)
+	cases := []struct {
+		name          string
+		score, lyrics []byte
+		doc, path     string
+	}{
+		{"note outside duration", badScore, testLyrics("Hello"), "score", "$.tracks[0].notes[0].start_ms"},
+		{"extra score property", []byte(strings.Replace(string(testScore(60)), `"ppq":480`, `"ppq":480,"x":1`, 1)), testLyrics("Hello"), "score", "$"},
+		{"NUL in lyrics", testScore(60), testLyrics("Hel\x00lo"), "lyrics", "$.lines[0].text"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := e.enqueueScore(t, p, tc.lyrics)
+			c := e.claim(t)
+			out := e.scoreOutput(p.ID, c.InputHash, tc.score)
+			err := e.svc.Complete(ctx, id, CompleteInput{LeaseToken: c.LeaseToken, Output: out, Assets: scoreAssets(out)})
+			var je *Error
+			if !errors.As(err, &je) || je.Kind != KindInvalid || je.Code != "invalid_output" || len(je.Fields) == 0 {
+				t.Fatalf("want 422 invalid_output with fields, got %#v", err)
+			}
+			if f := je.Fields[0]; f.Document != tc.doc || f.Path != tc.path {
+				t.Fatalf("field %+v", f)
+			}
+			if j := e.job(t, id); j.Status != "leased" || j.Output != nil {
+				t.Fatalf("job mutated: %+v", j)
+			}
+			if n := e.count(t, `SELECT count(*) FROM revisions WHERE production_id=$1::uuid`, p.ID); n != 0 {
+				t.Fatalf("%d revisions", n)
+			}
+			if n := e.count(t, `SELECT count(*) FROM assets WHERE production_id=$1::uuid`, p.ID); n != 0 {
+				t.Fatalf("%d assets", n)
+			}
+			if st, _ := e.productionStatus(t, p.ID); st != "processing" || e.currentRevision(t, p.ID) != "" {
+				t.Fatalf("production %s", st)
+			}
+			e.exec(t, `UPDATE jobs SET status='cancelled' WHERE id=$1::uuid`, id)
+		})
+	}
+}

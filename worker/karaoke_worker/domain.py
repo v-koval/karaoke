@@ -1,54 +1,84 @@
+"""Contract validation: JSON Schema, then semantic invariants.
+
+Every failure is a ``ContractError`` (a ``ValueError``) carrying the canonical
+field path used by the Go API too (``$`` root, ``.key``, ``[i]``), e.g.
+``$.tracks[0].notes[0].start_ms``. internal/contracts implements the same
+checks in the same order; contracts/testdata/validation_errors.json pins both.
+"""
 import math
 
-from karaoke_worker.contracts import validate_contract
+from karaoke_worker.contracts import ContractError, validate_contract
+
 
 def validate_score(score: dict) -> None:
     validate_contract("score", score)
+
+    def fail(path: str, message: str):
+        raise ContractError("score", path, message)
+
     tempos = score["tempos"]
-    if any(not math.isfinite(t["bpm"]) for t in tempos):
-        raise ValueError("tempo bpm must be finite")
+    for i, tempo in enumerate(tempos):
+        if not math.isfinite(tempo["bpm"]):
+            fail(f"$.tempos[{i}].bpm", "tempo bpm must be finite")
     if tempos[0]["time_ms"] != 0:
-        raise ValueError("first tempo must start at zero")
-    if any(a["time_ms"] >= b["time_ms"] for a, b in zip(tempos, tempos[1:])):
-        raise ValueError("tempo times must be strictly increasing")
+        fail("$.tempos[0].time_ms", "first tempo must start at zero")
+    for i in range(1, len(tempos)):
+        if tempos[i - 1]["time_ms"] >= tempos[i]["time_ms"]:
+            fail(f"$.tempos[{i}].time_ms", "tempo times must be strictly increasing")
     track_ids = set()
     note_ids = set()
-    for track in score["tracks"]:
+    for t, track in enumerate(score["tracks"]):
+        at = f"$.tracks[{t}]"
         if track["id"] in track_ids:
-            raise ValueError("duplicate track id")
+            fail(f"{at}.id", "duplicate track id")
         track_ids.add(track["id"])
         if (track["kind"] == "drums") != (track["channel"] == 9):
-            raise ValueError("drums require channel 9 and pitched tracks reject it")
-        for note in track["notes"]:
+            fail(f"{at}.channel", "drums require channel 9 and pitched tracks reject it")
+        for n, note in enumerate(track["notes"]):
+            nat = f"{at}.notes[{n}]"
             if note["id"] in note_ids:
-                raise ValueError("duplicate note id")
+                fail(f"{nat}.id", "duplicate note id")
             note_ids.add(note["id"])
             if note["start_ms"] + note["duration_ms"] > score["duration_ms"]:
-                raise ValueError("note outside duration")
+                field = "start_ms" if note["start_ms"] >= score["duration_ms"] else "duration_ms"
+                fail(f"{nat}.{field}", "note outside duration")
+
 
 def validate_lyrics(lyrics: dict) -> None:
     validate_contract("lyrics", lyrics)
+
+    def fail(path: str, message: str):
+        raise ContractError("lyrics", path, message)
+
     previous_end = 0
     line_ids = set()
-    for line in lyrics["lines"]:
+    for l, line in enumerate(lyrics["lines"]):
+        at = f"$.lines[{l}]"
         if line["id"] in line_ids:
-            raise ValueError("duplicate line id")
+            fail(f"{at}.id", "duplicate line id")
         line_ids.add(line["id"])
         if line["start_ms"] >= line["end_ms"] or line["end_ms"] > lyrics["duration_ms"]:
-            raise ValueError("invalid line timing")
+            fail(f"{at}.end_ms", "invalid line timing")
         if line["start_ms"] < previous_end:
-            raise ValueError("overlapping lines")
+            fail(f"{at}.start_ms", "overlapping lines")
         if not math.isfinite(line["confidence"]):
-            raise ValueError("line confidence must be finite")
+            fail(f"{at}.confidence", "line confidence must be finite")
         previous_end = line["end_ms"]
         previous_word_end = line["start_ms"]
-        for word in line["words"]:
+        for w, word in enumerate(line["words"]):
+            wat = f"{at}.words[{w}]"
             if not math.isfinite(word["confidence"]):
-                raise ValueError("word confidence must be finite")
+                fail(f"{wat}.confidence", "word confidence must be finite")
             if word["start_ms"] >= word["end_ms"]:
-                raise ValueError("invalid word timing")
-            if word["start_ms"] < line["start_ms"] or word["end_ms"] > line["end_ms"]:
-                raise ValueError("word outside line")
+                fail(f"{wat}.end_ms", "invalid word timing")
+            if word["start_ms"] < line["start_ms"]:
+                fail(f"{wat}.start_ms", "word outside line")
+            if word["end_ms"] > line["end_ms"]:
+                fail(f"{wat}.end_ms", "word outside line")
             if word["start_ms"] < previous_word_end:
-                raise ValueError("overlapping words")
+                fail(f"{wat}.start_ms", "overlapping words")
             previous_word_end = word["end_ms"]
+
+
+def validate_visualizer(visualizer: dict) -> None:
+    validate_contract("visualizer", visualizer)

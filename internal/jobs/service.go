@@ -18,6 +18,7 @@ import (
 	"unicode/utf8"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/contracts"
 	"karaoke/internal/storage"
 )
 
@@ -34,10 +35,10 @@ type ObjectReader interface {
 }
 
 // DraftValidator checks the score and lyrics documents that become a draft
-// revision. The default accepts any JSON object (the worker validated both
-// against the contracts); full Go schema and semantic validation plugs in
-// here without changing the completion flow. Return an *Error (e.g. code
-// invalid_output) for a 422.
+// revision. The default is the full Go contract validation
+// (contracts.Default().ValidateDraft: JSON Schema, semantic invariants, no NUL
+// text). A *contracts.ValidationError becomes a 422 invalid_output carrying
+// the field paths; an *Error is returned as is; anything else is a 500.
 type DraftValidator func(score, lyrics json.RawMessage) error
 
 // DefaultMaxDraftBytes caps each JSON draft read on score completion.
@@ -57,7 +58,7 @@ type Options struct {
 	// Objects reads drafts; when nil, the signer is used if it implements
 	// ObjectReader.
 	Objects ObjectReader
-	// ValidateDraft defaults to accepting JSON objects (see DraftValidator).
+	// ValidateDraft defaults to full contract validation (see DraftValidator).
 	ValidateDraft DraftValidator
 }
 
@@ -88,7 +89,7 @@ func NewService(repo *Repository, signer Signer, opts Options) *Service {
 		}
 	}
 	if opts.ValidateDraft == nil {
-		opts.ValidateDraft = func(json.RawMessage, json.RawMessage) error { return nil }
+		opts.ValidateDraft = contracts.Default().ValidateDraft
 	}
 	return &Service{repo: repo, signer: signer, opts: opts}
 }
@@ -399,6 +400,10 @@ func (s *Service) loadDraft(ctx context.Context, l leased, output json.RawMessag
 		return nil, err
 	}
 	if err := s.opts.ValidateDraft(score, lyrics); err != nil {
+		var ve *contracts.ValidationError
+		if errors.As(err, &ve) {
+			return nil, &Error{Kind: KindInvalid, Code: "invalid_output", Message: "The score or lyrics draft violates its contract", Fields: ve.Fields}
+		}
 		return nil, err
 	}
 	return &revisionDraft{Score: score, Lyrics: lyrics}, nil
