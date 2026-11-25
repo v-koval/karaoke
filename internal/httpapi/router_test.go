@@ -1,14 +1,19 @@
 package httpapi
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
+
+	"karaoke/internal/auth"
 )
 
 func TestHealthz(t *testing.T) {
 	rec := httptest.NewRecorder()
-	NewRouter().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	NewRouter(Dependencies{}).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != 200 {
 		t.Fatalf("status %d", rec.Code)
 	}
@@ -22,8 +27,41 @@ func TestHealthz(t *testing.T) {
 
 func TestHealthzRejectsPost(t *testing.T) {
 	rec := httptest.NewRecorder()
-	NewRouter().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/healthz", nil))
+	NewRouter(Dependencies{}).ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/healthz", nil))
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status %d", rec.Code)
+	}
+}
+
+type emptyStore struct{}
+
+func (emptyStore) UserByEmail(context.Context, string) (auth.UserRecord, error) {
+	return auth.UserRecord{}, auth.ErrNotFound
+}
+func (emptyStore) CreateSession(context.Context, string, []byte, []byte, time.Time) error { return nil }
+func (emptyStore) SessionByTokenHash(context.Context, []byte) (auth.SessionRecord, error) {
+	return auth.SessionRecord{}, auth.ErrNotFound
+}
+func (emptyStore) DeleteSession(context.Context, []byte) error { return nil }
+func (emptyStore) CreateAdminIfNone(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func TestRouterMountsAuthRoutes(t *testing.T) {
+	r := NewRouter(Dependencies{Auth: auth.NewService(emptyStore{}, auth.Options{})})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/auth/me", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("me status %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/auth/login", strings.NewReader(`{"email":"x@example.com","password":"p"}`)))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "invalid_credentials") {
+		t.Fatalf("login status %d %s", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != 200 {
+		t.Fatalf("health %d", rec.Code)
 	}
 }

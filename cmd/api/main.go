@@ -14,6 +14,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"karaoke/internal/auth"
 	"karaoke/internal/config"
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
@@ -62,7 +63,16 @@ func run() error {
 		return nil
 	}
 
-	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(), ReadHeaderTimeout: 10 * time.Second}
+	authSvc := auth.NewService(auth.NewRepository(pool), auth.Options{TTL: cfg.SessionTTL})
+	created, err := authSvc.BootstrapAdmin(ctx, os.Getenv("ADMIN_EMAIL"), os.Getenv("ADMIN_PASSWORD"))
+	if err != nil {
+		return fmt.Errorf("bootstrap admin: %w", err)
+	}
+	if created {
+		log.Printf("api: bootstrap admin account created")
+	}
+
+	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{Auth: authSvc}), ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	select {
