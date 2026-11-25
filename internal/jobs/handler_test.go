@@ -98,6 +98,11 @@ func (f *fakeAPI) Sign(_ context.Context, in SignInput) (storage.PresignedReques
 	return storage.PresignedRequest{Method: in.Operation, URL: "http://minio:9000/b/k?sig", Headers: map[string]string{}, ExpiresAt: time.Unix(1700000000, 0).UTC()}, f.err
 }
 
+func (f *fakeAPI) Revision(_ context.Context, id, token string) (RevisionSnapshot, error) {
+	f.calls, f.id, f.token = append(f.calls, "revision"), id, token
+	return RevisionSnapshot{ID: "r1", Score: json.RawMessage(`{"s":1}`), Lyrics: json.RawMessage(`{}`), Visualizer: json.RawMessage(`{}`), Settings: json.RawMessage(`{}`)}, f.err
+}
+
 const pidC = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 
 type harness struct {
@@ -162,6 +167,7 @@ var internalRoutes = [][2]string{
 	{"POST", "/internal/v1/jobs/" + jid + "/checkpoint"},
 	{"POST", "/internal/v1/jobs/" + jid + "/complete"},
 	{"POST", "/internal/v1/jobs/" + jid + "/fail"},
+	{"POST", "/internal/v1/jobs/" + jid + "/revision"},
 	{"POST", "/internal/v1/assets/sign"},
 }
 
@@ -233,6 +239,10 @@ func TestWorkerMutationRoutesDecodeBodies(t *testing.T) {
 	rec = hs.worker(bearer, "POST", "/internal/v1/jobs/"+jid+"/fail", `{"lease_token":"t","code":"unsupported_media","message":"no audio","retryable":true}`)
 	if rec.Code != 200 || hs.api.fail.Code != "unsupported_media" || !hs.api.fail.Retryable || !strings.Contains(rec.Body.String(), `"status":"queued"`) {
 		t.Fatalf("fail %d %+v %s", rec.Code, hs.api.fail, rec.Body)
+	}
+	rec = hs.worker(bearer, "POST", "/internal/v1/jobs/"+jid+"/revision", `{"lease_token":"rt"}`)
+	if rec.Code != 200 || hs.api.id != jid || hs.api.token != "rt" || !strings.Contains(rec.Body.String(), `"score":{"s":1}`) {
+		t.Fatalf("revision %d %s", rec.Code, rec.Body)
 	}
 	rec = hs.worker(bearer, "POST", "/internal/v1/assets/sign", `{"job_id":"`+jid+`","lease_token":"t","key":"k","operation":"PUT","content_type":"audio/wav","size":9}`)
 	if rec.Code != 200 || hs.api.sign.JobID != jid || hs.api.sign.Size != 9 || hs.api.sign.ContentType != "audio/wav" || !strings.Contains(rec.Body.String(), `"url"`) {

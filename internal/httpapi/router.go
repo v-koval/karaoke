@@ -6,6 +6,7 @@ import (
 
 	"karaoke/internal/auth"
 	"karaoke/internal/jobs"
+	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
 )
@@ -25,6 +26,9 @@ type Dependencies struct {
 	// Revisions, when set together with Auth, mounts the staff revision
 	// routes (/v1/productions/{id}/revisions and /v1/revisions/...).
 	Revisions revisions.API
+	// Packages, when set together with Auth, mounts SoundFont (admin
+	// management, staff listing), preview, render and package routes.
+	Packages packages.API
 }
 
 func NewRouter(deps Dependencies) http.Handler {
@@ -46,7 +50,10 @@ func NewRouter(deps Dependencies) http.Handler {
 	if deps.Revisions != nil {
 		revisions.NewHandler(deps.Revisions).Register(mux)
 	}
+	if deps.Packages != nil {
+		packages.NewHandler(deps.Packages).Register(mux)
+	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
-	// for admin-only routes such as soundfont management.
+	// for admin-only routes.
 	return deps.Auth.Middleware(mux)
 }

@@ -35,8 +35,9 @@ var jobKinds = map[string]bool{"ingest": true, "separate": true, "transcribe_lyr
 const DefaultMaxDurationMS = 1_200_000
 
 // Pipeline kinds run automatically after source upload and drive the
-// production status. Render kinds are recognized here; their publication
-// behaviour belongs to the render task.
+// production status. Render kinds never change it, except render_package,
+// which moves a production between rendering, needs_editing and published
+// (see restoreRenderStatus); previews never touch the production.
 var pipelineKinds = map[string]bool{"ingest": true, "separate": true, "transcribe_lyrics": true, "transcribe_score": true}
 
 // nextStage is the automatic transition on completion. transcribe_score has
@@ -135,6 +136,57 @@ type SignInput struct {
 	Size        int64  `json:"size"`
 }
 
+// RevisionSnapshot is the exact immutable revision of a render job, served to
+// the worker holding its lease (POST /internal/v1/jobs/{id}/revision).
+type RevisionSnapshot struct {
+	ID           string          `json:"id"`
+	ProductionID string          `json:"production_id"`
+	Number       int64           `json:"number"`
+	Version      int64           `json:"version"`
+	Score        json.RawMessage `json:"score"`
+	Lyrics       json.RawMessage `json:"lyrics"`
+	Visualizer   json.RawMessage `json:"visualizer"`
+	Settings     json.RawMessage `json:"settings"`
+}
+
+// PackageJob is the leased render_package job a verifier checks.
+type PackageJob struct {
+	ID           string
+	ProductionID string
+	RevisionID   string
+	InputHash    string
+	Input        json.RawMessage
+}
+
+// PackageFile is one verified package object.
+type PackageFile struct {
+	Path       string
+	MIME       string
+	StorageKey string
+	SizeBytes  int64
+	SHA256     string
+}
+
+// PackagePublication is a fully verified package ready to be published in the
+// completion transaction. Manifest is the canonical manifest JSON.
+type PackagePublication struct {
+	PackageID   string
+	RevisionID  string
+	ConfigHash  string
+	SoundFontID string
+	DurationMS  int64
+	RequestedBy string
+	Manifest    json.RawMessage
+	ManifestKey PackageFile
+	Files       []PackageFile
+}
+
+// PackageVerifier re-verifies a render_package output against storage (every
+// object's size and SHA-256, the manifest contract and the job input) before
+// anything is published. A violation is an *Error (422 invalid_output); other
+// errors (storage unavailable) are 500s the worker retries.
+type PackageVerifier func(ctx context.Context, job PackageJob, output json.RawMessage) (*PackagePublication, error)
+
 // API is what the HTTP handler needs; *Service implements it.
 type API interface {
 	List(ctx context.Context, actor auth.User, productionID string) ([]Job, error)
@@ -146,6 +198,7 @@ type API interface {
 	Complete(ctx context.Context, id string, in CompleteInput) error
 	Fail(ctx context.Context, id string, in FailInput) (Job, error)
 	Sign(ctx context.Context, in SignInput) (storage.PresignedRequest, error)
+	Revision(ctx context.Context, id, leaseToken string) (RevisionSnapshot, error)
 }
 
 // Kind classifies service errors for HTTP mapping.

@@ -188,7 +188,7 @@ def load_config(env: Mapping[str, str] = os.environ) -> ClientConfig:
 
 
 def default_handlers(env: Mapping[str, str] = os.environ) -> dict[str, Handler]:
-    """Stage handlers: CPU ingest, separation, lyrics and score. Render kinds stay unclaimed."""
+    """Stage handlers: CPU ingest, separation, lyrics, score, previews and package rendering."""
     from .pipeline import Settings, make_handlers
 
     return make_handlers(Settings.from_env(env))

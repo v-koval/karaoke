@@ -4,9 +4,12 @@ package config
 import (
 	"fmt"
 	"os"
+	"regexp"
 	"strconv"
 	"time"
 )
+
+var rendererVersionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
 type Config struct {
 	DatabaseURL      string
@@ -21,6 +24,11 @@ type Config struct {
 	MaxSourceBytes   int64
 	MaxDurationMS    int64
 	ListenAddress    string
+	// MaxSoundFontBytes caps SoundFont uploads (MAX_SOUNDFONT_BYTES, default 2 GiB).
+	MaxSoundFontBytes int64
+	// RendererVersion is part of every render configuration hash
+	// (RENDERER_VERSION, default karaoke-render-1); change it to re-render.
+	RendererVersion string
 }
 
 func required(name string) (string, error) {
@@ -95,6 +103,13 @@ func Load() (Config, error) {
 	}
 	if c.MaxDurationMS, err = positiveInt("MAX_DURATION_MS", 1200000); err != nil {
 		return Config{}, err
+	}
+	if c.MaxSoundFontBytes, err = positiveInt("MAX_SOUNDFONT_BYTES", 2147483648); err != nil {
+		return Config{}, err
+	}
+	c.RendererVersion = withDefault("RENDERER_VERSION", "karaoke-render-1")
+	if !rendererVersionRe.MatchString(c.RendererVersion) {
+		return Config{}, fmt.Errorf("RENDERER_VERSION must be 1-64 letters, digits, dots, underscores or hyphens")
 	}
 	return c, nil
 }

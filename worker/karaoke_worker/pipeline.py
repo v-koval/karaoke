@@ -1,5 +1,8 @@
 """Stage orchestration for the CPU pipeline: ingest, separate, lyrics and score.
 
+The render kinds (``render_preview``, ``render_package``) are registered here
+too; their stages live in :mod:`karaoke_worker.render`.
+
 Each job runs in its own temporary workspace (removed even on failure):
 
 * ``ingest`` downloads the immutable source through a signed GET, checks its
@@ -50,7 +53,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import lyrics
+from . import lyrics, render
 from .adapters import basic_pitch, demucs, ffmpeg, rhythm, whisper
 from .adapters.base import StageError
 from .api_client import StorageError
@@ -86,6 +89,7 @@ class Settings:
     whisper_cpu_threads: int = max(1, min(8, os.cpu_count() or 1))
     whisper_timeout: float = 3600.0
     basic_pitch_timeout: float = 1800.0
+    fluidsynth_timeout: float = 1800.0
     other_program: int = 0  # GM program of the "Other" score track
     workspace_root: Path | None = None  # None: the system temporary directory
 
@@ -127,6 +131,7 @@ class Settings:
             whisper_cpu_threads=positive("KARAOKE_WHISPER_CPU_THREADS", cls.whisper_cpu_threads, int),
             whisper_timeout=positive("KARAOKE_WHISPER_TIMEOUT_S", cls.whisper_timeout, float),
             basic_pitch_timeout=positive("KARAOKE_BASIC_PITCH_TIMEOUT_S", cls.basic_pitch_timeout, float),
+            fluidsynth_timeout=positive("KARAOKE_FLUIDSYNTH_TIMEOUT_S", cls.fluidsynth_timeout, float),
             other_program=int(other_program),
             workspace_root=Path(root) if root else None,
         )
@@ -493,4 +498,7 @@ def make_handlers(settings: Settings, transcriber: Any = None) -> dict[str, Hand
         "transcribe_lyrics": partial(_run, "transcribe_lyrics", partial(_transcribe_lyrics, transcriber), settings,
                                      expect=_lyrics_expect),
         "transcribe_score": partial(_run, "transcribe_score", _transcribe_score, settings, expect=_score_expect),
+        # Render stages always recompute (no stage.json reuse): see karaoke_worker.render.
+        "render_preview": partial(render._run, render.render_preview, settings),
+        "render_package": partial(render._run, render.render_package, settings),
     }

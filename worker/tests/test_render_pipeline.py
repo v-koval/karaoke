@@ -1,0 +1,316 @@
+import copy
+import hashlib
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from karaoke_worker import manifest as mf
+from karaoke_worker import pipeline
+from karaoke_worker.adapters.base import StageError
+from karaoke_worker.api_client import ApiClient, ClientConfig, Job, StorageError
+from karaoke_worker.contracts import validate_contract
+from karaoke_worker.main import JobContext
+from karaoke_worker.pipeline import Settings
+from tests.score_fixtures import sample_score
+from tests.test_fluidsynth import sf2_bytes
+
+PROD = "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f"
+JOB_ID = "7d8fd0e4-86ca-46c2-92db-1a3708b1e99d"
+REV = "8b2c7048-23ef-45aa-9767-efabf17fbf55"
+SF_ID = "4b6f6c0e-2f9a-4f3e-9d55-2a1c7e0d9b11"
+SF_BYTES = sf2_bytes()
+SF_SHA = hashlib.sha256(SF_BYTES).hexdigest()
+SF_KEY = f"soundfonts/{SF_ID}/{SF_SHA}.sf2"
+SRC_BYTES = b"fake mp4 source"
+SRC_SHA = hashlib.sha256(SRC_BYTES).hexdigest()
+SRC_KEY = f"sources/{PROD}/{SRC_SHA}"
+CONFIG = "c0" * 32
+PREVIEW_HASH = "d1" * 32
+VIS = {"schema_version": 1, "theme": "dark", "background": "#101828", "foreground": "#F4F4F5", "show_wave": True}
+LYRICS = {"schema_version": 1, "duration_ms": 4000, "language": "ru", "lines": [
+    {"id": "219f3c3b-99b0-4970-a1ed-315f1630bb6b", "text": "Привет <мир>", "start_ms": 0, "end_ms": 500, "confidence": 0.9,
+     "words": [{"text": "Привет", "start_ms": 0, "end_ms": 500, "confidence": 0.9}]}]}
+
+
+def sha(b):
+    return hashlib.sha256(b).hexdigest()
+
+
+class Api:
+    def __init__(self):
+        self.objects = {SF_KEY: SF_BYTES, SRC_KEY: SRC_BYTES}
+        self.puts, self.gets, self.checkpoints = [], [], []
+        self.revision = {"id": REV, "production_id": PROD, "score": sample_score(), "lyrics": copy.deepcopy(LYRICS),
+                         "visualizer": dict(VIS)}
+
+    def __call__(self, request):
+        if request.url.host == "api.test":
+            body = json.loads(request.content)
+            if request.url.path == "/internal/v1/assets/sign":
+                return httpx.Response(200, json={"method": body["operation"], "url": "http://minio.test/" + body["key"], "headers": {}})
+            if request.url.path == f"/internal/v1/jobs/{JOB_ID}/revision":
+                assert body == {"lease_token": "lease"}
+                return httpx.Response(200, json=self.revision)
+            if request.url.path.endswith("/checkpoint"):
+                self.checkpoints.append(body)
+                return httpx.Response(200, json={})
+            return httpx.Response(404)
+        key = request.url.path.lstrip("/")
+        if request.method == "PUT":
+            self.puts.append(key)
+            self.objects[key] = request.read()
+            return httpx.Response(200)
+        self.gets.append(key)
+        if key not in self.objects:
+            return httpx.Response(404)
+        return httpx.Response(200, content=self.objects[key])
+
+
+@pytest.fixture
+def api():
+    return Api()
+
+
+@pytest.fixture
+def client(api):
+    c = ApiClient(ClientConfig(api_base="http://api.test", worker_token="t" * 40, worker_id="w", connect_retries=0),
+                  transport=httpx.MockTransport(api), sleep=lambda s: None)
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def settings(tmp_path):
+    root = tmp_path / "ws"
+    root.mkdir()
+    return Settings(workspace_root=root)
+
+
+SOUNDFONT = {"id": SF_ID, "version": "3.1", "sha256": SF_SHA, "storage_key": SF_KEY}
+
+
+def package_job(**over):
+    inp = {"package_id": JOB_ID, "revision_id": REV, "render_config_hash": CONFIG, "renderer_version": "karaoke-render-1",
+           "source_key": SRC_KEY, "source": {"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "audio", "duration_ms": 4000},
+           "soundfont": dict(SOUNDFONT), "production": {"title": "Песня", "artist": "Артист", "language": "ru", "duration_ms": 4000},
+           "cover": None, "allow_empty_score": False, "model_versions": {"basic_pitch": "0.4.0"}}
+    inp.update(over)
+    return Job(id=JOB_ID, kind="render_package", production_id=PROD, revision_id=REV, input_hash=CONFIG, input=inp,
+               parameters={}, attempt=1, lease_token="lease")
+
+
+def preview_job(start=500, end=2500):
+    inp = {"revision_id": REV, "soundfont": dict(SOUNDFONT), "start_ms": start, "end_ms": end, "renderer_version": "karaoke-render-1"}
+    return Job(id=JOB_ID, kind="render_preview", production_id=PROD, revision_id=REV, input_hash=PREVIEW_HASH, input=inp,
+               parameters={}, attempt=1, lease_token="lease")
+
+
+class Media:
+    """Stands in for FluidSynth/FFmpeg at the module boundaries; records calls."""
+
+    def __init__(self):
+        self.renders, self.commands = [], []
+        self.source_video = {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
+                             "height": 720, "avg_frame_rate": "30/1"}
+
+    def render(self, score, soundfont, workdir, *, duration_ms, timeout, cancel_event):
+        assert Path(soundfont).read_bytes() == SF_BYTES
+        self.renders.append((copy.deepcopy(score), duration_ms))
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        out = Path(workdir) / "accompaniment.wav"
+        out.write_bytes(b"RIFF synthesized")
+        return out
+
+    def encode_audio(self, wav, flac, m4a, *, timeout, cancel_event):
+        Path(flac).write_bytes(b"fLaC synthesized")
+        Path(m4a).write_bytes(b"m4a synthesized")
+
+    def encode_aac(self, wav, m4a, *, timeout, cancel_event):
+        Path(m4a).write_bytes(b"m4a preview")
+
+    def run(self, command, timeout, cancel_event=None, **kw):
+        self.commands.append(list(command))
+        Path(command[-1]).write_bytes(b"media:" + Path(command[-1]).name.encode())
+        import subprocess
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    def probe(self, path, *, timeout, cancel_event):
+        name = Path(path).name
+        ms = self.renders[-1][1] if self.renders else 4000
+        dur = f"{ms / 1000:.3f}"
+        if name == "final.mp4":
+            return {"streams": [dict(self.source_video, duration=dur), {"codec_type": "audio", "codec_name": "aac", "duration": dur}], "format": {}}
+        if name.endswith(".flac"):
+            return {"streams": [{"codec_type": "audio", "codec_name": "flac", "duration": dur}], "format": {}}
+        if name.endswith(".m4a"):
+            return {"streams": [{"codec_type": "audio", "codec_name": "aac", "duration": dur}], "format": {}}
+        return {"streams": [self.source_video, {"codec_type": "audio", "codec_name": "mp3"}], "format": {}}
+
+
+@pytest.fixture
+def media(monkeypatch):
+    m = Media()
+    monkeypatch.setattr("karaoke_worker.package.render_accompaniment", m.render)
+    monkeypatch.setattr("karaoke_worker.package.encode_audio", m.encode_audio)
+    monkeypatch.setattr("karaoke_worker.package.encode_aac", m.encode_aac)
+    monkeypatch.setattr("karaoke_worker.render.run_bounded", m.run)
+    monkeypatch.setattr("karaoke_worker.adapters.ffmpeg.probe", m.probe)
+    monkeypatch.setattr("karaoke_worker.adapters.fluidsynth.version", lambda *a, **k: "2.3.1")
+    monkeypatch.setattr("karaoke_worker.adapters.video.ffmpeg_version", lambda *a, **k: "6.1.1")
+    return m
+
+
+def run(kind, job, client, settings):
+    handler = pipeline.make_handlers(settings, transcriber=object())[kind]
+    ctx = JobContext(job=job, client=client)
+    return handler(ctx)
+
+
+PREFIX = f"packages/{PROD}/{JOB_ID}/"
+
+
+def test_render_package_uploads_nine_files_then_manifest_last(api, client, settings, media):
+    result = run("render_package", package_job(), client, settings)
+    assert api.puts[-1] == PREFIX + "manifest.json"
+    assert sorted(api.puts[:-1]) == sorted(PREFIX + p for p in mf.PACKAGE_FILES)
+    manifest = json.loads(api.objects[PREFIX + "manifest.json"].decode("utf-8"))
+    validate_contract("manifest", manifest)
+    assert manifest["package_id"] == JOB_ID and manifest["revision_id"] == REV
+    assert (manifest["title"], manifest["artist"], manifest["language"], manifest["duration_ms"]) == ("Песня", "Артист", "ru", 4000)
+    assert manifest["soundfont"] == {"id": SF_ID, "version": "3.1", "sha256": SF_SHA}
+    rv = manifest["renderer_versions"]
+    assert rv["fluidsynth"] == "2.3.1" and rv["ffmpeg"] == "6.1.1" and rv["worker_format"] == "1"
+    assert rv["renderer"] == "karaoke-render-1" and rv["model_basic_pitch"] == "0.4.0"
+    for f in manifest["files"]:
+        data = api.objects[PREFIX + f["path"]]
+        assert (f["size_bytes"], f["sha256"]) == (len(data), sha(data))
+    assert json.loads(api.objects[PREFIX + "lyrics/words.json"].decode("utf-8")) == LYRICS
+    assert json.loads(api.objects[PREFIX + "visualizer.json"]) == VIS
+    vtt = api.objects[PREFIX + "lyrics/cues.vtt"].decode("utf-8")
+    assert vtt.startswith("WEBVTT") and "Привет &lt;мир&gt;" in vtt
+    out = result.output
+    assert out["package_id"] == JOB_ID and out["render_config_hash"] == CONFIG and out["duration_ms"] == 4000
+    assert out["manifest"]["storage_key"] == PREFIX + "manifest.json"
+    assert out["manifest"]["sha256"] == sha(api.objects[PREFIX + "manifest.json"])
+    assert result.assets == []  # the API records package assets itself after verifying them
+    # audio source: the source is never downloaded; the visualizer maps only the synthesized audio
+    assert SRC_KEY not in api.gets
+    vis_cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
+    assert "showwaves" in " ".join(vis_cmd)
+    assert [vis_cmd[i + 1] for i, a in enumerate(vis_cmd) if a == "-map"] == ["[v]", "2:a:0"]
+    # the full, exact revision score was rendered at the production duration
+    assert media.renders == [(sample_score(), 4000)]
+
+
+def test_video_source_copies_compatible_video_with_new_audio_only(api, client, settings, media):
+    job = package_job(source={"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000})
+    run("render_package", job, client, settings)
+    assert SRC_KEY in api.gets
+    cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"] == ["0:v:0", "1:a:0"]
+    assert cmd[cmd.index("-c:v") + 1] == "copy"
+
+
+def test_video_source_incompatible_codec_is_transcoded(api, client, settings, media, monkeypatch):
+    media.source_video = dict(media.source_video, codec_name="hevc")
+    job = package_job(source={"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000})
+    # The probe of the final file reports the same stream; make it compatible for the output check.
+    original_probe = media.probe
+
+    def probe(path, **kw):
+        body = original_probe(path, **kw)
+        if Path(path).name == "final.mp4":
+            body["streams"][0]["codec_name"] = "h264"
+        return body
+    monkeypatch.setattr("karaoke_worker.adapters.ffmpeg.probe", probe)
+    run("render_package", job, client, settings)
+    cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
+    assert cmd[cmd.index("-c:v") + 1] == "libx264"
+
+
+def test_corrupt_source_fails_integrity(api, client, settings, media):
+    api.objects[SRC_KEY] = b"tampered"
+    job = package_job(source={"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000})
+    with pytest.raises(StageError) as err:
+        run("render_package", job, client, settings)
+    assert err.value.code == "input_integrity"
+
+
+def test_zero_audible_notes_needs_explicit_allow(api, client, settings, media):
+    for t in api.revision["score"]["tracks"]:
+        t["notes"] = []
+    with pytest.raises(StageError) as err:
+        run("render_package", package_job(), client, settings)
+    assert err.value.code == "empty_score" and not err.value.retryable
+    assert api.puts == []
+    run("render_package", package_job(allow_empty_score=True), client, settings)
+    assert api.puts[-1] == PREFIX + "manifest.json"
+
+
+def test_soundfont_hash_mismatch_is_not_retryable(api, client, settings, media):
+    api.objects[SF_KEY] = b"RIFF other bytes"
+    with pytest.raises(StageError) as err:
+        run("render_package", package_job(), client, settings)
+    assert err.value.code == "input_integrity" and not err.value.retryable
+    assert api.puts == []
+
+
+def test_missing_soundfont_object_is_not_retryable(api, client, settings, media):
+    del api.objects[SF_KEY]
+    with pytest.raises(StorageError) as err:
+        run("render_preview", preview_job(), client, settings)
+    assert err.value.code == "storage_not_found" and not err.value.retryable
+
+
+def test_revision_must_be_the_jobs_exact_revision(api, client, settings, media):
+    api.revision["id"] = "9b2c7048-23ef-45aa-9767-efabf17fbf55"
+    with pytest.raises(StageError) as err:
+        run("render_package", package_job(), client, settings)
+    assert err.value.code == "invalid_input"
+
+
+def test_score_duration_must_match_production(api, client, settings, media):
+    job = package_job(production={"title": "T", "artist": "", "language": "ru", "duration_ms": 5000})
+    with pytest.raises(StageError) as err:
+        run("render_package", job, client, settings)
+    assert err.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize("field", ["package_id", "render_config_hash"])
+def test_package_input_must_match_job(api, client, settings, media, field):
+    with pytest.raises(StageError) as err:
+        run("render_package", package_job(**{field: "x"}), client, settings)
+    assert err.value.code == "invalid_input"
+
+
+def test_render_preview_clips_range_and_uploads_working_preview(api, client, settings, media):
+    saved = copy.deepcopy(api.revision["score"])
+    result = run("render_preview", preview_job(500, 2500), client, settings)
+    key = f"productions/{PROD}/working/render_preview/{PREVIEW_HASH}/preview.m4a"
+    assert api.puts == [key]
+    rendered, duration = media.renders[0]
+    assert duration == 2000 and rendered["duration_ms"] == 2000
+    assert rendered["tempos"] == [{"time_ms": 0, "bpm": 120.0}, {"time_ms": 1500, "bpm": 60.0}]
+    assert api.revision["score"] == saved
+    out = result.output
+    assert out["preview"]["storage_key"] == key and out["preview"]["kind"] == "preview" and out["preview"]["mime"] == "audio/mp4"
+    assert (out["start_ms"], out["end_ms"], out["duration_ms"], out["revision_id"]) == (500, 2500, 2000, REV)
+    assert out["soundfont"] == {"id": SF_ID, "version": "3.1", "sha256": SF_SHA}
+    assert out["renderer_versions"]["fluidsynth"] == "2.3.1"
+    assert result.assets == [out["preview"]]
+
+
+@pytest.mark.parametrize("start,end", [(0, 30_001), (3000, 2000), (0, 4001)])
+def test_render_preview_rejects_bad_ranges(api, client, settings, media, start, end):
+    with pytest.raises(StageError) as err:
+        run("render_preview", preview_job(start, end), client, settings)
+    assert err.value.code == "invalid_input"
+
+
+def test_fluidsynth_timeout_setting():
+    assert Settings().fluidsynth_timeout == 1800.0
+    assert Settings.from_env({"KARAOKE_FLUIDSYNTH_TIMEOUT_S": "60"}).fluidsynth_timeout == 60.0
+    with pytest.raises(SystemExit):
+        Settings.from_env({"KARAOKE_FLUIDSYNTH_TIMEOUT_S": "0"})

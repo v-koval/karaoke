@@ -387,3 +387,56 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 	}
 	return nil
 }
+
+func (s *S3) get(ctx context.Context, key, ifMatch, rng string) (*s3.GetObjectOutput, error) {
+	if err := ValidateKey(key); err != nil {
+		return nil, err
+	}
+	in := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}
+	if ifMatch != "" {
+		in.IfMatch = aws.String(ifMatch)
+	}
+	if rng != "" {
+		in.Range = aws.String(rng)
+	}
+	out, err := s.client.GetObject(ctx, in)
+	if err != nil {
+		if isPreconditionFailed(err) {
+			return nil, ErrPreconditionFailed
+		}
+		if isNotFound(err) {
+			return nil, ErrNotFound
+		}
+		return nil, fmt.Errorf("storage: get: %w", err)
+	}
+	return out, nil
+}
+
+// ReadRange reads at most length bytes starting at offset (fewer at the end
+// of the object) through the internal client. A non-empty ifMatch makes the
+// read conditional on that ETag. length is capped at 1 MiB.
+func (s *S3) ReadRange(ctx context.Context, key, ifMatch string, offset, length int64) ([]byte, error) {
+	if offset < 0 || length <= 0 || length > 1<<20 {
+		return nil, errors.New("storage: invalid range")
+	}
+	out, err := s.get(ctx, key, ifMatch, fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+	if err != nil {
+		return nil, err
+	}
+	defer out.Body.Close()
+	b, err := io.ReadAll(io.LimitReader(out.Body, length))
+	if err != nil {
+		return nil, fmt.Errorf("storage: read range: %w", err)
+	}
+	return b, nil
+}
+
+// Open streams a whole object through the internal client; the caller closes
+// the body. A non-empty ifMatch makes the read conditional on that ETag.
+func (s *S3) Open(ctx context.Context, key, ifMatch string) (io.ReadCloser, error) {
+	out, err := s.get(ctx, key, ifMatch, "")
+	if err != nil {
+		return nil, err
+	}
+	return out.Body, nil
+}

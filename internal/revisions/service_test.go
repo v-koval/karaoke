@@ -483,9 +483,14 @@ func TestEditingPublishedRevisionLeavesPublicationIntact(t *testing.T) {
 	e.scan(t, `INSERT INTO assets (production_id, revision_id, kind, storage_key, mime, size_bytes, sha256)
 VALUES ($1::uuid, $2::uuid, 'manifest', $3, 'application/json', 10, $4) RETURNING id::text`,
 		[]any{p.ID, p.Initial, "productions/" + p.ID + "/packages/1/manifest.json", strings.Repeat("ab", 32)}, &assetID)
-	e.scan(t, `INSERT INTO packages (production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by)
-VALUES ($1::uuid, $2::uuid, 1, $3, $4::uuid, $5::uuid) RETURNING id::text`,
-		[]any{p.ID, p.Initial, strings.Repeat("cd", 32), assetID, owner.ID}, &pkgID)
+	var sfID string
+	e.scan(t, `INSERT INTO soundfonts (name, version, license_text, storage_key, sha256, size_bytes, created_by)
+VALUES ('Font', '1', 'MIT', $1, $2, 100, $3::uuid) RETURNING id::text`,
+		[]any{"soundfonts/" + p.ID + "/font.sf2", strings.Repeat("ef", 31) + p.ID[:2], owner.ID}, &sfID)
+	e.scan(t, `INSERT INTO packages (production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by,
+  soundfont_id, duration_ms, manifest)
+VALUES ($1::uuid, $2::uuid, 1, $3, $4::uuid, $5::uuid, $6::uuid, 2000, '{"format_version":1}') RETURNING id::text`,
+		[]any{p.ID, p.Initial, strings.Repeat("cd", 32), assetID, owner.ID, sfID}, &pkgID)
 	e.exec(t, `UPDATE productions SET status = 'published', published_revision_id = $2::uuid WHERE id = $1::uuid`, p.ID, p.Initial)
 	before := e.snapshot(t, p.Initial)
 	var pkgBefore string

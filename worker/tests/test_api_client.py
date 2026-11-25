@@ -421,3 +421,19 @@ def test_storage_transport_errors_stay_retryable(tmp_path):
     assert "supersecret" not in str(info.value)
     assert classify_error(info.value).retryable is True
     assert not (tmp_path / "x.part").exists()
+
+
+def test_revision_posts_lease_token_and_returns_documents():
+    rec = Recorder(httpx.Response(200, json={"id": "r", "score": {}, "lyrics": {}, "visualizer": {}}))
+    client = ApiClient(config(), transport=httpx.MockTransport(rec))
+    job = Job.from_claim(dict(CLAIM_BODY, kind="render_package"))
+    assert client.revision(job)["id"] == "r"
+    req = rec.requests[0]
+    assert req.url.path == f"/internal/v1/jobs/{JOB_ID}/revision" and json.loads(req.content) == {"lease_token": LEASE}
+
+
+def test_revision_lease_lost():
+    rec = Recorder(httpx.Response(409, json={"code": "lease_lost", "message": "gone"}))
+    client = ApiClient(config(), transport=httpx.MockTransport(rec))
+    with pytest.raises(LeaseLost):
+        client.revision(Job.from_claim(CLAIM_BODY))

@@ -103,7 +103,7 @@ func newEnv(t *testing.T) *env {
 	t.Cleanup(func() {
 		// Every test leaves an empty queue for the next one.
 		for _, q := range []string{
-			`DELETE FROM assets`, `DELETE FROM jobs`, `UPDATE productions SET current_revision_id = NULL`, `DELETE FROM revisions`,
+			`DELETE FROM assets`, `DELETE FROM jobs`, `UPDATE productions SET current_revision_id = NULL, published_revision_id = NULL`, `DELETE FROM revisions`,
 			`UPDATE productions SET source_id = NULL`, `DELETE FROM sources`, `DELETE FROM source_uploads`,
 			`DELETE FROM deletion_tasks`, `DELETE FROM productions`, `DELETE FROM users`,
 		} {
@@ -847,7 +847,7 @@ func TestRenderCompletionDoesNotTouchProduction(t *testing.T) {
 	e.exec(t, `UPDATE productions SET status='needs_editing' WHERE id=$1::uuid`, p.ID)
 	id := e.enqueue(t, p, "render_preview")
 	c := e.claim(t)
-	if err := e.svc.Complete(context.Background(), id, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{"preview_key":"k"}`)}); err != nil {
+	if err := e.svc.Complete(context.Background(), id, CompleteInput{LeaseToken: c.LeaseToken, Output: previewOutput(p, c.InputHash)}); err != nil {
 		t.Fatal(err)
 	}
 	if st, _ := e.productionStatus(t, p.ID); st != "needs_editing" {

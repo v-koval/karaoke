@@ -46,6 +46,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /internal/v1/jobs/{id}/checkpoint", h.worker(h.checkpoint))
 	mux.Handle("POST /internal/v1/jobs/{id}/complete", h.worker(h.complete))
 	mux.Handle("POST /internal/v1/jobs/{id}/fail", h.worker(h.fail))
+	mux.Handle("POST /internal/v1/jobs/{id}/revision", h.worker(h.revision))
 	mux.Handle("POST /internal/v1/assets/sign", h.worker(h.sign))
 }
 
@@ -229,4 +230,19 @@ func (h *Handler) sign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, req)
+}
+
+func (h *Handler) revision(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		LeaseToken string `json:"lease_token"`
+	}
+	if !decode(w, r, maxStaffBody, &in) {
+		return
+	}
+	rev, err := h.api.Revision(r.Context(), r.PathValue("id"), in.LeaseToken)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rev)
 }

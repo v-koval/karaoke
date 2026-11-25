@@ -326,7 +326,9 @@ RETURNING id::text, storage_key`, u.Key, a.RequestedBy).Scan(&task.ID, &task.Key
 // DetachSource, in one transaction: refuses when packages exist; cancels every
 // queued/leased job of the production and clears its lease fields (so a stale
 // worker lease can never validate); marks the source deleted; clears
-// source_id and returns an ingest-stage status to uploaded; and records a
+// source_id and returns an ingest-stage status to uploaded (a rendering
+// production, whose render jobs were just cancelled and which has no
+// packages, to needs_editing); and records a
 // durable deletion task. The object is deleted only after commit. It reports
 // whether a source was detached.
 func (r *Repository) DetachSource(ctx context.Context, productionID, requestedBy string) (bool, error) {
@@ -365,7 +367,8 @@ WHERE production_id = $1::uuid AND status IN ('queued','leased')`, productionID)
 	}
 	if _, err := tx.Exec(ctx, `
 UPDATE productions SET source_id = NULL, updated_at = now(),
-  status = CASE WHEN status IN ('processing','failed') THEN 'uploaded'::production_status ELSE status END
+  status = CASE WHEN status IN ('processing','failed') THEN 'uploaded'::production_status
+                WHEN status = 'rendering' THEN 'needs_editing'::production_status ELSE status END
 WHERE id = $1::uuid`, productionID); err != nil {
 		return false, err
 	}

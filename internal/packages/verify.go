@@ -1,0 +1,249 @@
+package packages
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"karaoke/internal/contracts"
+	"karaoke/internal/jobs"
+	"karaoke/internal/storage"
+)
+
+// PackageFiles are the nine non-manifest package files, in manifest order,
+// with their MIME types. The manifest lists exactly these.
+var PackageFiles = []struct{ Path, MIME string }{
+	{"cover.jpg", "image/jpeg"},
+	{"audio/accompaniment.flac", "audio/flac"},
+	{"audio/accompaniment.m4a", "audio/mp4"},
+	{"video/final.mp4", "video/mp4"},
+	{"score/score.mid", "audio/midi"},
+	{"score/score.musicxml", "application/vnd.recordare.musicxml+xml"},
+	{"lyrics/cues.vtt", "text/vtt"},
+	{"lyrics/words.json", "application/json"},
+	{"visualizer.json", "application/json"},
+}
+
+// ManifestName is the package manifest's path; it is not listed in itself.
+const ManifestName = "manifest.json"
+
+// MaxManifestBytes caps the manifest read during verification.
+const MaxManifestBytes = 1 << 20
+
+var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+func packageMIME(path string) (string, bool) {
+	for _, f := range PackageFiles {
+		if f.Path == path {
+			return f.MIME, true
+		}
+	}
+	return "", false
+}
+
+// safePath reports whether p is a relative path of non-empty segments without
+// ".", "..", backslashes or control characters.
+func safePath(p string) bool {
+	if p == "" || len(p) > 255 || strings.ContainsAny(p, `\`) {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+		for _, r := range seg {
+			if r < 0x20 || r == 0x7f {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// VerifierStore is the storage the verifier reads through (internal client).
+type VerifierStore interface {
+	ReadSmall(ctx context.Context, key string, max int64) ([]byte, error)
+	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
+	StreamSHA256(ctx context.Context, key, ifMatch string) (storage.Digest, error)
+}
+
+// Verifier implements jobs.PackageVerifier: it trusts nothing the worker
+// reports and re-reads every object from storage.
+type Verifier struct {
+	store VerifierStore
+	v     *contracts.Validator
+}
+
+func NewVerifier(store VerifierStore, v *contracts.Validator) *Verifier {
+	if v == nil {
+		v = contracts.Default()
+	}
+	return &Verifier{store: store, v: v}
+}
+
+func badOutput(format string, args ...any) error {
+	return &jobs.Error{Kind: jobs.KindInvalid, Code: "invalid_output", Message: fmt.Sprintf(format, args...)}
+}
+
+type packageOutput struct {
+	PackageID        string            `json:"package_id"`
+	RevisionID       string            `json:"revision_id"`
+	RenderConfigHash string            `json:"render_config_hash"`
+	Manifest         *jobs.AssetInput  `json:"manifest"`
+	RendererVersions map[string]string `json:"renderer_versions"`
+}
+
+type renderInput struct {
+	PackageID        string `json:"package_id"`
+	RevisionID       string `json:"revision_id"`
+	RenderConfigHash string `json:"render_config_hash"`
+	RequestedBy      string `json:"requested_by"`
+	SoundFont        struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+		SHA256  string `json:"sha256"`
+	} `json:"soundfont"`
+	Production struct {
+		Title      string `json:"title"`
+		Artist     string `json:"artist"`
+		Language   string `json:"language"`
+		DurationMS int64  `json:"duration_ms"`
+	} `json:"production"`
+}
+
+type manifestDoc struct {
+	PackageID  string `json:"package_id"`
+	RevisionID string `json:"revision_id"`
+	Title      string `json:"title"`
+	Artist     string `json:"artist"`
+	Language   string `json:"language"`
+	DurationMS int64  `json:"duration_ms"`
+	SoundFont  struct {
+		ID      string `json:"id"`
+		Version string `json:"version"`
+		SHA256  string `json:"sha256"`
+	} `json:"soundfont"`
+	Files []struct {
+		Path      string `json:"path"`
+		MIME      string `json:"mime"`
+		SizeBytes int64  `json:"size_bytes"`
+		SHA256    string `json:"sha256"`
+	} `json:"files"`
+}
+
+// Verify checks a render_package output of job against storage and the job
+// input, in this order: output identity (package = job, revision, config hash,
+// manifest key under the job's package prefix); the manifest object (size and
+// SHA-256 as reported, the manifest contract, identity, metadata and SoundFont
+// equal to the job input, exactly the nine package files with their MIME
+// types and safe relative paths); then every file object (HEAD size and
+// content type, streamed SHA-256 conditional on the HEAD ETag). Only then is a
+// publication returned.
+func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.RawMessage) (*jobs.PackagePublication, error) {
+	var out packageOutput
+	if err := json.Unmarshal(output, &out); err != nil || out.Manifest == nil {
+		return nil, badOutput("render_package output needs package_id, revision_id, render_config_hash and manifest")
+	}
+	var in renderInput
+	if err := json.Unmarshal(job.Input, &in); err != nil {
+		return nil, badOutput("render_package input is malformed")
+	}
+	prefix := jobs.PackagePrefix(job.ProductionID, job.ID)
+	if out.PackageID != job.ID || in.PackageID != job.ID || out.RevisionID != job.RevisionID || in.RevisionID != job.RevisionID ||
+		out.RenderConfigHash != job.InputHash || in.RenderConfigHash != job.InputHash {
+		return nil, badOutput("render_package output does not match the job's package, revision and render configuration")
+	}
+	m := *out.Manifest
+	if m.StorageKey != prefix+ManifestName || m.SizeBytes <= 0 || m.SizeBytes > MaxManifestBytes || !hex64.MatchString(m.SHA256) {
+		return nil, badOutput("the manifest artifact must be %s%s", prefix, ManifestName)
+	}
+	raw, err := v.store.ReadSmall(ctx, m.StorageKey, MaxManifestBytes)
+	switch {
+	case errors.Is(err, storage.ErrNotFound):
+		return nil, badOutput("the manifest object does not exist")
+	case errors.Is(err, storage.ErrTooLarge):
+		return nil, badOutput("the manifest is too large")
+	case err != nil:
+		return nil, fmt.Errorf("packages: read manifest: %w", err)
+	}
+	sum := sha256.Sum256(raw)
+	if int64(len(raw)) != m.SizeBytes || hex.EncodeToString(sum[:]) != m.SHA256 {
+		return nil, badOutput("the manifest does not match its recorded size and SHA-256")
+	}
+	canonical, err := v.v.Validate("manifest", raw)
+	if err != nil {
+		var ve *contracts.ValidationError
+		if errors.As(err, &ve) {
+			return nil, &jobs.Error{Kind: jobs.KindInvalid, Code: "invalid_output", Message: "The package manifest violates its contract", Fields: ve.Fields}
+		}
+		return nil, err
+	}
+	var doc manifestDoc
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &doc); err != nil {
+		return nil, badOutput("the manifest is malformed")
+	}
+	if doc.PackageID != job.ID || doc.RevisionID != job.RevisionID {
+		return nil, badOutput("the manifest names another package or revision")
+	}
+	if doc.Title != in.Production.Title || doc.Artist != in.Production.Artist || doc.Language != in.Production.Language ||
+		doc.DurationMS != in.Production.DurationMS || in.Production.DurationMS <= 0 {
+		return nil, badOutput("the manifest metadata does not match the render request")
+	}
+	if doc.SoundFont.ID != in.SoundFont.ID || doc.SoundFont.Version != in.SoundFont.Version || doc.SoundFont.SHA256 != in.SoundFont.SHA256 {
+		return nil, badOutput("the manifest SoundFont does not match the render request")
+	}
+	if len(doc.Files) != len(PackageFiles) {
+		return nil, badOutput("the manifest must list exactly the nine package files")
+	}
+	seen := map[string]bool{}
+	files := make([]jobs.PackageFile, 0, len(doc.Files))
+	for _, f := range doc.Files {
+		mime, ok := packageMIME(f.Path)
+		if !ok || seen[f.Path] || !safePath(f.Path) || f.MIME != mime {
+			return nil, badOutput("the manifest must list exactly the nine package files with their MIME types")
+		}
+		seen[f.Path] = true
+		files = append(files, jobs.PackageFile{Path: f.Path, MIME: f.MIME, StorageKey: prefix + f.Path, SizeBytes: f.SizeBytes, SHA256: f.SHA256})
+	}
+	for _, f := range files {
+		if err := v.verifyObject(ctx, f); err != nil {
+			return nil, err
+		}
+	}
+	return &jobs.PackagePublication{
+		PackageID: job.ID, RevisionID: job.RevisionID, ConfigHash: job.InputHash, SoundFontID: in.SoundFont.ID,
+		DurationMS: doc.DurationMS, RequestedBy: in.RequestedBy, Manifest: canonical,
+		ManifestKey: jobs.PackageFile{Path: ManifestName, MIME: "application/json", StorageKey: m.StorageKey, SizeBytes: m.SizeBytes, SHA256: m.SHA256},
+		Files:       files,
+	}, nil
+}
+
+func (v *Verifier) verifyObject(ctx context.Context, f jobs.PackageFile) error {
+	info, err := v.store.Head(ctx, f.StorageKey)
+	if errors.Is(err, storage.ErrNotFound) {
+		return badOutput("package file %s does not exist", f.Path)
+	}
+	if err != nil {
+		return fmt.Errorf("packages: head %s: %w", f.Path, err)
+	}
+	if info.Size != f.SizeBytes || info.ContentType != f.MIME {
+		return badOutput("package file %s does not match its recorded size and MIME type", f.Path)
+	}
+	d, err := v.store.StreamSHA256(ctx, f.StorageKey, info.ETag)
+	switch {
+	case errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrPreconditionFailed):
+		return badOutput("package file %s changed during verification", f.Path)
+	case err != nil:
+		return fmt.Errorf("packages: hash %s: %w", f.Path, err)
+	}
+	if d.Size != f.SizeBytes || d.SHA256 != f.SHA256 {
+		return badOutput("package file %s does not match its recorded SHA-256", f.Path)
+	}
+	return nil
+}

@@ -324,11 +324,10 @@ def test_separate_model_parameter_is_used(client, settings, ingested, fake_separ
 # ---- registration ----
 
 
-def test_default_handlers_register_pipeline_stages_but_not_render():
-    kinds = ["ingest", "separate", "transcribe_lyrics", "transcribe_score"]
+def test_default_handlers_register_pipeline_and_render_stages():
+    kinds = ["ingest", "render_package", "render_preview", "separate", "transcribe_lyrics", "transcribe_score"]
     assert sorted(default_handlers()) == kinds
     assert Dispatcher(None, default_handlers()).supported_kinds == kinds
-    assert "render_preview" not in default_handlers() and "render_package" not in default_handlers()
 
 
 def test_settings_from_env():

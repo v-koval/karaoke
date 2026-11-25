@@ -60,6 +60,10 @@ type Options struct {
 	Objects ObjectReader
 	// ValidateDraft defaults to full contract validation (see DraftValidator).
 	ValidateDraft DraftValidator
+	// VerifyPackage re-verifies render_package outputs against storage before
+	// publication (packages.Verifier). Without it render_package completions
+	// fail with a 500 and nothing is published.
+	VerifyPackage PackageVerifier
 }
 
 type Service struct {
@@ -116,7 +120,12 @@ var (
 	codeRe      = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
 	workerIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
 	sourceKeyRe = regexp.MustCompile(`^sources/[0-9a-f-]{36}/[0-9a-f]{64}$`)
+	// SoundFontKeyRe matches the immutable SoundFont key soundfonts/{uuid}/{sha256}.sf2.
+	SoundFontKeyRe = regexp.MustCompile(`^soundfonts/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/[0-9a-f]{64}\.sf2$`)
 )
+
+// PreviewName is the file name of a rendered preview.
+const PreviewName = "preview.m4a"
 
 const (
 	maxMessageLen = 2000
@@ -196,8 +205,19 @@ func checkWarnings(ws []Warning) error {
 	return nil
 }
 
-// WorkingPrefix is the only prefix a worker may write for a production.
+// WorkingPrefix is the prefix pipeline workers write for a production.
 func WorkingPrefix(productionID string) string { return "productions/" + productionID + "/working/" }
+
+// PreviewPrefix is the only prefix a render_preview job may write.
+func PreviewPrefix(productionID, inputHash string) string {
+	return WorkingPrefix(productionID) + "render_preview/" + inputHash + "/"
+}
+
+// PackagePrefix is the only prefix a render_package job may write: its own
+// package packages/{production}/{package_id}/ (package_id = job id).
+func PackagePrefix(productionID, packageID string) string {
+	return "packages/" + productionID + "/" + packageID + "/"
+}
 
 // underPrefix reports whether key is a valid key strictly below prefix.
 func underPrefix(key, prefix string) bool {
@@ -338,12 +358,66 @@ func (s *Service) Complete(ctx context.Context, id string, in CompleteInput) err
 		return err
 	}
 	var draft *revisionDraft
-	if l.Kind == "transcribe_score" {
+	var pub *PackagePublication
+	switch l.Kind {
+	case "transcribe_score":
 		if draft, err = s.loadDraft(ctx, l, in.Output); err != nil {
 			return err
 		}
+	case "render_preview":
+		if err := checkPreviewOutput(l, in.Output); err != nil {
+			return err
+		}
+	case "render_package":
+		if s.opts.VerifyPackage == nil {
+			return errors.New("jobs: no package verifier configured")
+		}
+		if l.RevisionID == nil {
+			return errInvalidPackageOutput
+		}
+		pub, err = s.opts.VerifyPackage(ctx, PackageJob{ID: l.ID, ProductionID: l.ProductionID, RevisionID: *l.RevisionID,
+			InputHash: l.InputHash, Input: l.Input}, in.Output)
+		if err != nil {
+			return err
+		}
 	}
-	return s.repo.complete(ctx, id, in, s.ingestMetadata, func(l leased) (*next, error) { return nextJob(l, in.Output) }, draft)
+	return s.repo.complete(ctx, id, in, s.ingestMetadata, func(l leased) (*next, error) { return nextJob(l, in.Output) }, draft, pub)
+}
+
+var errInvalidPackageOutput = invalid("invalid_output", "render_package output does not describe this job's package")
+
+// checkPreviewOutput requires {"preview": artifact} of kind preview, MIME
+// audio/mp4, at the job's deterministic preview key.
+func checkPreviewOutput(l leased, output json.RawMessage) error {
+	var out struct {
+		Preview *AssetInput `json:"preview"`
+	}
+	bad := invalid("invalid_output", "render_preview output needs a preview artifact at this job's preview key")
+	if err := json.Unmarshal(output, &out); err != nil || out.Preview == nil {
+		return bad
+	}
+	a := *out.Preview
+	if a.Kind != "preview" || a.MIME != "audio/mp4" || a.StorageKey != PreviewPrefix(l.ProductionID, l.InputHash)+PreviewName ||
+		checkAssets(l.ProductionID, []AssetInput{a}) != nil {
+		return bad
+	}
+	return nil
+}
+
+// Revision returns the exact revision of the leased render job (never the
+// production's newer current revision).
+func (s *Service) Revision(ctx context.Context, id, leaseToken string) (RevisionSnapshot, error) {
+	if !validJobID(id) {
+		return RevisionSnapshot{}, ErrLeaseLost
+	}
+	l, err := s.repo.leaseView(ctx, strings.ToLower(id), leaseToken)
+	if err != nil {
+		return RevisionSnapshot{}, err
+	}
+	if (l.Kind != "render_preview" && l.Kind != "render_package") || l.RevisionID == nil {
+		return RevisionSnapshot{}, invalid("no_revision", "Only render jobs have a revision")
+	}
+	return s.repo.revisionSnapshot(ctx, *l.RevisionID, l.ProductionID)
 }
 
 // revisionDraft is the score and lyrics a transcribe_score completion turns
@@ -555,23 +629,55 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (storage.PresignedRequ
 	if err != nil {
 		return storage.PresignedRequest{}, err
 	}
-	working := underPrefix(in.Key, WorkingPrefix(l.ProductionID))
+	putOK, getOK := allowedKeys(l, in.Key)
 	if op == "PUT" {
-		if !working {
+		if !putOK {
 			return storage.PresignedRequest{}, errKeyNotAllowed
 		}
 		return s.signer.PresignPut(ctx, storage.Internal, in.Key, in.ContentType, in.Size, s.opts.SignTTL)
 	}
-	var input struct {
-		SourceKey string `json:"source_key"`
-	}
-	_ = json.Unmarshal(l.Input, &input)
-	isSource := input.SourceKey != "" && in.Key == input.SourceKey && sourceKeyRe.MatchString(in.Key) &&
-		strings.HasPrefix(in.Key, storage.SourcePrefix(l.ProductionID))
-	if !working && !isSource {
+	if !getOK {
 		return storage.PresignedRequest{}, errKeyNotAllowed
 	}
 	return s.signer.PresignGet(ctx, storage.Internal, in.Key, s.opts.SignTTL)
+}
+
+// allowedKeys decides which operations the leased job l may sign for key:
+//   - pipeline kinds: PUT and GET under the production's working prefix, GET
+//     of the job input's immutable source key;
+//   - render_preview: PUT only under its own preview prefix
+//     (working/render_preview/{input_hash}/), GET under the working prefix and
+//     of the input's immutable SoundFont key;
+//   - render_package: PUT only under its own package prefix
+//     packages/{production}/{job id}/ (and only when the input names this job
+//     as the package), GET of that prefix and of the input's source,
+//     SoundFont and cover keys.
+func allowedKeys(l leased, key string) (putOK, getOK bool) {
+	var input struct {
+		SourceKey string `json:"source_key"`
+		PackageID string `json:"package_id"`
+		SoundFont *struct {
+			StorageKey string `json:"storage_key"`
+		} `json:"soundfont"`
+		Cover *struct {
+			StorageKey string `json:"storage_key"`
+		} `json:"cover"`
+	}
+	_ = json.Unmarshal(l.Input, &input)
+	working := underPrefix(key, WorkingPrefix(l.ProductionID))
+	isSource := input.SourceKey != "" && key == input.SourceKey && sourceKeyRe.MatchString(key) &&
+		strings.HasPrefix(key, storage.SourcePrefix(l.ProductionID))
+	isSoundFont := input.SoundFont != nil && key == input.SoundFont.StorageKey && SoundFontKeyRe.MatchString(key)
+	isCover := input.Cover != nil && key == input.Cover.StorageKey && underPrefix(key, "productions/"+l.ProductionID+"/")
+	switch l.Kind {
+	case "render_preview":
+		return underPrefix(key, PreviewPrefix(l.ProductionID, l.InputHash)), working || isSoundFont
+	case "render_package":
+		own := input.PackageID == l.ID && underPrefix(key, PackagePrefix(l.ProductionID, l.ID))
+		return own, own || isSource || isSoundFont || isCover
+	default:
+		return working, working || isSource
+	}
 }
 
 var errKeyNotAllowed = &Error{Kind: KindForbidden, Code: "key_not_allowed", Message: "This job may not access that object"}

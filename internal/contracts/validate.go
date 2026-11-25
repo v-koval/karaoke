@@ -1,4 +1,4 @@
-// Package contracts validates score, lyrics and visualizer documents against
+// Package contracts validates score, lyrics, visualizer and package manifest documents against
 // the embedded JSON Schemas (karaoke/contracts, Draft 2020-12) and the
 // semantic invariants of karaoke_worker.domain, in the same order and with the
 // same canonical field paths: "$" is the document root, ".key" an object member
@@ -28,7 +28,7 @@ import (
 )
 
 // Names are the contracts this package validates.
-var Names = []string{"score", "lyrics", "visualizer"}
+var Names = []string{"score", "lyrics", "visualizer", "manifest"}
 
 // FieldError is one violation. Document names the contract (score, lyrics or
 // visualizer); Path is the canonical field path inside that document.

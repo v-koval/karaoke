@@ -1,0 +1,120 @@
+"""Package manifest (contract ``manifest`` v1): build, validate and verify.
+
+A package is ``manifest.json`` plus exactly the nine files of
+:data:`PACKAGE_FILES` under ``packages/{production}/{package_id}/``. The
+manifest lists every file except itself (no self-referential hash) with its
+relative path, MIME type, size and lowercase SHA-256, so the API can re-verify
+every object independently of the worker.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import re
+from pathlib import Path
+from typing import Any, Mapping
+
+from .adapters.base import StageError
+from .contracts import contract_json_dumps, validate_contract
+
+FORMAT_VERSION = 1
+MANIFEST_NAME = "manifest.json"
+
+# Every non-manifest package file, in manifest order, with its MIME type.
+PACKAGE_FILES: dict[str, str] = {
+    "cover.jpg": "image/jpeg",
+    "audio/accompaniment.flac": "audio/flac",
+    "audio/accompaniment.m4a": "audio/mp4",
+    "video/final.mp4": "video/mp4",
+    "score/score.mid": "audio/midi",
+    "score/score.musicxml": "application/vnd.recordare.musicxml+xml",
+    "lyrics/cues.vtt": "text/vtt",
+    "lyrics/words.json": "application/json",
+    "visualizer.json": "application/json",
+}
+
+_SEGMENT = re.compile(r"^[^/\\\x00-\x1f]+$")
+
+
+def _invalid(message: str) -> StageError:
+    return StageError("invalid_package", message, False)
+
+
+def is_safe_path(path: Any) -> bool:
+    """A relative ``/``-separated path without empty, ``.`` or ``..`` segments or backslashes."""
+    if not isinstance(path, str) or not path or len(path) > 255:
+        return False
+    return all(_SEGMENT.match(seg) and seg not in (".", "..") for seg in path.split("/"))
+
+
+def file_digest(path: Path) -> tuple[str, int]:
+    digest, size = hashlib.sha256(), 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+def _local(root: Path, path: str) -> Path:
+    if not is_safe_path(path):
+        raise _invalid(f"unsafe package path {path!r}")
+    return Path(root).joinpath(*path.split("/"))
+
+
+def file_entry(root: Path, path: str) -> dict:
+    local = _local(root, path)
+    if not local.is_file():
+        raise _invalid(f"package file {path} is missing")
+    sha, size = file_digest(local)
+    return {"path": path, "mime": PACKAGE_FILES[path], "size_bytes": size, "sha256": sha}
+
+
+def validate_manifest(manifest: Mapping[str, Any]) -> None:
+    """Contract schema plus the exact package file set (each path once)."""
+    try:
+        validate_contract("manifest", dict(manifest))
+    except ValueError as exc:
+        raise _invalid(str(exc)) from None
+    paths = [f["path"] for f in manifest["files"]]
+    if sorted(paths) != sorted(PACKAGE_FILES) or len(set(paths)) != len(paths):
+        raise _invalid("manifest files must list exactly the nine package files")
+    for f in manifest["files"]:
+        if not is_safe_path(f["path"]) or f["mime"] != PACKAGE_FILES[f["path"]]:
+            raise _invalid(f"package file {f['path']} has an unexpected path or MIME type")
+
+
+def build_manifest(*, package_id: str, revision_id: str, title: str, artist: str, language: str, duration_ms: int,
+                   soundfont: Mapping[str, str], renderer_versions: Mapping[str, str], root: Path) -> dict:
+    manifest = {
+        "format_version": FORMAT_VERSION,
+        "package_id": package_id,
+        "revision_id": revision_id,
+        "title": title,
+        "artist": artist,
+        "language": language,
+        "duration_ms": duration_ms,
+        "soundfont": {"id": soundfont["id"], "version": soundfont["version"], "sha256": soundfont["sha256"]},
+        "renderer_versions": dict(renderer_versions),
+        "files": [file_entry(root, path) for path in PACKAGE_FILES],
+    }
+    validate_manifest(manifest)
+    return manifest
+
+
+def verify_files(manifest: Mapping[str, Any], root: Path) -> None:
+    """Every listed file exists locally with exactly the recorded size and SHA-256."""
+    validate_manifest(manifest)
+    for f in manifest["files"]:
+        local = _local(root, f["path"])
+        if not local.is_file():
+            raise _invalid(f"package file {f['path']} is missing")
+        if file_digest(local) != (f["sha256"], f["size_bytes"]):
+            raise _invalid(f"package file {f['path']} does not match its recorded size and SHA-256")
+
+
+def write_manifest(manifest: Mapping[str, Any], path: Path) -> Path:
+    """UTF-8 JSON without NaN/Infinity (ValueError)."""
+    path = Path(path)
+    path.write_bytes(contract_json_dumps(manifest).encode("utf-8"))
+    return path

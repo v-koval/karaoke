@@ -163,6 +163,11 @@ RETURNING kind::text`, id, leaseExpiredError()).Scan(&kind)
 			return false, err
 		}
 	}
+	if kind == "render_package" {
+		if err := restoreRenderStatus(ctx, tx, productionID); err != nil {
+			return false, err
+		}
+	}
 	return true, tx.Commit(ctx)
 }
 
@@ -173,6 +178,31 @@ func lockProduction(ctx context.Context, tx pgx.Tx, productionID string) error {
 		return errNoRows
 	}
 	return err
+}
+
+// restoreRenderStatus derives a rendering-phase production status after a
+// render_package job was created, retried, completed, failed or cancelled:
+// rendering while any render_package job is queued or leased; otherwise
+// published when the published revision is the current revision, else
+// needs_editing (a newer draft, or never published). Other statuses (e.g.
+// processing after a new source) are left alone. The production row must be
+// locked by the caller.
+func restoreRenderStatus(ctx context.Context, tx pgx.Tx, productionID string) error {
+	_, err := tx.Exec(ctx, `
+UPDATE productions p SET status = CASE
+    WHEN EXISTS (SELECT 1 FROM jobs j WHERE j.production_id = p.id AND j.kind = 'render_package' AND j.status IN ('queued','leased'))
+      THEN 'rendering'
+    WHEN p.published_revision_id IS NOT NULL AND p.published_revision_id = p.current_revision_id THEN 'published'
+    ELSE 'needs_editing' END::production_status,
+  updated_at = now()
+WHERE p.id = $1::uuid AND p.status IN ('rendering','needs_editing','published')`, productionID)
+	return err
+}
+
+// RestoreRenderStatus is restoreRenderStatus for other packages that create
+// render jobs inside their own transaction (the production row locked).
+func RestoreRenderStatus(ctx context.Context, tx pgx.Tx, productionID string) error {
+	return restoreRenderStatus(ctx, tx, productionID)
 }
 
 func failProduction(ctx context.Context, tx pgx.Tx, productionID string, lastError json.RawMessage) error {
@@ -326,7 +356,7 @@ type next struct {
 }
 
 func (r *Repository) complete(ctx context.Context, id string, in CompleteInput, ingest func(leased, json.RawMessage) (ingestMeta, error),
-	plan func(leased) (*next, error), draft *revisionDraft) error {
+	plan func(leased) (*next, error), draft *revisionDraft, pub *PackagePublication) error {
 	return r.withLease(ctx, id, in.LeaseToken, func(tx pgx.Tx, l leased) error {
 		if l.Kind == "ingest" {
 			meta, err := ingest(l, in.Output)
@@ -363,6 +393,17 @@ ON CONFLICT DO NOTHING`, l.ProductionID, l.RevisionID, n.Kind, n.InputHash, []by
 				return err
 			}
 		}
+		if l.Kind == "render_package" {
+			packageID, err := publishPackage(ctx, tx, l, pub)
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(ctx, `UPDATE jobs SET output = output || jsonb_build_object('published_package_id', $2::text) WHERE id = $1::uuid`,
+				id, packageID); err != nil {
+				return err
+			}
+			return restoreRenderStatus(ctx, tx, l.ProductionID)
+		}
 		if l.Kind == "transcribe_score" {
 			if draft == nil {
 				return errInvalidScoreOutput
@@ -375,6 +416,88 @@ WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
 		}
 		return err
 	})
+}
+
+// publishPackage records a verified package inside the completion
+// transaction (production and job rows locked): its manifest and file assets,
+// the packages row (version = the production's next package version) and the
+// published revision. Publication is idempotent by (revision, render config):
+// if that package already exists (an earlier identical job), it is returned
+// and nothing new is written. published_revision_id only moves forward (to a
+// revision with a number at least the current published one), and
+// current_revision_id is never touched.
+func publishPackage(ctx context.Context, tx pgx.Tx, l leased, p *PackagePublication) (string, error) {
+	if p == nil || l.RevisionID == nil || p.PackageID != l.ID || p.RevisionID != *l.RevisionID || p.ConfigHash != l.InputHash ||
+		len(p.Files) == 0 || p.ManifestKey.StorageKey != PackagePrefix(l.ProductionID, l.ID)+"manifest.json" {
+		return "", errInvalidPackageOutput
+	}
+	var existing string
+	err := tx.QueryRow(ctx, `SELECT id::text FROM packages WHERE revision_id = $1::uuid AND render_config_hash = $2`, p.RevisionID, p.ConfigHash).Scan(&existing)
+	if err == nil {
+		return existing, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return "", err
+	}
+	insert := func(kind string, f PackageFile) (string, error) {
+		var id string
+		err := tx.QueryRow(ctx, `
+INSERT INTO assets (production_id, revision_id, kind, storage_key, mime, size_bytes, sha256)
+VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7) RETURNING id::text`,
+			l.ProductionID, p.RevisionID, kind, f.StorageKey, f.MIME, f.SizeBytes, f.SHA256).Scan(&id)
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "23505" {
+			return "", conflict("asset_conflict", "A package object is already recorded")
+		}
+		return id, err
+	}
+	manifestAsset, err := insert("package_manifest", p.ManifestKey)
+	if err != nil {
+		return "", err
+	}
+	for _, f := range p.Files {
+		if _, err := insert("package_file", f); err != nil {
+			return "", err
+		}
+	}
+	createdBy := p.RequestedBy
+	if createdBy == "" {
+		if err := tx.QueryRow(ctx, `SELECT created_by::text FROM productions WHERE id = $1::uuid`, l.ProductionID).Scan(&createdBy); err != nil {
+			return "", err
+		}
+	}
+	var soundfont *string
+	if p.SoundFontID != "" {
+		soundfont = &p.SoundFontID
+	}
+	if _, err := tx.Exec(ctx, `
+INSERT INTO packages (id, production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by, soundfont_id, duration_ms, manifest)
+SELECT $1::uuid, $2::uuid, $3::uuid, COALESCE(max(version), 0) + 1, $4, $5::uuid, $6::uuid, $7::uuid, $8, $9::jsonb
+FROM packages WHERE production_id = $2::uuid`,
+		p.PackageID, l.ProductionID, p.RevisionID, p.ConfigHash, manifestAsset, createdBy, soundfont, p.DurationMS, string(p.Manifest)); err != nil {
+		return "", err
+	}
+	_, err = tx.Exec(ctx, `
+UPDATE productions p SET published_revision_id = $2::uuid, updated_at = now()
+WHERE p.id = $1::uuid AND (p.published_revision_id IS NULL OR
+  (SELECT number FROM revisions WHERE id = p.published_revision_id) <= (SELECT number FROM revisions WHERE id = $2::uuid))`,
+		l.ProductionID, p.RevisionID)
+	return p.PackageID, err
+}
+
+// revisionSnapshot reads one revision of productionID.
+func (r *Repository) revisionSnapshot(ctx context.Context, revisionID, productionID string) (RevisionSnapshot, error) {
+	var rev RevisionSnapshot
+	var score, lyrics, vis, settings []byte
+	err := r.pool.QueryRow(ctx, `
+SELECT id::text, production_id::text, number, version, score, lyrics, visualizer, settings
+FROM revisions WHERE id = $1::uuid AND production_id = $2::uuid`, revisionID, productionID).
+		Scan(&rev.ID, &rev.ProductionID, &rev.Number, &rev.Version, &score, &lyrics, &vis, &settings)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return RevisionSnapshot{}, ErrNotFound
+	}
+	rev.Score, rev.Lyrics, rev.Visualizer, rev.Settings = score, lyrics, vis, settings
+	return rev, err
 }
 
 // DefaultVisualizer is the visualizer document of automatic draft revisions.
@@ -494,6 +617,9 @@ WHERE id = $1::uuid RETURNING `+jobCols, id, errBody))
 		if pipelineKinds[l.Kind] {
 			return failProduction(ctx, tx, l.ProductionID, errBody)
 		}
+		if l.Kind == "render_package" {
+			return restoreRenderStatus(ctx, tx, l.ProductionID)
+		}
 		return nil
 	})
 	return out, err
@@ -593,6 +719,11 @@ WHERE id = $1::uuid RETURNING `+jobCols, id))
 				return Job{}, err
 			}
 		}
+		if kind == "render_package" {
+			if err := restoreRenderStatus(ctx, tx, productionID); err != nil {
+				return Job{}, err
+			}
+		}
 		return j, nil
 	})
 }
@@ -664,6 +795,11 @@ WHERE id = $1::uuid AND status = 'failed'`, productionID)
 			}
 			if tag.RowsAffected() != 1 {
 				return Job{}, errProductionState
+			}
+		}
+		if kind == "render_package" {
+			if err := restoreRenderStatus(ctx, tx, productionID); err != nil {
+				return Job{}, err
 			}
 		}
 		return j, nil

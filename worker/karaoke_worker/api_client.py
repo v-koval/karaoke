@@ -251,6 +251,13 @@ class ApiClient:
         body = self._job_call(job, "heartbeat", {}) or {}
         return str(body.get("lease_expires_at", ""))
 
+    def revision(self, job: Job) -> dict:
+        """The job's exact immutable revision (score, lyrics, visualizer), authorized by the lease."""
+        body = self._job_call(job, "revision", {})
+        if not isinstance(body, dict):
+            raise RequestRejected(200, "invalid_revision_response", "Revision response is not an object")
+        return body
+
     def checkpoint(self, job: Job, progress: int, warnings: Iterable[Mapping[str, str]] = (), assets: Iterable[Mapping[str, Any]] = ()) -> None:
         self._job_call(job, "checkpoint", {"progress": int(progress), "warnings": list(warnings), "assets": list(assets)})
 

@@ -92,7 +92,31 @@ docker run --rm -v "$PWD:/src:ro" python:3.11-slim-bookworm sh -c '
 
 On a generated C-major sine scale (8 notes of 0.5 s) Basic Pitch 0.4.0 found all 8 pitches with onsets within 20 ms; the Basic Pitch call took 31–47 s on 12 CPUs (mostly TensorFlow start-up) and the whole command above about 200 s from a cold start (image pull plus a 2-minute locked install). The test asserts only structure and timing bounds (and at least one note), never an exact transcription. On Linux the lock pins NumPy 1.26 and setuptools < 81 for Basic Pitch's TensorFlow 2.14 and resampy; other platforms are unaffected.
 
-Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `WHISPER_MODEL` (default `small`; the job parameter `whisper_model` takes precedence), `KARAOKE_WHISPER_CPU_THREADS` (default the CPU count, at most 8), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WHISPER_TIMEOUT_S` (3600), `KARAOKE_BASIC_PITCH_TIMEOUT_S` (1800, per stem), `KARAOKE_OTHER_PROGRAM` (General MIDI program 0–127 of the "Other" score track, default 0), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory). Audio is transcribed in-process; only the first load of a model reaches the network (the Hugging Face hub).
+Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `WHISPER_MODEL` (default `small`; the job parameter `whisper_model` takes precedence), `KARAOKE_WHISPER_CPU_THREADS` (default the CPU count, at most 8), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WHISPER_TIMEOUT_S` (3600), `KARAOKE_BASIC_PITCH_TIMEOUT_S` (1800, per stem), `KARAOKE_OTHER_PROGRAM` (General MIDI program 0–127 of the "Other" score track, default 0), `KARAOKE_FLUIDSYNTH_TIMEOUT_S` (1800, per render), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory). Audio is transcribed in-process; only the first load of a model reaches the network (the Hugging Face hub).
+
+## SoundFonts, previews and packages
+
+SoundFonts are uploaded by an admin (`POST /v1/soundfonts/upload` with `filename` (`.sf2`), `size` (at most `MAX_SOUNDFONT_BYTES`, default 2 GiB), `name`, `version`, `license_text`; then PUT the bytes to the returned URL; then `POST /v1/soundfonts/complete` with the `key`). The API checks size, content type and the RIFF `sfbk` structure (INFO, sdta and pdta lists tiling the file, read with ETag-conditional ranged GETs), streams the SHA-256, rejects a hash that is already stored (409 `duplicate_soundfont` with `existing_id`) and conditionally copies the bytes to `soundfonts/{uuid}/{sha256}.sf2`; the upload object is deleted. No SoundFont is committed to git: provide a file you may redistribute (for example `FluidR3_GM.sf2` from Debian's `fluid-soundfont-gm`, MIT licence).
+
+Editors (owner) and admins request `POST /v1/revisions/{id}/previews` (`start_ms`, `end_ms`, at most 30 s, `soundfont_id`) and poll `GET /v1/jobs/{job}/preview-url`, and `POST /v1/revisions/{id}/render` (`soundfont_id`, `reviewed: true`, and `allow_empty_score: true` for a score without audible notes) for the current revision. Published packages are listed at `GET /v1/productions/{id}/packages`, read at `GET /v1/packages/{id}` (with the verified manifest), served per file at `GET /v1/packages/{id}/files/{path}` (302 to a ten-minute signed URL; manifest-listed paths only) and as a streamed ZIP at `GET /v1/packages/{id}/download`. Set `RENDERER_VERSION` (default `karaoke-render-1`) to a new value to force new packages for unchanged revisions.
+
+The worker renders with `fluidsynth -ni -F out.wav -r 44100 soundfont.sf2 score.mid` (no shell, bounded, cancellable) and FFmpeg; a package is `manifest.json` plus `cover.jpg`, `audio/accompaniment.flac`, `audio/accompaniment.m4a` (AAC 192k), `video/final.mp4` (H.264/AAC, faststart), `score/score.mid`, `score/score.musicxml`, `lyrics/cues.vtt`, `lyrics/words.json` and `visualizer.json` under `packages/{production}/{package_id}/`. Published media never contain the source's audio: video sources keep only their picture (`-map 0:v:0`), audio sources get a 1280x720 30 fps theme visualizer.
+
+### Real render test
+
+`worker/tests/test_render_real.py` (marked `slow`) renders a five-second three-track fixture with real FluidSynth and FFmpeg: an audio-source package (visualizer video), a video-source package (640x360 H.264 source with a 5 kHz tone in its audio) and a 2.5 s preview. It validates the manifest schema, every size and SHA-256, H.264/AAC streams, durations within one frame, and that the source tone is absent from `final.mp4`. It needs `fluidsynth`, `ffmpeg`, `ffprobe` and `KARAOKE_TEST_SOUNDFONT`; run it in a throwaway Debian container (nothing is installed on the host and no SoundFont enters git; the SoundFont comes from the Debian package inside the container):
+
+```sh
+docker run --rm -v "$PWD:/src:ro" python:3.11-slim-bookworm sh -c '
+  set -eu
+  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends fluidsynth fluid-soundfont-gm ffmpeg
+  pip install -q uv==0.8.22; mkdir /work
+  tar -C /src --exclude=worker/.venv --exclude=__pycache__ -cf - worker contracts | tar -C /work -xf -
+  cd /work/worker && uv sync -q --locked --extra dev
+  KARAOKE_TEST_SOUNDFONT=/usr/share/sounds/sf2/FluidR3_GM.sf2 .venv/bin/python -m pytest tests/test_render_real.py -m slow -q -s'
+```
+
+Verified with Debian bookworm `fluidsynth 2.3.1-2`, `ffmpeg 7:5.1.9-0+deb12u1` and `fluid-soundfont-gm 3.1-5.3` (`FluidR3_GM.sf2`, 148,398,306 bytes, SHA-256 `74594e8f…1cb0`, MIT per `/usr/share/doc/fluid-soundfont-gm/copyright`): 3 passed in about 11 s (audio-source package 2.6–3.7 s, video-source package 1.9–2.1 s on 12 CPUs); both `final.mp4` files have exactly one H.264 and one AAC stream of 5.000 s; the 5 kHz source tone measures -25.0 dB in the source and -104.5 dB in `final.mp4`; the preview is 2.500 s AAC at about 195 kbit/s. The apt step takes several minutes on a cold cache.
 
 ## Object storage
 

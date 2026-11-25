@@ -21,6 +21,7 @@ import (
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
 	"karaoke/internal/jobs"
+	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
 	"karaoke/internal/storage"
@@ -102,14 +103,18 @@ func run() error {
 	if err != nil {
 		return fmt.Errorf("compile contracts: %w", err)
 	}
+	// render_package completions are published only after the verifier has
+	// re-read every package object from storage.
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
-		ValidateDraft: validator.ValidateDraft})
+		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth:        authSvc,
 		Productions: productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes}),
 		Jobs:        jobSvc,
 		WorkerToken: cfg.WorkerToken,
 		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
+		Packages: packages.NewService(packages.NewRepository(pool), store, packages.Options{
+			MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion}),
 	}), ReadHeaderTimeout: 10 * time.Second}
 
 	// The lease reaper requeues expired leases every 30s (claims also reap).

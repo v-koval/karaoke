@@ -10,6 +10,7 @@ import (
 
 	"karaoke/internal/auth"
 	"karaoke/internal/jobs"
+	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
 )
@@ -123,5 +124,32 @@ func TestRouterMountsRevisionRoutes(t *testing.T) {
 		httptest.NewRequest("GET", "/v1/revisions/11111111-2222-4333-8444-555555555555", nil))
 	if rec.Code != http.StatusNotFound {
 		t.Fatalf("unmounted %d", rec.Code)
+	}
+}
+
+type noPackages struct{ packages.API }
+
+func TestRouterMountsPackageRoutesAlongsideJobsAndRevisions(t *testing.T) {
+	const id = "11111111-2222-4333-8444-555555555555"
+	r := NewRouter(Dependencies{Auth: auth.NewService(emptyStore{}, auth.Options{}), Jobs: noJobs{}, WorkerToken: strings.Repeat("w", 32),
+		Revisions: noRevisions{}, Packages: noPackages{}})
+	for _, rt := range [][2]string{
+		{"GET", "/v1/soundfonts"}, {"POST", "/v1/soundfonts/upload"}, {"POST", "/v1/soundfonts/complete"},
+		{"GET", "/v1/soundfonts/" + id + "/url"}, {"POST", "/v1/revisions/" + id + "/previews"},
+		{"GET", "/v1/jobs/" + id + "/preview-url"}, {"POST", "/v1/revisions/" + id + "/render"},
+		{"GET", "/v1/productions/" + id + "/packages"}, {"GET", "/v1/packages/" + id},
+		{"GET", "/v1/packages/" + id + "/files/audio/accompaniment.flac"}, {"GET", "/v1/packages/" + id + "/download"},
+		{"POST", "/v1/revisions/" + id + "/children"}, {"GET", "/v1/jobs?production_id=x"},
+	} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(rt[0], rt[1], strings.NewReader("{}")))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("%v: %d", rt, rec.Code)
+		}
+	}
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest("POST", "/internal/v1/jobs/"+id+"/revision", strings.NewReader(`{}`)))
+	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "unauthenticated") {
+		t.Fatalf("internal revision without token %d", rec.Code)
 	}
 }

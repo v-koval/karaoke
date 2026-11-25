@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/manifest.schema.json",
+  "type": "object",
+  "required": ["format_version", "package_id", "revision_id", "title", "artist", "language", "duration_ms", "soundfont", "renderer_versions", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "format_version": {"const": 1},
+    "package_id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "revision_id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+    "title": {"type": "string", "minLength": 1},
+    "artist": {"type": "string"},
+    "language": {"enum": ["ru", "en"]},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "soundfont": {
+      "type": "object", "required": ["id", "version", "sha256"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"},
+        "version": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "renderer_versions": {
+      "type": "object", "minProperties": 1, "required": ["fluidsynth", "ffmpeg", "worker_format"],
+      "additionalProperties": {"type": "string", "minLength": 1}
+    },
+    "files": {
+      "type": "array", "minItems": 9, "maxItems": 9,
+      "items": {
+        "type": "object", "required": ["path", "mime", "size_bytes", "sha256"], "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string", "maxLength": 255,
+            "pattern": "^(?:[^./\\\\\\x00-\\x1f][^/\\\\\\x00-\\x1f]*|\\.[^./\\\\\\x00-\\x1f][^/\\\\\\x00-\\x1f]*|\\.\\.[^/\\\\\\x00-\\x1f]+)(?:/(?:[^./\\\\\\x00-\\x1f][^/\\\\\\x00-\\x1f]*|\\.[^./\\\\\\x00-\\x1f][^/\\\\\\x00-\\x1f]*|\\.\\.[^/\\\\\\x00-\\x1f]+))*$"
+          },
+          "mime": {"type": "string", "pattern": "^[^/]+/[^/]+$"},
+          "size_bytes": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    }
+  }
+}

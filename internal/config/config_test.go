@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func setValidEnv(t *testing.T) {
 	t.Helper()
@@ -16,6 +19,30 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("MAX_SOURCE_BYTES", "")
 	t.Setenv("MAX_DURATION_MS", "")
 	t.Setenv("LISTEN_ADDRESS", "")
+	t.Setenv("MAX_SOUNDFONT_BYTES", "")
+	t.Setenv("RENDERER_VERSION", "")
+}
+
+func TestLoadRenderDefaultsAndOverrides(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.MaxSoundFontBytes != 2147483648 || cfg.RendererVersion != "karaoke-render-1" {
+		t.Fatalf("render defaults %+v", cfg)
+	}
+	t.Setenv("MAX_SOUNDFONT_BYTES", "1000")
+	t.Setenv("RENDERER_VERSION", "venue-2")
+	if cfg, err = Load(); err != nil || cfg.MaxSoundFontBytes != 1000 || cfg.RendererVersion != "venue-2" {
+		t.Fatalf("render overrides %+v %v", cfg, err)
+	}
+	for _, bad := range []string{"has space", "ctl\x01", strings.Repeat("v", 65)} {
+		t.Setenv("RENDERER_VERSION", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("RENDERER_VERSION %q accepted", bad)
+		}
+	}
 }
 
 func TestLoadRejectsShortWorkerToken(t *testing.T) {
@@ -53,6 +80,7 @@ func TestLoadRejectsInvalidValues(t *testing.T) {
 		"nonpositive ttl":      {"SESSION_TTL", "-1h"},
 		"missing bucket":       {"S3_BUCKET", ""},
 		"missing database":     {"DATABASE_URL", ""},
+		"zero soundfont cap":   {"MAX_SOUNDFONT_BYTES", "0"},
 	}
 	for name, c := range cases {
 		t.Run(name, func(t *testing.T) {
