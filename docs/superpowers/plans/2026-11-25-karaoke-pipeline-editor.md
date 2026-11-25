@@ -1,0 +1,2020 @@
+# Karaoke Pipeline and Editor Implementation Plan
+
+<!-- markdownlint-disable MD010 MD032 -->
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Build the approved CPU-only pipeline and web editor that turns user-supplied audio/video into reviewed, versioned karaoke packages with synthesized accompaniment, video and timed lyrics.
+
+**Architecture:** A Go modular monolith owns auth, PostgreSQL metadata, job leases, revisions and publication. A single Python worker performs media/ML stages through narrow adapters and stores artifacts in MinIO using signed URLs. A React/TypeScript SPA provides staff-only upload, monitoring, score/lyrics editing, preview, publication and package playback; JSON Schema contracts keep package data consistent across all three codebases.
+
+**Tech Stack:** Go 1.24+, PostgreSQL 16, MinIO/S3, Python 3.11, uv, FFmpeg, Demucs, faster-whisper, Basic Pitch, librosa, mido, music21, FluidSynth, React 19, TypeScript, Vite, Vitest, Playwright, Docker Compose.
+
+**Source specification:** `docs/superpowers/specs/2026-11-25-karaoke-pipeline-editor-design.md`
+
+---
+
+## Delivery strategy
+
+Build one tested vertical slice first, then deepen the editor. Tasks 1–11 produce a CLI/API-testable package pipeline. Tasks 12–15 add the complete browser workflow. Task 16 verifies failure recovery and the two real-model acceptance fixtures.
+
+Each task ends with a green focused test run and a commit. Do not start a task while the previous task's tests are red. Slow model tests are explicitly separated from fast unit tests.
+
+For every commit command below, add a second message argument: `-m "Co-Authored-By: Claude Code <noreply@anthropic.com>"`. This attribution line is mandatory; do not amend earlier commits merely to add it.
+
+## File map
+
+```text
+cmd/api/main.go                         Go process composition and graceful shutdown
+internal/config/config.go               Validated environment configuration
+internal/database/migrate.go            Embedded PostgreSQL migrations
+internal/httpapi/router.go              Public/internal routes and common errors
+internal/auth/                          Argon2id, sessions, roles, auth handlers
+internal/productions/                   Productions, source upload, S3 signing
+internal/jobs/                          PostgreSQL queue, leases, worker protocol
+internal/revisions/                     Immutable revisions and optimistic concurrency
+internal/packages/                      Previews, rendering jobs, package validation/publication
+migrations/                             Versioned SQL up/down migrations
+contracts/                              Score, lyrics, visualizer and manifest JSON Schemas
+worker/karaoke_worker/main.py           Worker polling loop and cancellation
+worker/karaoke_worker/api_client.py     Typed Go internal API client
+worker/karaoke_worker/pipeline.py       Stage dispatch and checkpoints
+worker/karaoke_worker/domain.py         Score/lyrics dataclasses and validation
+worker/karaoke_worker/adapters/         FFmpeg, Demucs, Whisper, Basic Pitch, FluidSynth
+worker/karaoke_worker/score/            Tempo conversion, MIDI and MusicXML export
+worker/karaoke_worker/package.py        Audio/video rendering and manifest creation
+worker/tests/                           Python unit, contract and slow integration tests
+web/src/api/                            Typed browser API clients
+web/src/auth/                           Session and role guards
+web/src/productions/                    Upload, jobs and metadata screens
+web/src/editor/                         Score/lyrics state and editor components
+web/src/packages/                       Publication and karaoke player
+web/e2e/                                Playwright browser workflows
+scripts/generate_fixtures.py             Synthetic/free test media generator
+deploy/docker-compose.yml               Local single-venue deployment
+```
+
+## Shared contracts used by later tasks
+
+Use these exact statuses everywhere:
+
+```text
+Production: uploaded, processing, needs_editing, rendering, published, failed, cancelled
+Job: queued, leased, succeeded, failed, cancelled
+Job kind: ingest, separate, transcribe_lyrics, transcribe_score, render_preview, render_package
+Role: admin, editor
+```
+
+Canonical score and lyrics timestamps are integer milliseconds. MIDI conversion alone uses ticks at PPQ 480. All IDs are UUID strings. All persisted revision writes require `base_version`; a stale write returns HTTP 409.
+
+Worker claim response:
+
+```json
+{
+  "id": "7d8fd0e4-86ca-46c2-92db-1a3708b1e99d",
+  "kind": "ingest",
+  "lease_token": "opaque-random-token",
+  "production_id": "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f",
+  "revision_id": null,
+  "input": {"source_key": "sources/e0af75c1/source"},
+  "parameters": {"whisper_model": "small", "demucs_model": "htdemucs"}
+}
+```
+
+Worker error body:
+
+```json
+{
+  "lease_token": "opaque-random-token",
+  "code": "unsupported_media",
+  "message": "FFprobe could not decode an audio stream",
+  "retryable": false
+}
+```
+
+---
+
+### Task 1: Repository, development environment and CI
+
+**Files:**
+- Create: `.gitignore`, `.env.example`, `README.md`, `Makefile`
+- Create: `deploy/docker-compose.yml`
+- Create: `.github/workflows/ci.yml`
+- Create: `go.mod`, `worker/pyproject.toml`, `web/package.json`
+
+- [ ] **Step 1: Create the repository and feature branch**
+
+Run:
+
+```bash
+git init -b main
+git checkout -b feat/pipeline-editor
+```
+
+Expected: `git status --short` shows the approved spec, this plan and no committed files.
+
+- [ ] **Step 2: Add ignore rules and reproducible project manifests**
+
+Create `.gitignore`:
+
+```gitignore
+.env
+.data/
+.dist/
+node_modules/
+dist/
+coverage/
+__pycache__/
+.pytest_cache/
+.venv/
+*.wav
+*.flac
+*.mp4
+*.sf2
+!web/e2e/fixtures/.gitkeep
+```
+
+Create `go.mod`:
+
+```go
+module karaoke
+
+go 1.24
+```
+
+Create `worker/pyproject.toml`:
+
+```toml
+[project]
+name = "karaoke-worker"
+version = "0.1.0"
+requires-python = ">=3.11,<3.12"
+dependencies = [
+  "httpx>=0.28,<1",
+  "jsonschema>=4.23,<5",
+  "mido>=1.3,<2",
+  "music21>=9.3,<10",
+  "numpy>=1.26,<3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7"]
+media = [
+  "demucs>=4.0,<5",
+  "faster-whisper>=1.1,<2",
+  "basic-pitch>=0.3,<1",
+  "librosa>=0.11,<1",
+  "pretty-midi>=0.2,<1",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["worker/tests"]
+markers = ["slow: real CPU model or media integration"]
+
+[build-system]
+requires = ["hatchling>=1.26,<2"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["karaoke_worker"]
+```
+
+Create `web/package.json`:
+
+```json
+{
+  "name": "karaoke-web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc -b && vite build",
+    "test": "vitest run",
+    "test:e2e": "playwright test"
+  }
+}
+```
+
+- [ ] **Step 3: Define local infrastructure**
+
+Create `deploy/docker-compose.yml`:
+
+```yaml
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: karaoke
+      POSTGRES_PASSWORD: karaoke
+      POSTGRES_DB: karaoke
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U karaoke"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports: ["5432:5432"]
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: karaoke
+      MINIO_ROOT_PASSWORD: karaoke-local-only
+      MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:8080
+    ports: ["9000:9000", "9001:9001"]
+    volumes: ["minio-data:/data"]
+volumes:
+  postgres-data:
+  minio-data:
+```
+
+Create `.env.example`:
+
+```dotenv
+DATABASE_URL=postgres://karaoke:karaoke@localhost:5432/karaoke?sslmode=disable
+S3_ENDPOINT=http://localhost:9000
+S3_PUBLIC_ENDPOINT=http://localhost:9000
+S3_REGION=us-east-1
+S3_BUCKET=karaoke
+S3_ACCESS_KEY=karaoke
+S3_SECRET_KEY=karaoke-local-only
+WORKER_TOKEN=0123456789abcdef0123456789abcdef
+SESSION_TTL=24h
+MAX_SOURCE_BYTES=1073741824
+MAX_DURATION_MS=1200000
+```
+
+Run:
+
+```bash
+docker compose -f deploy/docker-compose.yml up -d postgres minio
+docker compose -f deploy/docker-compose.yml ps
+```
+
+Expected: both services are running and PostgreSQL becomes healthy.
+
+- [ ] **Step 4: Add CI gates**
+
+Create `.github/workflows/ci.yml`:
+
+```yaml
+name: ci
+on: [push, pull_request]
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.24.x'}
+      - run: go test ./...
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with: {python-version: '3.11'}
+      - run: uv sync --project worker --extra dev
+      - run: uv run --project worker pytest -m 'not slow'
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: {node-version: 22, cache: npm, cache-dependency-path: web/package-lock.json}
+      - run: npm ci
+        working-directory: web
+      - run: npm test && npm run build
+        working-directory: web
+```
+
+Create `Makefile`:
+
+```make
+.PHONY: test test-go test-worker test-web up down
+up:
+	docker compose -f deploy/docker-compose.yml up -d postgres minio
+down:
+	docker compose -f deploy/docker-compose.yml down
+test-go:
+	go test ./...
+test-worker:
+	uv run --project worker pytest -m "not slow"
+test-web:
+	cd web && npm test && npm run build
+test: test-go test-worker test-web
+```
+
+- [ ] **Step 5: Install and lock dependencies**
+
+Run:
+
+```bash
+uv lock --project worker
+cd web && npm install react react-dom react-router-dom && npm install -D typescript vite @vitejs/plugin-react @types/react @types/react-dom vitest @testing-library/react @testing-library/user-event @testing-library/jest-dom json-schema-to-typescript jsdom @playwright/test && cd ..
+go mod tidy
+```
+
+Expected: `uv.lock` and `web/package-lock.json` are reproducible lock artifacts; `go.sum` appears when the first external Go dependency is added in Task 3. Resolve dependency compatibility before continuing; never hide a dependency failure by deleting a test.
+
+- [ ] **Step 6: Document and commit the baseline**
+
+Create `README.md` with prerequisites (Docker, Go 1.24, Python 3.11, uv, Node 22, FFmpeg, FluidSynth), exact `make up` and `make test` commands, and a warning that real models are CPU-intensive.
+
+Run:
+
+```bash
+git add . && git commit -m "chore: bootstrap karaoke development environment"
+```
+
+Expected: one baseline commit containing the approved spec and plan.
+
+---
+
+### Task 2: Versioned JSON contracts and domain validation
+
+**Files:**
+- Create: `contracts/score.schema.json`, `contracts/lyrics.schema.json`, `contracts/visualizer.schema.json`, `contracts/contracts.go`
+- Create: `worker/karaoke_worker/domain.py`, `worker/karaoke_worker/contracts.py`
+- Test: `worker/tests/test_domain.py`, `worker/tests/fixtures/score_valid.json`, `worker/tests/fixtures/lyrics_valid.json`
+
+- [ ] **Step 1: Write failing domain tests**
+
+Create `worker/tests/test_domain.py`:
+
+```python
+import json
+from pathlib import Path
+import pytest
+from karaoke_worker.domain import validate_score, validate_lyrics
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+def test_valid_score_and_lyrics():
+    score = json.loads((FIXTURES / "score_valid.json").read_text())
+    lyrics = json.loads((FIXTURES / "lyrics_valid.json").read_text())
+    validate_score(score)
+    validate_lyrics(lyrics)
+
+def test_rejects_word_outside_its_line():
+    lyrics = json.loads((FIXTURES / "lyrics_valid.json").read_text())
+    lyrics["lines"][0]["words"][0]["end_ms"] = 2000
+    with pytest.raises(ValueError, match="word outside line"):
+        validate_lyrics(lyrics)
+
+def test_rejects_note_outside_production():
+    score = json.loads((FIXTURES / "score_valid.json").read_text())
+    score["tracks"][0]["notes"][0]["start_ms"] = 5000
+    with pytest.raises(ValueError, match="note outside duration"):
+        validate_score(score)
+```
+
+Create `worker/tests/fixtures/score_valid.json`:
+
+```json
+{
+  "schema_version": 1,
+  "duration_ms": 4000,
+  "ppq": 480,
+  "tempos": [{"time_ms": 0, "bpm": 120.0}],
+  "tracks": [{
+    "id": "d0f43cf6-fb6c-4f17-b5fd-366084c2a502",
+    "name": "Bass", "kind": "pitched", "channel": 1, "program": 33,
+    "volume": 100, "pan": 64, "muted": false,
+    "notes": [{
+      "id": "8b2c7048-23ef-45aa-9767-efabf17fbf55",
+      "pitch": 48, "start_ms": 0, "duration_ms": 500, "velocity": 90
+    }]
+  }]
+}
+```
+
+Create `worker/tests/fixtures/lyrics_valid.json`:
+
+```json
+{
+  "schema_version": 1,
+  "duration_ms": 4000,
+  "language": "ru",
+  "lines": [{
+    "id": "219f3c3b-99b0-4970-a1ed-315f1630bb6b",
+    "text": "Привет", "start_ms": 0, "end_ms": 500, "confidence": 0.9,
+    "words": [{"text": "Привет", "start_ms": 0, "end_ms": 500, "confidence": 0.9}]
+  }]
+}
+```
+
+- [ ] **Step 2: Run the tests and verify the failure**
+
+Run: `uv run --project worker pytest worker/tests/test_domain.py -q`
+Expected: FAIL because `karaoke_worker.domain` does not exist.
+
+- [ ] **Step 3: Define the score schema**
+
+Create `contracts/score.schema.json` requiring all shown fields and rejecting additional properties:
+
+```json
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/score.schema.json",
+  "type": "object",
+  "required": ["schema_version", "duration_ms", "ppq", "tempos", "tracks"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "ppq": {"const": 480},
+    "tempos": {
+      "type": "array", "minItems": 1,
+      "items": {"$ref": "#/$defs/tempo"}
+    },
+    "tracks": {"type": "array", "items": {"$ref": "#/$defs/track"}}
+  },
+  "$defs": {
+    "tempo": {
+      "type": "object", "required": ["time_ms", "bpm"], "additionalProperties": false,
+      "properties": {"time_ms": {"type": "integer", "minimum": 0}, "bpm": {"type": "number", "exclusiveMinimum": 0}}
+    },
+    "note": {
+      "type": "object", "required": ["id", "pitch", "start_ms", "duration_ms", "velocity"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "pitch": {"type": "integer", "minimum": 0, "maximum": 127},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "duration_ms": {"type": "integer", "minimum": 1},
+        "velocity": {"type": "integer", "minimum": 1, "maximum": 127}
+      }
+    },
+    "track": {
+      "type": "object",
+      "required": ["id", "name", "kind", "channel", "program", "volume", "pan", "muted", "notes"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "name": {"type": "string", "minLength": 1},
+        "kind": {"enum": ["pitched", "drums"]},
+        "channel": {"type": "integer", "minimum": 0, "maximum": 15},
+        "program": {"type": "integer", "minimum": 0, "maximum": 127},
+        "volume": {"type": "integer", "minimum": 0, "maximum": 127},
+        "pan": {"type": "integer", "minimum": 0, "maximum": 127},
+        "muted": {"type": "boolean"},
+        "notes": {"type": "array", "items": {"$ref": "#/$defs/note"}}
+      }
+    }
+  }
+}
+```
+
+Create `contracts/lyrics.schema.json`:
+
+```json
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/lyrics.schema.json",
+  "type": "object",
+  "required": ["schema_version", "duration_ms", "language", "lines"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "language": {"enum": ["ru", "en"]},
+    "lines": {"type": "array", "items": {"$ref": "#/$defs/line"}}
+  },
+  "$defs": {
+    "word": {
+      "type": "object", "required": ["text", "start_ms", "end_ms", "confidence"],
+      "additionalProperties": false,
+      "properties": {
+        "text": {"type": "string"},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "end_ms": {"type": "integer", "minimum": 1},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1}
+      }
+    },
+    "line": {
+      "type": "object", "required": ["id", "text", "start_ms", "end_ms", "confidence", "words"],
+      "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "text": {"type": "string"},
+        "start_ms": {"type": "integer", "minimum": 0},
+        "end_ms": {"type": "integer", "minimum": 1},
+        "confidence": {"type": "number", "minimum": 0, "maximum": 1},
+        "words": {"type": "array", "items": {"$ref": "#/$defs/word"}}
+      }
+    }
+  }
+}
+```
+
+Create `contracts/visualizer.schema.json`:
+
+```json
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/visualizer.schema.json",
+  "type": "object",
+  "required": ["schema_version", "theme", "background", "foreground", "show_wave"],
+  "additionalProperties": false,
+  "properties": {
+    "schema_version": {"const": 1},
+    "theme": {"enum": ["dark", "light"]},
+    "background": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "foreground": {"type": "string", "pattern": "^#[0-9A-Fa-f]{6}$"},
+    "show_wave": {"type": "boolean"},
+    "cover_asset": {"type": "string", "format": "uuid"}
+  }
+}
+```
+
+- [ ] **Step 4: Implement schema and semantic validation**
+
+Create `contracts/contracts.go` so Go can embed schemas without parent-directory `go:embed` patterns:
+
+```go
+package contracts
+
+import "embed"
+
+//go:embed *.schema.json
+var FS embed.FS
+```
+
+Create `contracts.py`:
+
+```python
+import json
+from functools import lru_cache
+from pathlib import Path
+from jsonschema import Draft202012Validator, FormatChecker
+
+ROOT = Path(__file__).resolve().parents[2] / "contracts"
+
+@lru_cache
+def validator(name: str) -> Draft202012Validator:
+    schema = json.loads((ROOT / f"{name}.schema.json").read_text(encoding="utf-8"))
+    return Draft202012Validator(schema, format_checker=FormatChecker())
+
+def validate_contract(name: str, value: dict) -> None:
+    errors = sorted(validator(name).iter_errors(value), key=lambda e: list(e.path))
+    if errors:
+        error = errors[0]
+        path = ".".join(str(part) for part in error.path)
+        raise ValueError(f"{name} contract at {path}: {error.message}")
+```
+
+Create `domain.py`:
+
+```python
+from karaoke_worker.contracts import validate_contract
+
+def validate_score(score: dict) -> None:
+    validate_contract("score", score)
+    tempos = score["tempos"]
+    if tempos[0]["time_ms"] != 0:
+        raise ValueError("first tempo must start at zero")
+    if any(a["time_ms"] >= b["time_ms"] for a, b in zip(tempos, tempos[1:])):
+        raise ValueError("tempo times must be strictly increasing")
+    track_ids = set()
+    note_ids = set()
+    for track in score["tracks"]:
+        if track["id"] in track_ids:
+            raise ValueError("duplicate track id")
+        track_ids.add(track["id"])
+        if (track["kind"] == "drums") != (track["channel"] == 9):
+            raise ValueError("drums require channel 9 and pitched tracks reject it")
+        for note in track["notes"]:
+            if note["id"] in note_ids:
+                raise ValueError("duplicate note id")
+            note_ids.add(note["id"])
+            if note["start_ms"] + note["duration_ms"] > score["duration_ms"]:
+                raise ValueError("note outside duration")
+
+def validate_lyrics(lyrics: dict) -> None:
+    validate_contract("lyrics", lyrics)
+    previous_end = 0
+    line_ids = set()
+    for line in lyrics["lines"]:
+        if line["id"] in line_ids:
+            raise ValueError("duplicate line id")
+        line_ids.add(line["id"])
+        if line["start_ms"] >= line["end_ms"] or line["end_ms"] > lyrics["duration_ms"]:
+            raise ValueError("invalid line timing")
+        if line["start_ms"] < previous_end:
+            raise ValueError("overlapping lines")
+        previous_end = line["end_ms"]
+        previous_word_end = line["start_ms"]
+        for word in line["words"]:
+            if word["start_ms"] >= word["end_ms"]:
+                raise ValueError("invalid word timing")
+            if word["start_ms"] < line["start_ms"] or word["end_ms"] > line["end_ms"]:
+                raise ValueError("word outside line")
+            if word["start_ms"] < previous_word_end:
+                raise ValueError("overlapping words")
+            previous_word_end = word["end_ms"]
+```
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `uv run --project worker pytest worker/tests/test_domain.py -q`
+Expected: 3 passed.
+
+Run:
+
+```bash
+git add contracts worker && git commit -m "feat: add versioned score and lyrics contracts"
+```
+
+---
+
+### Task 3: Go configuration, health endpoint and migrations
+
+**Files:**
+- Create: `internal/config/config.go`, `internal/config/config_test.go`
+- Create: `internal/httpapi/router.go`, `internal/httpapi/router_test.go`, `cmd/api/main.go`
+- Create: `internal/database/migrate.go`, `migrations/migrations.go`, `migrations/000001_initial.up.sql`, `migrations/000001_initial.down.sql`
+
+- [ ] **Step 1: Write failing configuration and health tests**
+
+Create `internal/config/config_test.go`:
+
+```go
+package config
+
+import "testing"
+
+func setValidEnv(t *testing.T) {
+	t.Helper()
+	t.Setenv("DATABASE_URL", "postgres://test")
+	t.Setenv("WORKER_TOKEN", "0123456789abcdef0123456789abcdef")
+	t.Setenv("S3_ENDPOINT", "http://localhost:9000")
+	t.Setenv("S3_REGION", "us-east-1")
+	t.Setenv("S3_BUCKET", "karaoke")
+	t.Setenv("S3_ACCESS_KEY", "karaoke")
+	t.Setenv("S3_SECRET_KEY", "karaoke-local-only")
+}
+
+func TestLoadRejectsShortWorkerToken(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("WORKER_TOKEN", "short")
+	if _, err := Load(); err == nil {
+		t.Fatal("expected invalid worker token error")
+	}
+}
+
+func TestLoadDefaults(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil { t.Fatal(err) }
+	if cfg.MaxSourceBytes != 1073741824 || cfg.MaxDurationMS != 1200000 {
+		t.Fatalf("unexpected defaults: %+v", cfg)
+	}
+}
+```
+
+Create `internal/httpapi/router_test.go` asserting `GET /healthz` returns 200 and `{"status":"ok"}` with content type `application/json`.
+
+- [ ] **Step 2: Verify tests fail**
+
+Run: `go test ./internal/config ./internal/httpapi`
+Expected: compile failure because `Load` and `NewRouter` are undefined.
+
+- [ ] **Step 3: Implement configuration and health route**
+
+Install the first external Go dependencies:
+
+```bash
+go get github.com/jackc/pgx/v5 github.com/pressly/goose/v3
+```
+
+`Config` contains `DatabaseURL`, `S3Endpoint`, `S3PublicEndpoint`, `S3Region`, `S3Bucket`, `S3AccessKey`, `S3SecretKey`, `WorkerToken`, `SessionTTL`, `MaxSourceBytes`, `MaxDurationMS`, `ListenAddress`. Parse durations and integers with `time.ParseDuration` and `strconv.ParseInt`; require worker tokens of at least 32 characters and all S3 values except `S3PublicEndpoint`, which defaults to `S3Endpoint`. Default `ListenAddress` to `:8080`.
+
+Implement:
+
+```go
+func NewRouter() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"status":"ok"}`))
+	})
+	return mux
+}
+```
+
+`cmd/api/main.go` loads config, opens pgxpool, runs migrations, constructs the router and shuts down on SIGINT/SIGTERM with a 10-second timeout.
+
+- [ ] **Step 4: Add the initial migration**
+
+Create `migrations/000001_initial.up.sql`:
+
+```sql
+-- +goose Up
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE TYPE production_status AS ENUM
+  ('uploaded','processing','needs_editing','rendering','published','failed','cancelled');
+CREATE TYPE job_status AS ENUM ('queued','leased','succeeded','failed','cancelled');
+CREATE TYPE job_kind AS ENUM
+  ('ingest','separate','transcribe_lyrics','transcribe_score','render_preview','render_package');
+CREATE TYPE user_role AS ENUM ('admin','editor');
+
+CREATE TABLE users (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  email text NOT NULL,
+  password_hash text NOT NULL,
+  role user_role NOT NULL,
+  active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX users_email_unique ON users (lower(email));
+
+CREATE TABLE sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  token_hash bytea NOT NULL UNIQUE CHECK (octet_length(token_hash) = 32),
+  csrf_hash bytea NOT NULL CHECK (octet_length(csrf_hash) = 32),
+  expires_at timestamptz NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE productions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  title text NOT NULL CHECK (length(trim(title)) > 0),
+  artist text NOT NULL DEFAULT '',
+  language text NOT NULL CHECK (language IN ('ru','en')),
+  status production_status NOT NULL DEFAULT 'uploaded',
+  created_by uuid NOT NULL REFERENCES users(id),
+  current_revision_id uuid,
+  published_revision_id uuid,
+  source_id uuid,
+  duration_ms bigint CHECK (duration_ms > 0),
+  last_error jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE sources (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  production_id uuid NOT NULL UNIQUE REFERENCES productions(id) ON DELETE CASCADE,
+  storage_key text NOT NULL UNIQUE,
+  sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  size_bytes bigint NOT NULL CHECK (size_bytes > 0),
+  mime text NOT NULL,
+  media_kind text CHECK (media_kind IN ('audio','video')),
+  duration_ms bigint CHECK (duration_ms > 0),
+  technical jsonb NOT NULL DEFAULT '{}',
+  deleted_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+ALTER TABLE productions ADD CONSTRAINT productions_source_fk
+  FOREIGN KEY (source_id) REFERENCES sources(id);
+
+CREATE TABLE soundfonts (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name text NOT NULL,
+  version text NOT NULL,
+  license_text text NOT NULL,
+  storage_key text NOT NULL UNIQUE,
+  sha256 text NOT NULL UNIQUE CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  created_by uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE revisions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  production_id uuid NOT NULL REFERENCES productions(id) ON DELETE CASCADE,
+  parent_id uuid REFERENCES revisions(id),
+  number bigint NOT NULL,
+  version bigint NOT NULL,
+  base_version bigint,
+  score jsonb NOT NULL,
+  lyrics jsonb NOT NULL,
+  visualizer jsonb NOT NULL,
+  settings jsonb NOT NULL DEFAULT '{}',
+  change_summary text NOT NULL DEFAULT '',
+  created_by uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (production_id, number),
+  UNIQUE (production_id, version)
+);
+ALTER TABLE productions ADD CONSTRAINT productions_current_revision_fk
+  FOREIGN KEY (current_revision_id) REFERENCES revisions(id);
+ALTER TABLE productions ADD CONSTRAINT productions_published_revision_fk
+  FOREIGN KEY (published_revision_id) REFERENCES revisions(id);
+
+CREATE TABLE jobs (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  production_id uuid NOT NULL REFERENCES productions(id) ON DELETE CASCADE,
+  revision_id uuid REFERENCES revisions(id),
+  kind job_kind NOT NULL,
+  status job_status NOT NULL DEFAULT 'queued',
+  input_hash text NOT NULL,
+  parameters jsonb NOT NULL DEFAULT '{}',
+  progress integer NOT NULL DEFAULT 0 CHECK (progress BETWEEN 0 AND 100),
+  attempts integer NOT NULL DEFAULT 0,
+  max_attempts integer NOT NULL DEFAULT 3 CHECK (max_attempts = 3),
+  available_at timestamptz NOT NULL DEFAULT now(),
+  lease_owner text,
+  lease_token_hash bytea,
+  lease_expires_at timestamptz,
+  heartbeat_at timestamptz,
+  warnings jsonb NOT NULL DEFAULT '[]',
+  error jsonb,
+  output jsonb,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  completed_at timestamptz
+);
+CREATE UNIQUE INDEX jobs_idempotency_idx
+  ON jobs (production_id, COALESCE(revision_id, '00000000-0000-0000-0000-000000000000'::uuid), kind, input_hash);
+CREATE INDEX jobs_claim_idx ON jobs (status, available_at, created_at) WHERE status = 'queued';
+
+CREATE TABLE assets (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  production_id uuid NOT NULL REFERENCES productions(id) ON DELETE CASCADE,
+  revision_id uuid REFERENCES revisions(id),
+  kind text NOT NULL,
+  storage_key text NOT NULL UNIQUE,
+  mime text NOT NULL,
+  size_bytes bigint NOT NULL CHECK (size_bytes >= 0),
+  sha256 text NOT NULL CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE packages (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  production_id uuid NOT NULL REFERENCES productions(id),
+  revision_id uuid NOT NULL REFERENCES revisions(id),
+  version bigint NOT NULL,
+  render_config_hash text NOT NULL CHECK (render_config_hash ~ '^[0-9a-f]{64}$'),
+  manifest_asset_id uuid NOT NULL REFERENCES assets(id),
+  created_by uuid NOT NULL REFERENCES users(id),
+  created_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (production_id, version)
+);
+CREATE UNIQUE INDEX packages_revision_config_idx ON packages (revision_id, render_config_hash);
+
+CREATE TABLE deletion_tasks (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  storage_key text NOT NULL UNIQUE,
+  requested_by uuid NOT NULL REFERENCES users(id),
+  attempts integer NOT NULL DEFAULT 0,
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+```
+
+Create `migrations/000001_initial.down.sql`:
+
+```sql
+-- +goose Down
+DROP TABLE IF EXISTS deletion_tasks;
+DROP TABLE IF EXISTS packages;
+DROP TABLE IF EXISTS assets;
+DROP TABLE IF EXISTS jobs;
+ALTER TABLE productions DROP CONSTRAINT IF EXISTS productions_current_revision_fk;
+ALTER TABLE productions DROP CONSTRAINT IF EXISTS productions_published_revision_fk;
+ALTER TABLE productions DROP CONSTRAINT IF EXISTS productions_source_fk;
+DROP TABLE IF EXISTS revisions;
+DROP TABLE IF EXISTS soundfonts;
+DROP TABLE IF EXISTS sources;
+DROP TABLE IF EXISTS productions;
+DROP TABLE IF EXISTS sessions;
+DROP TABLE IF EXISTS users;
+DROP TYPE IF EXISTS user_role;
+DROP TYPE IF EXISTS job_kind;
+DROP TYPE IF EXISTS job_status;
+DROP TYPE IF EXISTS production_status;
+```
+
+Create `migrations/migrations.go`:
+
+```go
+package migrations
+
+import "embed"
+
+//go:embed *.sql
+var FS embed.FS
+```
+
+`internal/database/migrate.go` calls `goose.SetBaseFS(migrations.FS)` and `goose.Up` during API startup. Use a `cmd/api -migrate-down` development-only flag guarded by `ALLOW_MIGRATION_DOWN=true` for the down/up verification.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test ./...`
+Expected: all Go tests pass.
+
+Apply migration to Docker PostgreSQL, then run down/up once and verify no error. Commit:
+
+```bash
+git add cmd internal migrations go.mod go.sum && git commit -m "feat: add api foundation and initial schema"
+```
+
+---
+
+### Task 4: Staff authentication, sessions and role authorization
+
+**Files:**
+- Create: `internal/auth/password.go`, `internal/auth/service.go`, `internal/auth/repository.go`
+- Create: `internal/auth/handler.go`, `internal/auth/middleware.go`, `internal/auth/service_test.go`
+- Modify: `internal/httpapi/router.go`, `cmd/api/main.go`
+
+- [ ] **Step 1: Write failing auth tests**
+
+Test password hashing, opaque-token hashing and role gates:
+
+```go
+func TestPasswordRoundTrip(t *testing.T) {
+	hash, err := HashPassword("correct horse battery staple")
+	if err != nil { t.Fatal(err) }
+	if !VerifyPassword(hash, "correct horse battery staple") { t.Fatal("valid password rejected") }
+	if VerifyPassword(hash, "wrong") { t.Fatal("wrong password accepted") }
+}
+
+func TestRequireEditorRejectsAnonymous(t *testing.T) {
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { t.Fatal("must not run") })
+	r := httptest.NewRequest(http.MethodGet, "/v1/productions", nil)
+	w := httptest.NewRecorder()
+	RequireEditor(next).ServeHTTP(w, r)
+	if w.Code != http.StatusUnauthorized { t.Fatalf("got %d", w.Code) }
+}
+```
+
+Add service tests using pgxmock or a real PostgreSQL transaction: login sets `HttpOnly`, `SameSite=Lax` cookie; invalid credentials return the same 401 error; logout deletes the session; expired sessions are rejected.
+
+- [ ] **Step 2: Verify auth tests fail**
+
+Run: `go test ./internal/auth -v`
+Expected: compile failure for missing auth functions.
+
+- [ ] **Step 3: Implement passwords and database-backed sessions**
+
+Install cryptography support:
+
+```bash
+go get golang.org/x/crypto
+```
+
+Encode Argon2id hashes using the standard modular-crypt representation with version 19, memory 65536 KiB, three iterations and parallelism 1. Use `golang.org/x/crypto/argon2`; compare decoded hashes with `subtle.ConstantTimeCompare`.
+
+Generate sessions from 32 crypto-random bytes, store only SHA-256(token), and set:
+
+```go
+http.SetCookie(w, &http.Cookie{
+	Name: "karaoke_session", Value: rawToken, Path: "/", HttpOnly: true,
+	SameSite: http.SameSiteLaxMode, Secure: request.TLS != nil,
+	Expires: time.Now().Add(ttl),
+})
+```
+
+Add a double-submit CSRF cookie `karaoke_csrf` with `HttpOnly: false`; mutating `/v1/` requests must match its value to `X-CSRF-Token`. Login is limited to five failures per IP and account per minute using an in-memory limiter suitable for the single API process.
+
+- [ ] **Step 4: Add routes and bootstrap admin**
+
+Routes: `POST /v1/auth/login`, `POST /v1/auth/logout`, `GET /v1/auth/me`. `GET /v1/auth/me` returns `{id,email,role}`. `RequireRole("admin")` guards soundfont routes; `RequireRole("admin","editor")` guards production/revision/package routes.
+
+On startup, if `ADMIN_EMAIL` and `ADMIN_PASSWORD` are set and no admin exists, create one; otherwise do not create a default account. Never log passwords, raw session tokens or CSRF tokens.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test ./...`
+Expected: PASS, including CSRF and expired-session tests.
+
+Commit:
+
+```bash
+git add cmd internal go.mod go.sum && git commit -m "feat: secure staff authentication and authorization"
+```
+
+---
+
+### Task 5: Productions and direct S3 source upload
+
+**Files:**
+- Create: `internal/storage/s3.go`, `internal/storage/s3_test.go`
+- Create: `internal/productions/model.go`, `internal/productions/repository.go`
+- Create: `internal/productions/service.go`, `internal/productions/handler.go`, `internal/productions/service_test.go`
+
+- [ ] **Step 1: Write failing upload workflow tests**
+
+Cover:
+
+1. `POST /v1/productions` creates `uploaded` metadata with title, artist and language `ru`/`en`.
+2. `POST /v1/productions/{id}/source-upload` accepts declared MIME/size and returns a five-minute presigned PUT URL.
+3. Declared size over `MaxSourceBytes` returns 413.
+4. `POST /v1/productions/{id}/source-complete` requires the expected S3 object, verifies actual size and SHA-256, then creates an `ingest` job.
+5. Repeating `source-complete` with the same SHA-256 returns the existing ingest job instead of duplicating it.
+6. A user cannot access another production by guessing its UUID unless they are an admin or its creator.
+
+Use MinIO integration for object existence and hash; use repository fakes for handler error mapping.
+
+- [ ] **Step 2: Verify the new tests fail**
+
+Run: `go test ./internal/productions ./internal/storage -v`
+Expected: missing package implementation failure.
+
+- [ ] **Step 3: Implement S3 storage**
+
+Install the S3 SDK:
+
+```bash
+go get github.com/aws/aws-sdk-go-v2 github.com/aws/aws-sdk-go-v2/config github.com/aws/aws-sdk-go-v2/credentials github.com/aws/aws-sdk-go-v2/service/s3
+```
+
+Use AWS SDK Go v2 with `BaseEndpoint`, path-style addressing and static credentials. Expose only:
+
+```go
+type Store interface {
+	PresignPut(ctx context.Context, key, contentType string, size int64, ttl time.Duration) (string, error)
+	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
+	Head(ctx context.Context, key string) (ObjectInfo, error)
+	Delete(ctx context.Context, key string) error
+}
+```
+
+Construct two presigning clients over the same bucket: the internal client uses `S3Endpoint` for worker URLs and the public client uses `S3PublicEndpoint` for browser URLs. `Head` and streaming hash verification use the internal client. Browser upload/source-preview handlers use public URLs; `/internal/v1/assets/sign` uses internal URLs. Never change the host of an already signed URL, because that invalidates its signature.
+
+`ObjectInfo` contains `Size`, `SHA256`, `ContentType`. Upload completion computes SHA-256 by streaming S3 content, never loading the entire source into memory. Object keys use the concrete pattern `sources/{production_uuid}/{sha256}` and reject empty keys, absolute paths and `..` segments.
+
+- [ ] **Step 4: Implement production handlers**
+
+Endpoints:
+
+```text
+POST   /v1/productions
+GET    /v1/productions
+GET    /v1/productions/{id}
+PATCH /v1/productions/{id}
+POST   /v1/productions/{id}/source-upload
+POST   /v1/productions/{id}/source-complete
+DELETE /v1/productions/{id}/source
+GET    /v1/productions/{id}/source-url
+```
+
+Deletion requires admin, succeeds only when no published package depends on the source, deletes the S3 object after the DB transaction and records an outbox-style cleanup on S3 failure. Source preview is a ten-minute GET URL available only to authorized staff.
+
+`PATCH` accepts only title, artist and ru/en language; render copies these values into the new package manifest without mutating old manifests. Source upload accepts only filenames ending in `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.mp4`, `.mkv` or `.webm` (case-insensitive). MIME and declared size are preliminary checks; FFprobe remains authoritative. Reject path separators in the original filename and use only the server-generated object key.
+
+- [ ] **Step 5: Verify and commit**
+
+Run PostgreSQL/MinIO integration tests, then `go test ./...`.
+Expected: PASS and no duplicate ingest job after two completion calls.
+
+Commit:
+
+```bash
+git add internal migrations && git commit -m "feat: ingest productions through direct s3 uploads"
+```
+
+---
+
+### Task 6: Durable jobs, leases and worker protocol
+
+**Files:**
+- Create: `internal/jobs/model.go`, `internal/jobs/repository.go`, `internal/jobs/service.go`
+- Create: `internal/jobs/handler.go`, `internal/jobs/service_test.go`, `internal/jobs/handler_test.go`
+- Create: `worker/karaoke_worker/api_client.py`, `worker/karaoke_worker/main.py`
+- Test: `worker/tests/test_api_client.py`
+
+- [ ] **Step 1: Write failing lease and stale-worker tests**
+
+Go tests must prove:
+
+- Two concurrent claims return different jobs using `FOR UPDATE SKIP LOCKED`.
+- Claim sets `leased`, a 15-minute expiry and a random 256-bit lease token hash.
+- Heartbeat with the correct token extends expiry; a stale token returns 409.
+- Each successful claim increments `attempts` once. `RequeueExpired` changes expired leased jobs to queued without changing attempts; the next claim performs the increment.
+- A retryable failure is requeued with exponential delay until three attempts, then becomes failed and marks production failed.
+- A non-retryable failure becomes failed immediately.
+- Completion with a stale token cannot modify artifacts or production state.
+
+- [ ] **Step 2: Run tests and verify failure**
+
+Run: `go test ./internal/jobs -v`
+Expected: undefined job repository/service failure.
+
+- [ ] **Step 3: Implement the queue and routes**
+
+Routes:
+
+```text
+GET  /v1/jobs?production_id=...
+POST /v1/jobs/{id}/cancel
+POST /v1/jobs/{id}/retry
+POST /internal/v1/jobs/claim
+POST /internal/v1/jobs/{id}/heartbeat
+POST /internal/v1/jobs/{id}/checkpoint
+POST /internal/v1/jobs/{id}/complete
+POST /internal/v1/jobs/{id}/fail
+POST /internal/v1/assets/sign
+```
+
+Use constant-time worker-token comparison and separate lease-token verification. Job progress is an integer 0–100. Checkpoints store structured warnings and asset metadata in a transaction. `complete` enqueues the next automatic stage; `transcribe_score` instead sets production to `needs_editing`. Cancelling the active pipeline job sets its production to `cancelled`; retry resets it to `processing`. Cancelling a preview does not cancel the production.
+
+- [ ] **Step 4: Add the typed Python client and polling loop**
+
+Create `api_client.py` using `httpx.Client`, bounded retries for connection errors only, and methods `claim`, `heartbeat`, `checkpoint`, `complete`, `fail`, `download`, `upload`. Build the `Authorization` header as `"Bearer " + config.worker_token` and never include tokens in exception strings.
+
+Create `main.py`:
+
+```python
+def run_forever(config, client, dispatcher) -> None:
+    while not client.stopped:
+        job = client.claim()
+        if job is None:
+            client.interruptible_sleep(2.0)
+            continue
+        try:
+            dispatcher.dispatch(job)
+        except Exception as exc:
+            client.fail(job, classify_error(exc))
+```
+
+The dispatcher heartbeat runs in a background thread every 30 seconds; a lost heartbeat raises `LeaseLost` and stops further publication. Log job ID, kind, attempt and elapsed time, never credentials.
+
+- [ ] **Step 5: Test client and commit**
+
+Use `httpx.MockTransport` to verify 204 claim polling, 409 lease handling and non-retryable 400 handling. Run:
+
+```bash
+go test ./...
+uv run --project worker pytest worker/tests/test_api_client.py -q
+```
+
+Expected: PASS. Commit Go and Python queue changes with `feat: add durable cpu worker job protocol`.
+
+---
+
+### Task 7: FFmpeg ingest and Demucs separation
+
+**Files:**
+- Create: `worker/karaoke_worker/adapters/ffmpeg.py`, `worker/karaoke_worker/adapters/demucs.py`
+- Create: `worker/karaoke_worker/adapters/base.py`, `worker/karaoke_worker/pipeline.py`
+- Test: `worker/tests/test_ffmpeg.py`, `worker/tests/test_demucs.py`, `worker/tests/fixtures/tone.wav`
+
+- [ ] **Step 1: Write failing subprocess contract tests**
+
+Mock the shared `run_bounded` adapter boundary and assert FFprobe uses JSON output, ingest limits duration to `MAX_DURATION_MS`, and normalized output is 44.1 kHz stereo PCM. A missing audio stream raises `StageError("missing_audio", retryable=False)`.
+
+Demucs test:
+
+```python
+import subprocess
+import sys
+from karaoke_worker.adapters.demucs import separate
+
+def test_demucs_cpu_command(tmp_path, monkeypatch):
+    source = tmp_path / "source.wav"
+    source.write_bytes(b"test")
+    calls = []
+    def fake_run(command, timeout, cancel_event):
+        calls.append(command)
+        stem_dir = tmp_path / "out" / "htdemucs" / "source"
+        stem_dir.mkdir(parents=True)
+        for name in ("vocals", "drums", "bass", "other"):
+            (stem_dir / f"{name}.wav").write_bytes(b"RIFF")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+    monkeypatch.setattr("karaoke_worker.adapters.demucs.run_bounded", fake_run)
+    separate(source, tmp_path / "out", model="htdemucs")
+    assert calls[0][:3] == [sys.executable, "-m", "demucs"]
+    assert "--device" in calls[0] and "cpu" in calls[0]
+    assert calls[0][calls[0].index("-n") + 1] == "htdemucs"
+```
+
+Also test that all four expected stems are required and stem paths cannot escape the job workspace.
+
+- [ ] **Step 2: Run adapter tests and verify failure**
+
+Run: `uv run --project worker pytest worker/tests/test_ffmpeg.py worker/tests/test_demucs.py -q`
+Expected: import failure.
+
+- [ ] **Step 3: Implement bounded media adapters**
+
+Create `base.py` with `StageError(code,message,retryable)` and `run_bounded(command,timeout,cancel_event)` using process groups, captured bounded logs and cancellation termination. Never invoke a shell.
+
+FFmpeg ingest:
+
+```text
+ffprobe -v error -show_streams -show_format -of json source.wav
+ffmpeg -nostdin -y -i source.wav -map 0:a:0 -ar 44100 -ac 2 -sample_fmt s16 working.wav
+```
+
+Demucs:
+
+```text
+python -m demucs -n htdemucs --device cpu -o stems working.wav
+```
+
+Return typed artifacts with relative key, MIME, size and SHA-256. FFmpeg exits, model import failures and invalid outputs become structured `StageError` values; only timeout/process interruption may be retryable.
+
+- [ ] **Step 4: Implement stage orchestration**
+
+`pipeline.py` dispatches `ingest` and `separate`, downloads source artifacts into a per-job temporary directory, uploads results to deterministic keys `productions/{id}/working/{stage}/{input_hash}/{filename}`, checkpoints warnings and completes with stage output. Existing output with matching hash is reused.
+
+On `ingest.complete`, Go stores duration and enqueues `separate`; on `separate.complete`, Go enqueues `transcribe_lyrics`. `transcribe_lyrics.complete` enqueues `transcribe_score`.
+
+- [ ] **Step 5: Run real media smoke test and commit**
+
+Generate a two-second tone using FFmpeg and run ingest + Demucs on CPU. Mark Demucs `slow`; assert four non-empty WAV files with matching duration within 20 ms.
+
+Run fast tests plus the slow test once, then commit:
+
+```bash
+uv sync --project worker --extra dev --extra media
+uv run --project worker pytest -m 'not slow'
+uv run --project worker pytest worker/tests/test_demucs.py -m slow -q
+git add worker && git commit -m "feat: add cpu media ingest and stem separation"
+```
+
+---
+
+### Task 8: Russian/English lyrics with word timing
+
+**Files:**
+- Create: `worker/karaoke_worker/adapters/whisper.py`, `worker/karaoke_worker/lyrics.py`
+- Test: `worker/tests/test_whisper.py`, `worker/tests/test_lyrics.py`
+
+- [ ] **Step 1: Write failing transcription normalization tests**
+
+Use fake whisper segments with two words. Assert the output contract, rounded integer milliseconds, language and confidence. Tests must cover empty words, unsupported `language=de`, out-of-order words and text preservation.
+
+Example:
+
+```python
+from dataclasses import dataclass
+from karaoke_worker.domain import validate_lyrics
+from karaoke_worker.lyrics import normalize_transcription
+
+@dataclass
+class FakeInfo:
+    language: str
+
+@dataclass
+class FakeWord:
+    text: str
+    start: float
+    end: float
+    probability: float
+
+@dataclass
+class FakeSegment:
+    text: str
+    start: float
+    end: float
+    words: list[FakeWord]
+
+def test_words_become_versioned_lyrics():
+    result = normalize_transcription(FakeInfo("ru"), [FakeSegment("Привет", 0.01, 0.49, [
+        FakeWord("Привет", 0.01, 0.49, 0.82)
+    ])], duration_ms=1000)
+    assert result["schema_version"] == 1
+    assert result["lines"][0]["words"][0] == {
+        "text": "Привет", "start_ms": 10, "end_ms": 490, "confidence": 0.82
+    }
+    validate_lyrics(result)
+```
+
+- [ ] **Step 2: Verify failure**
+
+Run: `uv run --project worker pytest worker/tests/test_whisper.py worker/tests/test_lyrics.py -q`
+Expected: import failure.
+
+- [ ] **Step 3: Implement faster-whisper adapter**
+
+Instantiate once per worker process:
+
+```python
+WhisperModel(model_name, device="cpu", compute_type="int8", cpu_threads=cpu_threads)
+segments, info = model.transcribe(
+    str(vocals_path), word_timestamps=True, vad_filter=True,
+    condition_on_previous_text=False,
+)
+```
+
+Reject detected languages other than `ru` and `en` with `unsupported_language`. Consume segments only once. Empty transcription creates `lines: []` and warning `lyrics_empty`; a segment without words creates one segment-sized word only when its text is non-empty and adds `word_timing_estimated`. Clamp rounding to production duration and reject rather than silently repair inverted intervals.
+
+- [ ] **Step 4: Persist lyrics draft and warnings**
+
+On completion, store `lyrics/draft.json` at `productions/{id}/working/transcribe_lyrics/{input_hash}/lyrics.json`. Create or update the initial working revision only after the score stage also completes. Preserve ASR warnings on the job and revision.
+
+Add a slow test using a short generated Russian speech file and `tiny` model. Assert contract validity and report detected language/confidence; do not snapshot probabilistic text.
+
+- [ ] **Step 5: Verify and commit**
+
+Run:
+
+```bash
+uv run --project worker pytest -m 'not slow'
+uv run --project worker pytest worker/tests/test_whisper.py -m slow -q
+```
+
+Expected: fast tests pass and the real CPU test produces a valid document. Commit with `feat: transcribe russian and english lyrics with word timing`.
+
+---
+
+### Task 9: Score transcription, tempo map, MIDI and MusicXML
+
+**Files:**
+- Create: `worker/karaoke_worker/adapters/basic_pitch.py`, `worker/karaoke_worker/adapters/rhythm.py`
+- Create: `worker/karaoke_worker/score/timing.py`, `worker/karaoke_worker/score/midi.py`, `worker/karaoke_worker/score/musicxml.py`
+- Create: `worker/karaoke_worker/score/builder.py`
+- Test: `worker/tests/test_score_timing.py`, `worker/tests/test_midi.py`, `worker/tests/test_score_builder.py`
+
+- [ ] **Step 1: Write failing tempo and round-trip tests**
+
+`test_score_timing.py`:
+
+```python
+def test_tempo_map_converts_across_tempo_change():
+    tempos = [Tempo(0, 120.0), Tempo(1000, 60.0)]
+    assert ms_to_tick(0, tempos, 480) == 0
+    assert ms_to_tick(1000, tempos, 480) == 960
+    assert ms_to_tick(2000, tempos, 480) == 1440
+    assert tick_to_ms(1440, tempos, 480) == 2000
+```
+
+MIDI tests assert note-off precedes note-on at equal ticks, drums use channel 9, program/volume/pan are written and MIDI→canonical score preserves pitch/start/duration/velocity. MusicXML tests parse output with music21 and compare note count and pitches.
+
+- [ ] **Step 2: Run score tests and verify failure**
+
+Run: `uv run --project worker pytest worker/tests/test_score_timing.py worker/tests/test_midi.py -q`
+Expected: import failure.
+
+- [ ] **Step 3: Implement deterministic score exports**
+
+Implement `score/timing.py`:
+
+```python
+from dataclasses import dataclass
+
+@dataclass(frozen=True)
+class Tempo:
+    time_ms: int
+    bpm: float
+
+def ms_to_tick(ms: int, tempos: list[Tempo], ppq: int) -> int:
+    if ms < 0 or ppq <= 0 or not tempos or tempos[0].time_ms != 0:
+        raise ValueError("invalid tempo conversion input")
+    ticks = 0.0
+    for index, tempo in enumerate(tempos):
+        if ms <= tempo.time_ms:
+            break
+        next_ms = tempos[index + 1].time_ms if index + 1 < len(tempos) else ms
+        end_ms = min(ms, next_ms)
+        ticks += ppq * tempo.bpm * (end_ms - tempo.time_ms) / 60000.0
+    return round(ticks)
+
+def tick_to_ms(tick: int, tempos: list[Tempo], ppq: int) -> int:
+    if tick < 0 or ppq <= 0 or not tempos or tempos[0].time_ms != 0:
+        raise ValueError("invalid tempo conversion input")
+    remaining = float(tick)
+    for index, tempo in enumerate(tempos):
+        if index + 1 == len(tempos):
+            return round(tempo.time_ms + remaining * 60000.0 / (ppq * tempo.bpm))
+        next_tempo = tempos[index + 1]
+        segment_ticks = ppq * tempo.bpm * (next_tempo.time_ms - tempo.time_ms) / 60000.0
+        if remaining <= segment_ticks:
+            return round(tempo.time_ms + remaining * 60000.0 / (ppq * tempo.bpm))
+        remaining -= segment_ticks
+    raise AssertionError("unreachable tempo map")
+```
+
+Implement piecewise conversion using `ticks = ppq * bpm * delta_ms / 60000`, rounding only at segment boundaries. MIDI writer uses mido, absolute event ordering by `(tick, event_priority, pitch)` where note-off priority is 0 and note-on priority is 1. Use a tempo meta track, one track per canonical track and explicit end-of-track events.
+
+MusicXML writer uses music21 `Score`, `Part`, `Note`, `MetronomeMark` and instrument metadata; offsets and quarter lengths derive from the same tempo conversion. Drum tracks use `Unpitched` with the stored MIDI display pitch. Never export muted tracks as sounding notes; retain them in canonical JSON.
+
+- [ ] **Step 4: Implement Basic Pitch and rhythm drafts**
+
+Run Basic Pitch CLI without a shell:
+
+```text
+basic-pitch basic-pitch-output bass.wav --save-midi --save-note-events
+```
+
+Locate exactly one generated MIDI per stem and read note start/end seconds through pretty_midi. Create separate tracks for bass and other; vocals creates a muted reference-melody track. Empty output adds `notes_empty` and keeps a valid empty track.
+
+Use librosa on `working.wav` for a single initial tempo rounded to three decimals. On drums, `onset_detect` produces channel-9 notes with pitch 36, duration 80 ms and velocity scaled from onset strength to 1–127. Every generated note/track ID uses UUIDv5 with job input hash and stable index, making regeneration deterministic.
+
+Combine into score version 1, validate it and save MIDI, MusicXML and JSON under deterministic stage keys. Completion creates the initial revision from both score and lyrics, then sets `needs_editing`.
+
+- [ ] **Step 5: Verify and commit**
+
+Run unit tests and one slow Basic Pitch test on a generated scale. Confirm detected notes are reported but assert only structure/duration, not an unrealistic exact transcription. Commit with `feat: create editable score drafts and notation exports`.
+
+---
+
+### Task 10: Immutable revisions and optimistic editing API
+
+**Files:**
+- Create: `internal/revisions/model.go`, `internal/revisions/repository.go`
+- Create: `internal/revisions/service.go`, `internal/revisions/handler.go`
+- Test: `internal/revisions/service_test.go`, `internal/revisions/handler_test.go`
+- Create: `internal/contracts/validate.go`, `internal/contracts/validate_test.go`
+
+- [ ] **Step 1: Write failing revision tests**
+
+Cover:
+
+- Reading a revision returns score, lyrics, visualizer, metadata and numeric version.
+- Saving with current `base_version` creates a new child revision and increments version.
+- Two saves with the same version: one succeeds and one returns 409 with `current_version`.
+- Score/lyrics failing JSON Schema or semantic invariants returns 422 with a stable field path.
+- Published revisions cannot be mutated; editing one creates a separate draft child.
+- Revision comparison returns changed tracks, notes and lyric lines by UUID, not array position.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `go test ./internal/revisions ./internal/contracts -v`
+Expected: missing implementation.
+
+- [ ] **Step 3: Implement contract validation in Go**
+
+Install the validator:
+
+```bash
+go get github.com/santhosh-tek/jsonschema/v6
+```
+
+Use `github.com/santhosh-tek/jsonschema/v6` with `contracts.FS` from Task 2. Implement semantic checks matching Task 2 exactly. Add cross-language fixture tests so the same invalid word and note return equivalent field paths in Python and Go.
+
+- [ ] **Step 4: Implement revision routes**
+
+```text
+GET /v1/productions/{id}/revisions
+GET /v1/revisions/{id}
+POST /v1/revisions/{id}/children
+GET /v1/revisions/{id}/diff?against=8b2c7048-23ef-45aa-9767-efabf17fbf55
+```
+
+Child request contains `base_version`, `score`, `lyrics`, `visualizer` and `change_summary`. Use a serializable transaction or row lock on the parent/current production revision. Store canonical JSON as `jsonb`; assign server UUID/time and never trust client-created revision IDs.
+
+- [ ] **Step 5: Verify and commit**
+
+Run: `go test ./...` and Python contract tests.
+Expected: all contract and concurrency tests pass. Commit with `feat: version score and lyrics edits safely`.
+
+---
+
+### Task 11: SoundFonts, previews, rendering and package publication
+
+**Files:**
+- Create: `worker/karaoke_worker/adapters/fluidsynth.py`, `worker/karaoke_worker/package.py`, `worker/karaoke_worker/adapters/video.py`
+- Create: `worker/karaoke_worker/manifest.py`
+- Create: `internal/packages/model.go`, `internal/packages/repository.go`, `internal/packages/service.go`, `internal/packages/handler.go`
+- Create: `contracts/manifest.schema.json`
+- Test: `worker/tests/test_fluidsynth.py`, `worker/tests/test_package.py`, `internal/packages/service_test.go`
+
+- [ ] **Step 1: Write failing rendering and publication tests**
+
+Test exact FluidSynth arguments, missing SoundFont as non-retryable, no shell invocation and bounded rendering. Package tests create a tiny valid score/lyrics and assert all required files, relative paths, MIME, size and SHA-256. Reject duration drift greater than `round(1000 / video_fps)` ms, missing files and `..` paths.
+
+Go publication tests prove:
+
+- Only an editor/admin can request render.
+- Render input is an immutable revision plus a configuration hash.
+- Publishing twice for the same revision/config returns the same package.
+- Missing/failed validation never changes production to published.
+- A new draft does not alter the currently published package.
+- A score containing zero audible notes returns 422 unless the render request explicitly contains `allow_empty_score: true`; the UI requires a separate intentional-silence confirmation in that case.
+
+- [ ] **Step 2: Run tests and verify failure**
+
+Run:
+
+```bash
+uv run --project worker pytest worker/tests/test_fluidsynth.py worker/tests/test_package.py -q
+go test ./internal/packages -v
+```
+
+Expected: missing renderer/package implementation.
+
+- [ ] **Step 3: Implement SoundFont management and previews**
+
+Admin routes:
+
+```text
+GET /v1/soundfonts
+POST /v1/soundfonts/upload
+POST /v1/soundfonts/complete
+GET /v1/soundfonts/{id}/url
+```
+
+Store name, version, license text, SHA-256 and immutable S3 key. Reject duplicate hashes. Preview request `POST /v1/revisions/{id}/previews` contains `start_ms`, `end_ms` (maximum 30 seconds), `soundfont_id` and track volumes. FluidSynth renders the selected range by exporting a clipped temporary MIDI whose events are shifted to zero; the saved revision and its timestamps remain unchanged.
+
+FluidSynth command:
+
+```text
+fluidsynth -ni -F preview.wav -r 44100 soundfont.sf2 score.mid
+```
+
+- [ ] **Step 4: Implement final audio and video**
+
+The object layout is exactly:
+
+```text
+manifest.json
+cover.jpg
+audio/accompaniment.flac
+audio/accompaniment.m4a
+video/final.mp4
+score/score.mid
+score/score.musicxml
+lyrics/cues.vtt
+lyrics/words.json
+visualizer.json
+```
+
+The manifest's `files` array lists every file except `manifest.json` itself, avoiding a self-referential hash.
+
+Render the full MIDI to WAV, then create:
+
+```text
+ffmpeg -i rendered.wav -c:a flac accompaniment.flac
+ffmpeg -i rendered.wav -c:a aac -b:a 192k accompaniment.m4a
+```
+
+For audio sources, generate 1280×720 30-fps `final.mp4` using a solid theme background and `showwaves`, overlaying the cover and mapping synthesized audio. For compatible H.264 video sources, copy the video stream and replace audio. Otherwise transcode with libx264 at no more than 1920×1080. All commands use `-shortest`, AAC 192k, yuv420p and faststart.
+
+Create `contracts/manifest.schema.json`:
+
+```json
+{
+  "$schema": "https://json-schema.org/2020-12/schema",
+  "$id": "https://karaoke.local/contracts/manifest.schema.json",
+  "type": "object",
+  "required": ["format_version", "package_id", "revision_id", "title", "artist", "language", "duration_ms", "soundfont", "renderer_versions", "files"],
+  "additionalProperties": false,
+  "properties": {
+    "format_version": {"const": 1},
+    "package_id": {"type": "string", "format": "uuid"},
+    "revision_id": {"type": "string", "format": "uuid"},
+    "title": {"type": "string", "minLength": 1},
+    "artist": {"type": "string"},
+    "language": {"enum": ["ru", "en"]},
+    "duration_ms": {"type": "integer", "minimum": 1},
+    "soundfont": {
+      "type": "object", "required": ["id", "version", "sha256"], "additionalProperties": false,
+      "properties": {
+        "id": {"type": "string", "format": "uuid"},
+        "version": {"type": "string", "minLength": 1},
+        "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+      }
+    },
+    "renderer_versions": {"type": "object", "minProperties": 1, "additionalProperties": {"type": "string"}},
+    "files": {
+      "type": "array", "minItems": 9,
+      "items": {
+        "type": "object", "required": ["path", "mime", "size_bytes", "sha256"], "additionalProperties": false,
+        "properties": {
+          "path": {"type": "string", "pattern": "^[^/\\\\]+(/[^/\\\\]+)*$"},
+          "mime": {"type": "string", "pattern": "^[^/]+/[^/]+$"},
+          "size_bytes": {"type": "integer", "minimum": 0},
+          "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+        }
+      }
+    }
+  }
+}
+```
+
+Save `cues.vtt`, `words.json`, `score.mid`, `score.musicxml`, `visualizer.json`, `cover.jpg` and manifest. Use an uploaded cover or generate `cover.jpg` from the visualizer theme when none was supplied. Include model/renderer versions and SoundFont hash in render configuration.
+
+- [ ] **Step 5: Implement publication and verify**
+
+Routes:
+
+```text
+POST /v1/revisions/{id}/render
+GET  /v1/productions/{id}/packages
+GET  /v1/packages/{id}
+GET  /v1/packages/{id}/files/{path}
+GET  /v1/packages/{id}/download
+```
+
+`files` returns signed S3 redirects and validates the path against manifest entries. `download` streams a ZIP built from manifest files without writing another package copy. Publish DB state only after every object and invariant passes.
+
+Run Go/Python tests and render a five-second fixture. Expected: package validation passes and FFprobe detects H.264/AAC with no original source audio. Commit with `feat: render and publish reproducible karaoke packages`.
+
+---
+
+### Task 12: Web shell, login, upload and job monitoring
+
+**Files:**
+- Create: `web/index.html`, `web/vite.config.ts`, `web/vitest.setup.ts`, `web/tsconfig.json`, `web/src/main.tsx`, `web/src/App.tsx`
+- Create: `web/src/api/client.ts`, `web/src/api/productions.ts`, `web/src/api/jobs.ts`
+- Create: `web/src/auth/AuthProvider.tsx`, `web/src/auth/LoginPage.tsx`, `web/src/auth/RequireStaff.tsx`
+- Create: `web/src/productions/UploadPage.tsx`, `web/src/productions/JobProgress.tsx`, `web/src/productions/ProductionsPage.tsx`
+- Create: `internal/httpapi/spa.go`
+- Modify: `internal/httpapi/router.go`, `internal/config/config.go`
+- Test: `web/src/auth/LoginPage.test.tsx`, `web/src/productions/UploadPage.test.tsx`, `web/src/productions/JobProgress.test.tsx`
+
+- [ ] **Step 1: Write failing browser-component tests**
+
+Test successful login, invalid credentials without leaking details, CSRF header propagation, direct S3 upload with progress, 413 source rejection and polling that stops on `needs_editing`, `failed` or `cancelled`.
+
+Example:
+
+```tsx
+it('stops polling when editing is required', async () => {
+  vi.useFakeTimers()
+  const jobs = vi.fn()
+    .mockResolvedValueOnce({status: 'processing', progress: 40})
+    .mockResolvedValueOnce({status: 'needs_editing', progress: 100})
+  render(<JobProgress productionId="p1" load={jobs} />)
+  await vi.advanceTimersByTimeAsync(0)
+  expect(screen.getByText('Обработка 40%')).toBeInTheDocument()
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(screen.getByText('Требуется редактирование')).toBeInTheDocument()
+  await vi.advanceTimersByTimeAsync(10000)
+  expect(jobs).toHaveBeenCalledTimes(2)
+  vi.useRealTimers()
+})
+```
+
+- [ ] **Step 2: Run tests and verify failure**
+
+Run: `cd web && npm test -- --run`
+Expected: missing component failure.
+
+- [ ] **Step 3: Implement typed API and auth**
+
+Create `web/vitest.setup.ts` with `import '@testing-library/jest-dom/vitest';`. Create `vite.config.ts`:
+
+```ts
+import { defineConfig } from 'vitest/config'
+import react from '@vitejs/plugin-react'
+
+export default defineConfig({
+  plugins: [react()],
+  server: {proxy: {'/v1': 'http://localhost:8080', '/healthz': 'http://localhost:8080'}},
+  test: {environment: 'jsdom', setupFiles: ['./vitest.setup.ts'], restoreMocks: true},
+})
+```
+
+Create `web/src/api/client.ts`:
+
+```ts
+export class ApiError extends Error {
+  constructor(public status: number, public code: string, message: string) {
+    super(message)
+  }
+}
+
+function csrfToken(): string {
+  return document.cookie.split('; ')
+    .find((part) => part.startsWith('karaoke_csrf='))?.split('=')[1] ?? ''
+}
+
+export async function apiFetch<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const headers = new Headers(init.headers)
+  if (init.body && !(init.body instanceof FormData)) headers.set('Content-Type', 'application/json')
+  if (init.method && !['GET', 'HEAD', 'OPTIONS'].includes(init.method.toUpperCase())) {
+    headers.set('X-CSRF-Token', decodeURIComponent(csrfToken()))
+  }
+  const response = await fetch(path, {...init, headers, credentials: 'same-origin'})
+  if (!response.ok) {
+    const problem = await response.json().catch(() => ({}))
+    throw new ApiError(response.status, problem.code ?? 'http_error', problem.message ?? response.statusText)
+  }
+  if (response.status === 204) return undefined as T
+  return response.json() as Promise<T>
+}
+```
+
+`AuthProvider` loads `/v1/auth/me`; `RequireStaff` permits only admin/editor. Add accessible Russian labels, keyboard focus and a responsive navigation shell.
+
+- [ ] **Step 4: Implement upload and progress**
+
+Upload flow: metadata → create production → presign → `XMLHttpRequest` PUT with progress → source-complete. Poll current production/jobs every two seconds only while active. Display stage, percent, attempt, elapsed time and warnings. Failed jobs show the readable message and retry button only when allowed; cancellation requires confirmation.
+
+Add `WebDist` to Go configuration with default `./web/dist`. Mount `SPAHandler(WebDist)` after API routes:
+
+```go
+func SPAHandler(dist string) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.NotFound(w, r)
+			return
+		}
+		clean := path.Clean("/" + r.URL.Path)
+		candidate := filepath.Join(dist, filepath.FromSlash(clean))
+		if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+			http.ServeFile(w, r, candidate)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(dist, "index.html"))
+	})
+}
+```
+
+When `web/dist` is absent during API-only tests, register only API routes; production startup requires `index.html`. Add tests for SPA fallback and rejection of a path containing `..` after URL cleaning.
+
+- [ ] **Step 5: Verify production build and commit**
+
+Run: `cd web && npm test && npm run build`
+Expected: all tests pass and Vite emits a production bundle. Commit with `feat: add staff upload and processing web workflow`.
+
+---
+
+### Task 13: Piano roll, score tools and autosave
+
+**Files:**
+- Create: `web/src/editor/types.ts`, `web/src/editor/scoreReducer.ts`, `web/src/editor/geometry.ts`, `web/scripts/generate-contracts.mjs`
+- Create: `web/src/editor/PianoRoll.tsx`, `web/src/editor/TrackPanel.tsx`, `web/src/editor/NoteInspector.tsx`, `web/src/editor/TempoEditor.tsx`
+- Create: `web/src/editor/RevisionProvider.tsx`, `web/src/editor/EditorPage.tsx`, `web/src/editor/editor.css`
+- Test: `web/src/editor/scoreReducer.test.ts`, `web/src/editor/geometry.test.ts`, `web/src/editor/RevisionProvider.test.tsx`, `web/src/editor/PianoRoll.test.tsx`
+
+- [ ] **Step 1: Write failing editor-state tests**
+
+Cover add/move/resize/copy/delete, velocity and program edits, quantize, mute/solo, tempo change, undo/redo and 500 ms autosave. Verify stale 409 responses preserve local edits and offer reload/copy rather than overwriting.
+
+Example:
+
+```ts
+it('moves a note and supports undo', () => {
+  const initial = makeScore()
+  const moved = scoreReducer(initial, {
+    type: 'note/moved', trackId: 'bass', noteId: 'n1', pitch: 45, startMs: 500,
+  })
+  expect(moved.present.tracks[0].notes[0]).toMatchObject({pitch: 45, start_ms: 500})
+  expect(scoreReducer(moved, {type: 'history/undo'}).present).toEqual(initial)
+})
+```
+
+- [ ] **Step 2: Run tests and verify failure**
+
+Run: `cd web && npm test -- src/editor`
+Expected: missing editor modules.
+
+- [ ] **Step 3: Implement pure score state and geometry**
+
+Create `web/scripts/generate-contracts.mjs`:
+
+```js
+import {readFile, writeFile} from 'node:fs/promises'
+import {compile} from 'json-schema-to-typescript'
+
+const output = []
+for (const [name, type] of [['score', 'Score'], ['lyrics', 'Lyrics'], ['visualizer', 'Visualizer'], ['manifest', 'Manifest']]) {
+  const schema = JSON.parse(await readFile(new URL(`../../contracts/${name}.schema.json`, import.meta.url), 'utf8'))
+  output.push(await compile(schema, type, {bannerComment: ''}))
+}
+await writeFile(new URL('../src/editor/types.ts', import.meta.url), output.join('\n'))
+```
+
+Add `"generate:contracts": "node scripts/generate-contracts.mjs"` to `web/package.json`, run `cd web && npm run generate:contracts`, and commit the generated `web/src/editor/types.ts`.
+
+`History<T>` contains `past`, `present`, `future`, limited to 100 entries. Clamp pitch 0–127, velocity 1–127 and note end to duration. Pure geometry functions convert milliseconds/pitch to canvas coordinates and back using one zoom/scroll context.
+
+- [ ] **Step 4: Implement accessible editor interactions**
+
+Use canvas for grid/notes and HTML controls for track/inspector fields. Pointer capture supports move and resize; Shift adds to selection, Delete removes and Ctrl/Cmd+Z undoes. Quantize uses nearest beat from tempo map and preserves note duration. Track panel edits name, program, volume, pan, channel and mute/solo. `muted` is persisted in the score; solo is an ephemeral set of track IDs in editor state and is not added to schema version 1. Tempo editor preserves chronological order.
+
+At viewport width below 768 px, hide piano roll with a clear Russian explanation while retaining status, lyrics and preview. Tablet landscape and desktop retain full editing.
+
+- [ ] **Step 5: Implement revision persistence and verify**
+
+`RevisionProvider` debounces changes by 500 ms, sends `base_version`, updates version on success and exposes `saving`, `saved`, `offline`, `conflict` states. On conflict, download a local JSON copy and display current server version.
+
+Run: `cd web && npm test -- src/editor && npm run build`
+Expected: PASS. Commit with `feat: add collaborative-safe piano roll editor`.
+
+---
+
+### Task 14: Lyrics timeline, metadata and synchronized preview
+
+**Files:**
+- Create: `web/src/editor/lyricsReducer.ts`, `web/src/editor/LyricsEditor.tsx`, `web/src/editor/LyricsTimeline.tsx`
+- Create: `web/src/editor/VisualizerSettings.tsx`, `web/src/editor/PreviewPanel.tsx`
+- Test: `web/src/editor/lyricsReducer.test.ts`, `web/src/editor/LyricsTimeline.test.tsx`, `web/src/editor/PreviewPanel.test.tsx`
+
+- [ ] **Step 1: Write failing lyrics and preview tests**
+
+Cover text edit, split/merge line, word timing edits, invalid overlap prevention, low-confidence highlighting and lyrics undo/redo integrated into `RevisionProvider`. Preview tests assert original/synth switching, selecting a 30-second range and current-line highlighting from media time.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `cd web && npm test -- src/editor/lyricsReducer.test.ts src/editor/PreviewPanel.test.tsx`
+Expected: missing implementation.
+
+- [ ] **Step 3: Implement lyrics and timeline**
+
+Use controlled text inputs and draggable timeline handles with pointer capture. Provide numeric start/end fields as keyboard-accessible alternatives. Validation runs before autosave; invalid local data remains visible and is not sent. Split allocates words by timing and places untimed words on the left line with a warning; merge joins text with one space and preserves each word's text, timing and confidence. Words deliberately have no persistent IDs in schema version 1.
+
+- [ ] **Step 4: Implement settings and synchronized preview**
+
+Metadata edits title, artist and ru/en language. Visualizer edits theme, background/foreground colors, wave visibility and cover. Preview panel requests a server render for selected range, shows render progress, and switches between authorized original URL and synthesized preview URL. A single media element is the timing source for both score playhead and lyric highlight; do not run an independent JavaScript clock.
+
+- [ ] **Step 5: Verify and commit**
+
+Run all frontend tests and build. Exercise keyboard-only line/timing editing in Playwright. Expected: PASS and no horizontal page overflow at 360, 768 and 1440 CSS px. Commit with `feat: synchronize lyrics editing and rendered preview`.
+
+---
+
+### Task 15: Publication UI and karaoke package player
+
+**Files:**
+- Create: `web/src/packages/PublishDialog.tsx`, `web/src/packages/PackagesPage.tsx`
+- Create: `web/src/packages/KaraokePlayer.tsx`, `web/src/packages/player.css`, `web/src/api/packages.ts`
+- Test: `web/src/packages/KaraokePlayer.test.tsx`, `web/e2e/editor-to-player.spec.ts`
+
+- [ ] **Step 1: Write failing publication/player tests**
+
+Publication requires an explicit operator checkbox confirming listening/review and a SoundFont selection. A score with zero audible notes additionally requires the intentional-silence checkbox mapped to `allow_empty_score`. Player tests load `words.json`, highlight the active line/word from `video.currentTime`, seek without losing sync, and adapt caption size controls. No original source URL may be referenced by package-player code.
+
+- [ ] **Step 2: Verify failure**
+
+Run: `cd web && npm test -- src/packages`
+Expected: missing package components.
+
+- [ ] **Step 3: Implement publication and internal library**
+
+Show render/publish status, package version, renderer/SoundFont metadata and file download. List only internal staff packages in this subproject; do not add public search, favorites or participant accounts.
+
+- [ ] **Step 4: Implement the player**
+
+Use one `<video controls playsInline>` for `final.mp4`. Overlay captions as HTML rather than burning them into video. Fetch `words.json`, binary-search active line and update word highlighting with `requestAnimationFrame` only while playing. Include play/pause, seek, volume, fullscreen, caption size and high-contrast mode. On `visibilitychange`, pause to avoid background playback surprises.
+
+- [ ] **Step 5: Run browser workflow and commit**
+
+Playwright mocks a five-second package and performs upload-state setup through API fixtures, edits one note and one cue, renders, confirms publication and plays the result. Assert `video.currentTime` advances, active word changes and package requests contain no `/source-url`.
+
+Run: `cd web && npm test && npm run build && npm run test:e2e`
+Expected: all pass in Chromium, Firefox and WebKit projects. Commit with `feat: publish and play reviewed karaoke packages`.
+
+---
+
+### Task 16: Failure recovery, real-model acceptance and deployment documentation
+
+**Files:**
+- Create: `scripts/generate_fixtures.py`, `worker/tests/test_real_pipeline.py`, `web/e2e/real-pipeline.spec.ts`
+- Create: `internal/jobs/recovery_integration_test.go`, `internal/packages/publication_integration_test.go`
+- Create: `deploy/api.Dockerfile`, `deploy/worker.Dockerfile`
+- Modify: `deploy/docker-compose.yml`, `README.md`, `.github/workflows/ci.yml`
+- Create: `docs/operations.md`, `docs/package-format.md`, `docs/model-licenses.md`
+
+- [ ] **Step 1: Write recovery and idempotency integration tests**
+
+Automate these scenarios against real PostgreSQL/MinIO:
+
+1. Claim a job, let its lease expire, claim it from another worker and verify the stale worker receives 409.
+2. Interrupt a worker after checkpoint; restart and verify completed stages are reused.
+3. Return retryable S3 failures twice and success on attempt three; assert exponential retry metadata.
+4. Return a deterministic invalid-media error and assert no retry.
+5. Submit two identical render completions concurrently and assert exactly one package row/version.
+6. Create a child of a published revision and verify the old package manifest/hash remain unchanged.
+
+Run: `go test ./internal/jobs ./internal/packages -tags=integration -v`
+Expected before fixes: any discovered race fails; fix the implementation rather than weakening assertions.
+
+- [ ] **Step 2: Generate legal acceptance fixtures**
+
+`scripts/generate_fixtures.py` uses Python `wave`/math for a short harmonic melody and locally installed `espeak-ng` for Russian and English speech. Mix speech with melody using FFmpeg. Create `ru-audio.wav` and `en-video.mp4` with a simple generated color video. Record generation commands, fixture duration and license (project-generated, CC0) in `web/e2e/fixtures/README.md`. Keep large generated media out of git and regenerate them in the slow-test job.
+
+- [ ] **Step 3: Run both real CPU pipelines**
+
+Configure tests with `whisper_model=tiny`, CPU Demucs and Basic Pitch. For each fixture assert:
+
+- processing reaches `needs_editing`;
+- lyrics satisfy the contract, with empty-result warning allowed only if speech detection genuinely fails;
+- score satisfies the contract and the harmonic melody yields at least one detected note;
+- UI edits a note, SoundFont program and word boundary;
+- final package passes schema/hash/duration validation;
+- `final.mp4` contains synthesized audio and no source-audio stream;
+- player displays the edited timing;
+- job stage durations and warnings are visible.
+
+Run:
+
+```bash
+uv run --project worker pytest worker/tests/test_real_pipeline.py -m slow -q
+cd web && npm run test:e2e -- --grep real-pipeline
+```
+
+Expected: both fixtures reach published packages on CPU and the harmonic fixture produces at least one real detected note. If the lyrics model produces an empty draft, expose the warning and use the editor to complete the package; do not fabricate recognition output. The separately tested empty-score path still requires intentional-silence confirmation.
+
+- [ ] **Step 4: Finish production containers and operations**
+
+Create `deploy/api.Dockerfile` (the Compose build context is the repository root):
+
+```dockerfile
+FROM node:22-bookworm-slim AS web-build
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+COPY contracts/ /src/contracts/
+RUN npm run generate:contracts && npm run build
+
+FROM golang:1.24-bookworm AS go-build
+WORKDIR /src
+COPY go.mod go.sum ./
+RUN go mod download
+COPY . .
+RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -o /out/api ./cmd/api
+
+FROM alpine:3.21
+RUN apk add --no-cache ca-certificates
+COPY --from=go-build /out/api /usr/local/bin/api
+COPY --from=web-build /src/web/dist /app/web/dist
+COPY migrations /app/migrations
+WORKDIR /app
+USER nobody
+ENV WEB_DIST=/app/web/dist
+ENTRYPOINT ["/usr/local/bin/api"]
+```
+
+Create `deploy/worker.Dockerfile`:
+
+```dockerfile
+FROM python:3.11-slim-bookworm
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ffmpeg fluidsynth espeak-ng libsndfile1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir uv
+WORKDIR /app
+COPY worker/pyproject.toml worker/uv.lock ./
+RUN uv sync --extra media --no-install-project
+COPY worker/karaoke_worker ./karaoke_worker
+RUN uv sync --extra media && adduser --system --uid 10001 worker
+USER worker
+CMD ["uv", "run", "--no-sync", "python", "-m", "karaoke_worker.main"]
+```
+
+Add API, worker, PostgreSQL, MinIO and one-time MinIO bucket creation to Compose. API builds with `context: ..` and `dockerfile: deploy/api.Dockerfile`; worker uses the same context and its own Dockerfile. API gets `S3_ENDPOINT=http://minio:9000`, while browser-facing `S3_PUBLIC_ENDPOINT` is the LAN MinIO URL. Worker gets `API_URL=http://api:8080` and only the internal worker token. Worker concurrency is fixed to one; healthchecks and restart policies are explicit. Use named volumes for PostgreSQL, MinIO and model cache. Do not add a separate web container: Go serves `WEB_DIST`.
+
+Pin the base and infrastructure images by digest using these commands:
+
+```bash
+docker buildx imagetools inspect postgres:16-alpine --format '{{json .Manifest}}'
+docker buildx imagetools inspect minio/minio:latest --format '{{json .Manifest}}'
+docker buildx imagetools inspect golang:1.24-bookworm --format '{{json .Manifest}}'
+docker buildx imagetools inspect node:22-bookworm-slim --format '{{json .Manifest}}'
+docker buildx imagetools inspect python:3.11-slim-bookworm --format '{{json .Manifest}}'
+docker buildx imagetools inspect alpine:3.21 --format '{{json .Manifest}}'
+```
+
+Record each returned `sha256:` digest in the corresponding Docker `FROM` or Compose `image` reference. Never commit real `.env`, credentials, SoundFonts without redistribution rights, or commercial songs.
+
+Document first admin creation, SoundFont import, upload limits, job retry/cancel, backup/restore, model cache, log access and source deletion. `docs/package-format.md` describes every manifest/file invariant and the version-1 extension rule: additive optional fields require a schema update; breaking changes require a new `schema_version`.
+
+- [ ] **Step 5: Run the complete verification matrix**
+
+Run:
+
+```bash
+go test ./...
+go test ./... -tags=integration
+uv run --project worker pytest -m 'not slow'
+cd web && npm ci && npm test && npm run build && npm run test:e2e && cd ..
+docker compose -f deploy/docker-compose.yml config
+```
+
+Expected: every fast and integration check passes; Compose config is valid. Then run the two slow acceptance pipelines once on the target CPU and record actual stage timings in `docs/operations.md`.
+
+- [ ] **Step 6: Final audit and commit**
+
+Verify against the spec:
+
+- New synthesis, not source-separated accompaniment, is published.
+- Russian/English text and word timing are editable.
+- Original video is preserved or visualizer generated.
+- MIDI, MusicXML, FLAC, M4A, MP4, VTT and JSON are present and hashed.
+- Roles, CSRF/session security and SoundFont administration work.
+- Revision conflicts, cancellation, retries, leases and idempotent publication pass tests.
+- Mobile retains status/text/preview; desktop/tablet retain full score editing.
+- No catalog, favorites, party queue, scoring or SaaS functionality leaks into this subproject.
+
+Commit:
+
+```bash
+git add . && git commit -m "test: verify cpu pipeline recovery and package acceptance"
+```
+
+Expected: clean working tree and all acceptance criteria documented with actual test output.
+
+---
+
+## Plan self-review
+
+### Spec coverage
+
+- Sections 1–3 and CPU/quality limits: Tasks 1, 7–9, 11, 16.
+- First-subproject architecture and narrow adapters: Tasks 3–11.
+- Ingest, separation, ASR, transcription and editor workflow: Tasks 5–14.
+- Versioned package and immutable SoundFont references: Tasks 2, 11, 16.
+- Data model, roles, sessions, CSRF and worker isolation: Tasks 3–6, 11.
+- Leases, retries, checkpoints, cancellation and idempotency: Tasks 6, 11, 16.
+- Responsive editor, preview, publication and playback: Tasks 12–15.
+- Two legal fixtures, browser matrix and operational evidence: Task 16.
+- Later catalog/party features are explicitly excluded.
+
+### Type and naming checks
+
+- Millisecond fields consistently use `start_ms`, `end_ms`, `duration_ms`, `time_ms`.
+- Go and Python use `lease_token` on the wire and store only its hash.
+- Revision writes consistently use `base_version`; conflicts return HTTP 409.
+- MIDI PPQ is fixed at 480 and drum channel is zero-based channel 9.
+- Production/job statuses and job kinds match the shared contract and SQL enums.
+- Publication idempotency consistently uses `(revision_id, render_config_hash)`.
