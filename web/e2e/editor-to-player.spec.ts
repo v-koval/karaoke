@@ -61,17 +61,31 @@ test('edit a note and a cue, review and publish, then play the package in sync',
   await expect.poll(() => videoTime(page), { message: 'video.currentTime advances' }).toBeGreaterThan(0.3)
   await expect(activeWord(page)).toHaveText('Раз')
 
-  // Seeking (paused, then while playing) keeps the captions in sync.
+  // Seeking while paused keeps the captions in sync.
   await video.evaluate((v: HTMLVideoElement) => {
     v.pause()
     v.currentTime = 1.2
   })
   await expect(activeWord(page)).toHaveText('два') // only true with the edited cue (1.1 s)
+
+  // Resume, then seek during playback: no pause is involved.
   await video.evaluate((v: HTMLVideoElement) => {
-    v.currentTime = 3.95
-    void v.play()
+    const w = window as unknown as { pauseEvents: number }
+    w.pauseEvents = 0
+    v.addEventListener('pause', () => w.pauseEvents++)
   })
+  await page.getByRole('button', { name: 'Воспроизвести' }).click()
+  await expect.poll(() => videoTime(page), { message: 'playback resumes from 1.2 s' }).toBeGreaterThan(1.35)
+  await expect(activeWord(page)).toHaveText('два')
+  const pausedAtSeek = await video.evaluate((v: HTMLVideoElement) => {
+    const paused = v.paused
+    v.currentTime = 3.95
+    return paused
+  })
+  expect(pausedAtSeek).toBe(false)
   await expect(activeWord(page)).toHaveText('четыре')
+  expect(await video.evaluate((v: HTMLVideoElement) => v.paused)).toBe(false)
+  expect(await page.evaluate(() => (window as unknown as { pauseEvents: number }).pauseEvents)).toBe(0)
   await expect.poll(() => videoTime(page)).toBeGreaterThan(4.0)
 
   // Hiding the page pauses playback.
