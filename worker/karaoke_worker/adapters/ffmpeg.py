@@ -1,9 +1,11 @@
 """FFprobe inspection and FFmpeg normalization to the working WAV.
 
 Ingest probes the source with JSON output first, so missing audio, an unknown
-duration or a duration over the limit are rejected before any full decode.
-The first audio stream is then decoded to 44.1 kHz stereo 16-bit PCM
-(``working.wav``), and the result is probed again to prove its format.
+duration or a header duration over the limit are rejected before any full
+decode. The first audio stream is then decoded to 44.1 kHz stereo 16-bit PCM
+(``working.wav``) with an output cap of the limit plus one second, and the
+result is probed again: its exact PCM sample count is the authoritative
+duration, checked against the limit (header estimates can be badly wrong).
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from .base import MAX_CAPTURE, StageError, run_bounded
 SAMPLE_RATE = 44100
 CHANNELS = 2
 WORKING_NAME = "working.wav"
+DECODE_MARGIN_MS = 1000  # decode cap is max_duration_ms + this
 _PROBE_CAPTURE = 1 << 20  # ffprobe JSON for files with many streams/chapters
 
 
@@ -131,20 +134,44 @@ def ingest(source: Path, workdir: Path, *, max_duration_ms: int, max_source_byte
         raise StageError("unsupported_media", "The source is empty", False)
     if size > max_source_bytes:
         raise StageError("source_too_large", f"The source is {size} bytes; the limit is {max_source_bytes}", False)
-    ms, media_kind, technical = summarize(probe(source, timeout=timeout, cancel_event=cancel_event))
-    if ms > max_duration_ms:
-        raise StageError("duration_exceeded", f"The media is {ms} ms long; the limit is {max_duration_ms} ms", False)
+    # The container/header duration is only an early, cheap rejection: it can be
+    # far too short (e.g. VBR MP3 without a Xing header), so it is never final.
+    header_ms, media_kind, technical = summarize(probe(source, timeout=timeout, cancel_event=cancel_event))
+    if header_ms > max_duration_ms:
+        raise StageError("duration_exceeded", f"The media is {header_ms} ms long; the limit is {max_duration_ms} ms", False)
 
     workdir.mkdir(parents=True, exist_ok=True)
     working = workdir / WORKING_NAME
+    # Output-side cap: decoding stops at limit + 1 s even when the header lies,
+    # so an over-limit source yields a decoded duration above the limit.
+    cap = f"{(max_duration_ms + DECODE_MARGIN_MS) / 1000:.3f}"
     run_bounded(["ffmpeg", "-nostdin", "-y", "-i", str(source), "-map", "0:a:0", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS),
-                 "-sample_fmt", "s16", str(working)], timeout, cancel_event, failure_code="decode_failed", max_capture=MAX_CAPTURE)
+                 "-sample_fmt", "s16", "-t", cap, str(working)], timeout, cancel_event, failure_code="decode_failed", max_capture=MAX_CAPTURE)
     if not working.is_file() or working.stat().st_size == 0:
         raise StageError("invalid_output", "FFmpeg produced no working audio", False)
-    out = probe(working, timeout=timeout, cancel_event=cancel_event)
-    streams = audio_streams(out)
+    ms = decoded_duration_ms(probe(working, timeout=timeout, cancel_event=cancel_event))
+    if ms > max_duration_ms:
+        raise StageError("duration_exceeded", f"The decoded audio is over the {max_duration_ms} ms limit", False)
+    technical["duration_ms"] = ms
+    return IngestResult(path=working, duration_ms=ms, media_kind=media_kind, technical=technical)
+
+
+def decoded_duration_ms(body: dict) -> int:
+    """Authoritative duration of the decoded working WAV.
+
+    The stream must be one 44.1 kHz stereo ``pcm_s16le`` stream with time base
+    1/44100, so ``duration_ts`` is its exact number of sample frames.
+    Milliseconds are rounded half up: ``(frames * 1000 + 22050) // 44100``.
+    """
+    streams = audio_streams(body)
     ok = (len(streams) == 1 and streams[0].get("codec_name") == "pcm_s16le" and _int(streams[0].get("sample_rate")) == SAMPLE_RATE
           and _int(streams[0].get("channels")) == CHANNELS)
     if not ok:
         raise StageError("invalid_output", "The working audio is not 44.1 kHz stereo 16-bit PCM", False)
-    return IngestResult(path=working, duration_ms=ms, media_kind=media_kind, technical=technical)
+    frames = streams[0].get("duration_ts")
+    if streams[0].get("time_base") != f"1/{SAMPLE_RATE}" or not isinstance(frames, int) or isinstance(frames, bool) or frames < 0:
+        raise StageError("invalid_output", "The working audio has no exact PCM sample count", False)
+    ms = (frames * 1000 + SAMPLE_RATE // 2) // SAMPLE_RATE
+    if ms <= 0:
+        raise StageError("invalid_duration", "The decoded audio is empty", False)
+    return ms
