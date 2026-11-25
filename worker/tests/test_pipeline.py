@@ -444,9 +444,10 @@ def test_transcribe_lyrics_model_from_job_parameter_else_settings(client, settin
 
 def test_transcribe_lyrics_rerun_reuses_without_model(client, storage, settings, separated):
     fake = FakeTranscriber()
-    _, first = run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    params = {"whisper_model": "small", "language": "ru"}
+    _, first = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=params), transcriber=fake)
     puts = len(storage.puts)
-    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated), transcriber=fake)
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=params), transcriber=fake)
     assert len(fake.calls) == 1
     assert second.output == first.output and second.warnings == first.warnings and second.warnings
     assert len(storage.puts) == puts
@@ -598,3 +599,19 @@ def test_separate_manifest_missing_model_recomputes(client, storage, settings, i
     storage.objects[key] = json.dumps(manifest).encode()
     run("separate", client, settings, separate_job(ingested))
     assert len(fake_separate.calls) == 2
+
+
+def test_auto_language_never_reuses_explicit_language_result(client, storage, settings, separated):
+    fake = FakeTranscriber("en")
+    run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params("ru")), transcriber=fake)
+    _, second = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params(None)), transcriber=fake)
+    assert [c["language"] for c in fake.calls] == ["ru", None]
+    assert second.output["language"] == "en"
+    assert json.loads(storage.objects[second.output["lyrics"]["storage_key"]])["language"] == "en"
+
+
+def test_auto_language_always_recomputes(client, settings, separated):
+    fake = FakeTranscriber()
+    run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params(None)), transcriber=fake)
+    run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params(None)), transcriber=fake)
+    assert len(fake.calls) == 2

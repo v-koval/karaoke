@@ -259,16 +259,19 @@ class _Stage:
 
 
 def _run(stage_name: str, body: Callable[[_Stage], HandlerResult], settings: Settings, ctx: JobContext,
-         expect: Callable[[Any, Settings], Mapping[str, Any]] | None = None) -> HandlerResult:
+         expect: Callable[[Any, Settings], Mapping[str, Any] | None] | None = None) -> HandlerResult:
+    """Run one stage; ``expect`` gives the output fields reuse must match, or None to never reuse."""
     ctx.check()
-    expected = expect(ctx.job, settings) if expect is not None else None
+    expected: Mapping[str, Any] | None = {}
+    if expect is not None:
+        expected = expect(ctx.job, settings)
     root = settings.workspace_root
     if root is not None:
         Path(root).mkdir(parents=True, exist_ok=True)
     ws = Path(tempfile.mkdtemp(prefix=f"karaoke-{stage_name}-", dir=root))
     try:
         stage = _Stage(ctx, settings, stage_name, ws)
-        reused = stage.reuse(expected)
+        reused = stage.reuse(expected) if expected is not None else None
         if reused is not None:
             return reused
         return body(stage)
@@ -366,13 +369,17 @@ def _separate_expect(job: Any, settings: Settings) -> dict[str, Any]:
     return {"model": demucs.validate_model(job.parameters.get("demucs_model") or settings.demucs_model)}
 
 
-def _lyrics_expect(job: Any, settings: Settings) -> dict[str, Any]:
-    """Resolved model, and the explicit language when the job names one (auto-detection has none to compare)."""
-    expected: dict[str, Any] = {"model": whisper.validate_model(job.parameters.get("whisper_model") or settings.whisper_model)}
+def _lyrics_expect(job: Any, settings: Settings) -> dict[str, Any] | None:
+    """Resolved model and explicit language; None (always recompute) for auto-detection.
+
+    Deliberately conservative: a manifest does not record whether its language
+    was requested or detected, so an auto job never reuses stored lyrics.
+    """
+    model = whisper.validate_model(job.parameters.get("whisper_model") or settings.whisper_model)
     language = whisper.validate_language(job.parameters.get("language"))
-    if language is not None:
-        expected["language"] = language
-    return expected
+    if language is None:
+        return None
+    return {"model": model, "language": language}
 
 
 def make_handlers(settings: Settings, transcriber: Any = None) -> dict[str, Handler]:
