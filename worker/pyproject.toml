@@ -21,7 +21,7 @@ media = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["worker/tests"]
+testpaths = ["tests"]
 markers = ["slow: real CPU model or media integration"]
 
 [build-system]

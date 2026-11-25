@@ -14,8 +14,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with: {python-version: '3.11'}
-      - run: uv sync --project worker --extra dev
-      - run: uv run --project worker pytest -m 'not slow'
+      - run: uv sync --locked --project worker --extra dev
+      - run: uv run --locked --directory worker pytest -m 'not slow'
   web:
     runs-on: ubuntu-latest
     steps:

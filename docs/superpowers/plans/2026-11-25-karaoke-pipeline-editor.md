@@ -168,7 +168,7 @@ media = [
 ]
 
 [tool.pytest.ini_options]
-testpaths = ["worker/tests"]
+testpaths = ["tests"]
 markers = ["slow: real CPU model or media integration"]
 
 [build-system]
@@ -200,6 +200,7 @@ Create `web/package.json`:
 Create `deploy/docker-compose.yml`:
 
 ```yaml
+name: karaoke
 services:
   postgres:
     image: postgres:16-alpine
@@ -274,8 +275,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
         with: {python-version: '3.11'}
-      - run: uv sync --project worker --extra dev
-      - run: uv run --project worker pytest -m 'not slow'
+      - run: uv sync --locked --project worker --extra dev
+      - run: uv run --locked --directory worker pytest -m 'not slow'
   web:
     runs-on: ubuntu-latest
     steps:
@@ -299,7 +300,7 @@ down:
 test-go:
 	go test ./...
 test-worker:
-	uv run --project worker pytest -m "not slow"
+	uv run --locked --directory worker pytest -m "not slow"
 test-web:
 	cd web && npm test && npm run build
 test: test-go test-worker test-web
@@ -406,7 +407,7 @@ Create `worker/tests/fixtures/lyrics_valid.json`:
 
 - [ ] **Step 2: Run the tests and verify the failure**
 
-Run: `uv run --project worker pytest worker/tests/test_domain.py -q`
+Run: `uv run --locked --directory worker pytest tests/test_domain.py -q`
 Expected: FAIL because `karaoke_worker.domain` does not exist.
 
 - [ ] **Step 3: Define the score schema**
@@ -616,7 +617,7 @@ def validate_lyrics(lyrics: dict) -> None:
 
 - [ ] **Step 5: Verify and commit**
 
-Run: `uv run --project worker pytest worker/tests/test_domain.py -q`
+Run: `uv run --locked --directory worker pytest tests/test_domain.py -q`
 Expected: 3 passed.
 
 Run:
@@ -1139,7 +1140,7 @@ Use `httpx.MockTransport` to verify 204 claim polling, 409 lease handling and no
 
 ```bash
 go test ./...
-uv run --project worker pytest worker/tests/test_api_client.py -q
+uv run --locked --directory worker pytest tests/test_api_client.py -q
 ```
 
 Expected: PASS. Commit Go and Python queue changes with `feat: add durable cpu worker job protocol`.
@@ -1151,7 +1152,7 @@ Expected: PASS. Commit Go and Python queue changes with `feat: add durable cpu w
 **Files:**
 - Create: `worker/karaoke_worker/adapters/ffmpeg.py`, `worker/karaoke_worker/adapters/demucs.py`
 - Create: `worker/karaoke_worker/adapters/base.py`, `worker/karaoke_worker/pipeline.py`
-- Test: `worker/tests/test_ffmpeg.py`, `worker/tests/test_demucs.py`, `worker/tests/fixtures/tone.wav`
+- Test: `worker/tests/test_ffmpeg.py`, `worker/tests/test_demucs.py`
 
 - [ ] **Step 1: Write failing subprocess contract tests**
 
@@ -1186,7 +1187,7 @@ Also test that all four expected stems are required and stem paths cannot escape
 
 - [ ] **Step 2: Run adapter tests and verify failure**
 
-Run: `uv run --project worker pytest worker/tests/test_ffmpeg.py worker/tests/test_demucs.py -q`
+Run: `uv run --locked --directory worker pytest tests/test_ffmpeg.py tests/test_demucs.py -q`
 Expected: import failure.
 
 - [ ] **Step 3: Implement bounded media adapters**
@@ -1221,9 +1222,9 @@ Generate a two-second tone using FFmpeg and run ingest + Demucs on CPU. Mark Dem
 Run fast tests plus the slow test once, then commit:
 
 ```bash
-uv sync --project worker --extra dev --extra media
-uv run --project worker pytest -m 'not slow'
-uv run --project worker pytest worker/tests/test_demucs.py -m slow -q
+uv sync --locked --project worker --extra dev --extra media
+uv run --locked --directory worker pytest -m 'not slow'
+uv run --locked --directory worker pytest tests/test_demucs.py -m slow -q
 git add worker && git commit -m "feat: add cpu media ingest and stem separation"
 ```
 
@@ -1277,7 +1278,7 @@ def test_words_become_versioned_lyrics():
 
 - [ ] **Step 2: Verify failure**
 
-Run: `uv run --project worker pytest worker/tests/test_whisper.py worker/tests/test_lyrics.py -q`
+Run: `uv run --locked --directory worker pytest tests/test_whisper.py tests/test_lyrics.py -q`
 Expected: import failure.
 
 - [ ] **Step 3: Implement faster-whisper adapter**
@@ -1305,8 +1306,8 @@ Add a slow test using a short generated Russian speech file and `tiny` model. As
 Run:
 
 ```bash
-uv run --project worker pytest -m 'not slow'
-uv run --project worker pytest worker/tests/test_whisper.py -m slow -q
+uv run --locked --directory worker pytest -m 'not slow'
+uv run --locked --directory worker pytest tests/test_whisper.py -m slow -q
 ```
 
 Expected: fast tests pass and the real CPU test produces a valid document. Commit with `feat: transcribe russian and english lyrics with word timing`.
@@ -1338,7 +1339,7 @@ MIDI tests assert note-off precedes note-on at equal ticks, drums use channel 9,
 
 - [ ] **Step 2: Run score tests and verify failure**
 
-Run: `uv run --project worker pytest worker/tests/test_score_timing.py worker/tests/test_midi.py -q`
+Run: `uv run --locked --directory worker pytest tests/test_score_timing.py tests/test_midi.py -q`
 Expected: import failure.
 
 - [ ] **Step 3: Implement deterministic score exports**
@@ -1483,7 +1484,7 @@ Go publication tests prove:
 Run:
 
 ```bash
-uv run --project worker pytest worker/tests/test_fluidsynth.py worker/tests/test_package.py -q
+uv run --locked --directory worker pytest tests/test_fluidsynth.py tests/test_package.py -q
 go test ./internal/packages -v
 ```
 
@@ -1888,7 +1889,7 @@ Configure tests with `whisper_model=tiny`, CPU Demucs and Basic Pitch. For each 
 Run:
 
 ```bash
-uv run --project worker pytest worker/tests/test_real_pipeline.py -m slow -q
+uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q
 cd web && npm run test:e2e -- --grep real-pipeline
 ```
 
@@ -1935,9 +1936,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && pip install --no-cache-dir uv
 WORKDIR /app
 COPY worker/pyproject.toml worker/uv.lock ./
-RUN uv sync --extra media --no-install-project
+RUN uv sync --locked --extra media --no-install-project
 COPY worker/karaoke_worker ./karaoke_worker
-RUN uv sync --extra media && adduser --system --uid 10001 worker
+RUN uv sync --locked --extra media && adduser --system --uid 10001 worker
 USER worker
 CMD ["uv", "run", "--no-sync", "python", "-m", "karaoke_worker.main"]
 ```
@@ -1966,7 +1967,7 @@ Run:
 ```bash
 go test ./...
 go test ./... -tags=integration
-uv run --project worker pytest -m 'not slow'
+uv run --locked --directory worker pytest -m 'not slow'
 cd web && npm ci && npm test && npm run build && npm run test:e2e && cd ..
 docker compose -f deploy/docker-compose.yml config
 ```
