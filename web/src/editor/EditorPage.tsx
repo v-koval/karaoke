@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState, type KeyboardEvent } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { getProduction, type Production } from '../api/productions'
+import { PublishDialog } from '../packages/PublishDialog'
 import { LeaveGuard } from './LeaveGuard'
 import { LyricsEditor } from './LyricsEditor'
 import { LyricsTimeline } from './LyricsTimeline'
@@ -52,6 +53,7 @@ function EditorBody({ productionId }: { productionId: string }) {
   const [soloed, setSoloed] = useState<ReadonlySet<string>>(new Set())
   const [reloadError, setReloadError] = useState(false)
   const [lyricLine, setLyricLine] = useState<string | null>(null)
+  const [publishing, setPublishing] = useState(false)
   // The single media position shared by the preview, the piano roll playhead and lyric highlighting.
   const clock = useMemo(() => createMediaClock(), [])
   const onMetadataSaved = useCallback((p: Production) => setProduction(p), [])
@@ -203,7 +205,21 @@ function EditorBody({ productionId }: { productionId: string }) {
             Повторить сохранение
           </button>
         )}
+        <button type="button" className="primary publish-open" onClick={() => setPublishing(true)} disabled={save.state === 'conflict'}>
+          Опубликовать…
+        </button>
       </div>
+
+      {publishing && (
+        <PublishDialog
+          productionId={productionId}
+          score={score}
+          dirty={rev.dirty}
+          saveNow={rev.saveNow}
+          latestRevisionId={rev.latestRevisionId}
+          onClose={() => setPublishing(false)}
+        />
+      )}
 
       {save.state === 'conflict' && (
         <div className="card conflict" role="alert">

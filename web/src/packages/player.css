@@ -1,0 +1,242 @@
+/* Publication dialog, package library and karaoke player. Uses the shell's colour tokens from styles.css. */
+
+.publish-backdrop {
+  position: fixed;
+  inset: 0;
+  /* Below the editor's leave dialog (z-index 10), which must stay on top. */
+  z-index: 9;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.6);
+  overflow-y: auto;
+}
+
+.publish-dialog {
+  width: min(100%, 34rem);
+  box-sizing: border-box;
+}
+
+.publish-dialog h2 {
+  margin-top: 0;
+  font-size: 1.125rem;
+}
+
+.publish-dialog select {
+  max-width: 100%;
+}
+
+.publish-check {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.75rem 0;
+}
+
+.publish-check input,
+.karaoke-check input {
+  width: 1.25rem;
+  height: 1.25rem;
+  min-height: 0;
+  padding: 0;
+  margin: 0.15rem 0 0;
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.karaoke-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+}
+
+.karaoke-check input {
+  margin: 0;
+}
+
+.publish-status {
+  min-height: 1.5rem;
+  overflow-wrap: anywhere;
+}
+
+.publish-status progress {
+  width: min(100%, 16rem);
+  vertical-align: middle;
+}
+
+.publish-dialog .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.publish-dialog .danger {
+  border-color: var(--danger);
+}
+
+/* ---- package page ---- */
+
+.package-page h1,
+.package-meta {
+  overflow-wrap: anywhere;
+}
+
+.package-details {
+  margin: 1rem 0;
+  overflow-wrap: anywhere;
+}
+
+.package-details ul {
+  margin: 0.5rem 0 0;
+  padding-left: 1.25rem;
+}
+
+/* ---- karaoke player ---- */
+
+.karaoke {
+  width: 100%;
+  min-width: 0;
+}
+
+.karaoke-player {
+  --caption-scale: 1;
+  --caption-fg: #ffffff;
+  --caption-sung: #f2b84b;
+  --caption-active: #ffe08a;
+  --caption-bg: rgba(0, 0, 0, 0.55);
+  position: relative;
+  width: 100%;
+  background: #000;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.karaoke-player[data-contrast='high'] {
+  --caption-fg: #ffffff;
+  --caption-sung: #ffff00;
+  --caption-active: #ffff00;
+  --caption-bg: #000000;
+}
+
+.karaoke-stage {
+  position: relative;
+  width: 100%;
+}
+
+/* The video keeps its own aspect ratio; nothing is cropped or stretched. */
+.karaoke-video {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 80vh;
+  background: #000;
+}
+
+.karaoke-player:fullscreen {
+  display: grid;
+  place-items: center;
+  border-radius: 0;
+}
+
+.karaoke-player:fullscreen .karaoke-stage {
+  max-height: 100vh;
+}
+
+.karaoke-player:fullscreen .karaoke-video {
+  max-height: 100vh;
+}
+
+/* Captions sit above the native controls bar. */
+.karaoke-captions {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 3.5rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.25em;
+  padding: 0 0.5rem;
+  pointer-events: none;
+  text-align: center;
+  font-size: calc(var(--caption-scale) * clamp(0.95rem, 3.4vw, 2rem));
+  line-height: 1.25;
+}
+
+.karaoke-captions[data-size='small'] {
+  --caption-scale: 0.8;
+}
+
+.karaoke-captions[data-size='large'] {
+  --caption-scale: 1.3;
+}
+
+.karaoke-captions[data-size='xlarge'] {
+  --caption-scale: 1.6;
+}
+
+.karaoke-player:fullscreen .karaoke-captions {
+  font-size: calc(var(--caption-scale) * clamp(1.25rem, 4.5vh, 3.5rem));
+  bottom: 5vh;
+}
+
+.karaoke-line {
+  margin: 0;
+  max-width: 100%;
+  padding: 0.1em 0.4em;
+  border-radius: 0.3em;
+  background: var(--caption-bg);
+  color: var(--caption-fg);
+  overflow-wrap: anywhere;
+  text-shadow: 0 1px 2px #000;
+}
+
+.karaoke-line[data-state='upcoming'] {
+  font-size: 0.8em;
+  opacity: 0.85;
+}
+
+.karaoke-player[data-contrast='high'] .karaoke-line {
+  opacity: 1;
+  font-weight: 700;
+  text-shadow: none;
+  outline: 2px solid #ffffff;
+}
+
+.karaoke-word[data-state='sung'] {
+  color: var(--caption-sung);
+}
+
+.karaoke-word[data-state='active'] {
+  color: var(--caption-active);
+  text-decoration: underline;
+  text-underline-offset: 0.15em;
+}
+
+/* High contrast: the active word is inverted, not only recoloured. */
+.karaoke-player[data-contrast='high'] .karaoke-word[data-state='active'] {
+  color: #000000;
+  background: #ffff00;
+  text-decoration: none;
+  border-radius: 0.15em;
+}
+
+.karaoke-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.5rem 1rem;
+  margin: 0.75rem 0 0.25rem;
+}
+
+.karaoke-controls .field {
+  margin: 0;
+}
+
+@media (max-width: 480px) {
+  .karaoke-captions {
+    bottom: 2.75rem;
+  }
+}

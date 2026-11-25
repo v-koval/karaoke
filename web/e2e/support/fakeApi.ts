@@ -1,0 +1,205 @@
+import type { Page, Route } from '@playwright/test'
+
+// A small stateful stand-in for the Go API, enough for the editor → publish →
+// player workflow. Shapes mirror internal/*/model.go. It records every
+// request so tests can assert what the browser asked for. The package video
+// is not intercepted: it goes through `vite preview`'s proxy to
+// e2e/support/storage-server.mjs (302 to storage, byte ranges), because
+// browsers do not reliably play intercepted media.
+
+export const PRODUCTION = '5b7d0a52-0c2e-4c8f-9d3a-1f2e3d4c5b6a'
+export const REV1 = '0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a21'
+export const SOUNDFONT = '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d'
+export const RENDER_JOB = '9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a'
+export const PACKAGE = '7c6b5a49-3827-4615-8a4b-3c2d1e0f9a8b'
+const TRACK = 'd0f43cf6-fb6c-4f17-b5fd-366084c2a502'
+const NOW = '2026-11-26T10:00:00Z'
+const DURATION = 5000
+
+const VIDEO_ROUTE = /^\/v1\/packages\/[^/]+\/files\/video\/final\.mp4$/
+const hex = (n: number) => n.toString(16).padStart(12, '0')
+const revisionId = (n: number) => (n === 1 ? REV1 : `00000000-0000-4000-8000-${hex(n)}`)
+
+export function initialScore() {
+  return {
+    schema_version: 1, duration_ms: DURATION, ppq: 480, tempos: [{ time_ms: 0, bpm: 120 }],
+    tracks: [{
+      id: TRACK, name: 'Melody', kind: 'pitched', channel: 0, program: 0, volume: 100, pan: 64, muted: false,
+      notes: [
+        { id: '8b2c7048-23ef-45aa-9767-efabf17fbf55', pitch: 60, start_ms: 0, duration_ms: 500, velocity: 90 },
+        { id: '1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d', pitch: 64, start_ms: 1000, duration_ms: 500, velocity: 90 },
+      ],
+    }],
+  }
+}
+
+export function initialLyrics() {
+  return {
+    schema_version: 1, duration_ms: DURATION, language: 'ru',
+    lines: [
+      {
+        id: '219f3c3b-99b0-4970-a1ed-315f1630bb6b', text: 'Раз два', start_ms: 0, end_ms: 2500, confidence: 0.9,
+        words: [
+          { text: 'Раз', start_ms: 0, end_ms: 1000, confidence: 0.9 },
+          { text: 'два', start_ms: 1500, end_ms: 2500, confidence: 0.9 },
+        ],
+      },
+      {
+        id: '319f3c3b-99b0-4970-a1ed-315f1630bb6c', text: 'три четыре', start_ms: 3000, end_ms: 4800, confidence: 0.9,
+        words: [
+          { text: 'три', start_ms: 3000, end_ms: 3800, confidence: 0.9 },
+          { text: 'четыре', start_ms: 3900, end_ms: 4800, confidence: 0.9 },
+        ],
+      },
+    ],
+  }
+}
+
+interface Revision {
+  id: string
+  number: number
+  version: number
+  parent_id: string | null
+  score: unknown
+  lyrics: unknown
+  visualizer: unknown
+}
+
+export class FakeApi {
+  readonly requests: string[] = []
+  readonly unexpected: string[] = []
+  readonly renderBodies: unknown[] = []
+  readonly children: Array<{ parent: string; body: Record<string, unknown> }> = []
+  private revisions: Revision[] = [{
+    id: REV1, number: 1, version: 1, parent_id: null, score: initialScore(), lyrics: initialLyrics(),
+    visualizer: { schema_version: 1, theme: 'dark', background: '#000000', foreground: '#FFFFFF', show_wave: true },
+  }]
+  private status = 'needs_editing'
+  private job: Record<string, unknown> | null = null
+  private polls = 0
+  private published: { revision: Revision } | null = null
+
+  async install(page: Page) {
+    page.on('request', (req) => this.requests.push(req.url()))
+    await page.route((url) => url.pathname.startsWith('/v1/') && !VIDEO_ROUTE.test(url.pathname), (route) => this.handle(route))
+  }
+
+  /** Starts with the initial revision already published (player-only tests). */
+  publishInitial() {
+    this.published = { revision: this.current() }
+    this.status = 'published'
+  }
+
+  private current() {
+    return this.revisions[this.revisions.length - 1]
+  }
+
+  private production() {
+    return {
+      id: PRODUCTION, title: 'Тестовая песня', artist: 'E2E', language: 'ru', status: this.status, created_by: 'u1',
+      source_id: '11111111-2222-4333-8444-555555555555', created_at: NOW, updated_at: NOW,
+    }
+  }
+
+  private summary(r: Revision) {
+    return {
+      id: r.id, production_id: PRODUCTION, number: r.number, version: r.version, parent_id: r.parent_id,
+      base_version: r.parent_id ? r.version - 1 : null, change_summary: '', created_by: 'u1', created_at: NOW,
+      current: r === this.current(), published: this.published?.revision === r,
+    }
+  }
+
+  private packageBody(withManifest: boolean) {
+    const rev = this.published!.revision
+    const pkg: Record<string, unknown> = {
+      id: PACKAGE, production_id: PRODUCTION, revision_id: rev.id, version: 1, render_config_hash: 'c'.repeat(64),
+      soundfont_id: SOUNDFONT, duration_ms: DURATION, created_by: 'u1', created_at: NOW,
+    }
+    if (withManifest) {
+      pkg.manifest = {
+        format_version: 1, package_id: PACKAGE, revision_id: rev.id, title: 'Тестовая песня', artist: 'E2E', language: 'ru',
+        duration_ms: DURATION, soundfont: { id: SOUNDFONT, version: '2.0', sha256: 'a'.repeat(64) },
+        renderer_versions: { fluidsynth: '2.3.4', ffmpeg: '6.1', worker_format: '1' },
+        files: ['cover.jpg', 'audio/accompaniment.flac', 'audio/accompaniment.m4a', 'video/final.mp4', 'score/score.mid',
+          'score/score.musicxml', 'lyrics/cues.vtt', 'lyrics/words.json', 'visualizer.json']
+          .map((path) => ({ path, mime: 'application/octet-stream', size_bytes: 1, sha256: 'b'.repeat(64) })),
+      }
+    }
+    return pkg
+  }
+
+  private renderJob(status: string, progress: number, output: unknown = null) {
+    return {
+      id: RENDER_JOB, production_id: PRODUCTION, revision_id: this.current().id, kind: 'render_package', status, progress,
+      attempts: 1, max_attempts: 3, available_at: NOW, lease_owner: null, lease_expires_at: null, heartbeat_at: null,
+      warnings: null, error: null, output, created_at: NOW, updated_at: NOW, completed_at: null,
+    }
+  }
+
+  private async handle(route: Route) {
+    const req = route.request()
+    const url = new URL(req.url())
+    const method = req.method()
+    const p = url.pathname
+    const json = (status: number, body: unknown) => route.fulfill({ status, contentType: 'application/json', body: JSON.stringify(body) })
+    const notFound = () => json(404, { code: 'not_found', message: 'Not found' })
+
+    if (p.includes('/source-url')) {
+      this.unexpected.push(`${method} ${p}`)
+      return notFound()
+    }
+    if (method === 'GET' && p === '/v1/auth/me') return json(200, { id: 'u1', email: 'editor@example.com', role: 'editor' })
+    if (method === 'GET' && p === '/v1/productions') return json(200, { items: [this.production()] })
+    if (method === 'GET' && p === `/v1/productions/${PRODUCTION}`) return json(200, this.production())
+    if (method === 'GET' && p === `/v1/productions/${PRODUCTION}/revisions`) return json(200, { items: this.revisions.map((r) => this.summary(r)) })
+    if (method === 'GET' && p === `/v1/productions/${PRODUCTION}/covers`) return json(200, { items: [] })
+    if (method === 'GET' && p === '/v1/soundfonts') {
+      return json(200, { items: [{ id: SOUNDFONT, name: 'GeneralUser', version: '2.0', license_text: 'test', sha256: 'a'.repeat(64), size_bytes: 10, created_by: 'u1', created_at: NOW }] })
+    }
+    const revMatch = /^\/v1\/revisions\/([^/]+)(\/children|\/render)?$/.exec(p)
+    if (revMatch) {
+      const rev = this.revisions.find((r) => r.id === revMatch[1])
+      if (!rev) return notFound()
+      if (method === 'GET' && !revMatch[2]) return json(200, { ...this.summary(rev), score: rev.score, lyrics: rev.lyrics, visualizer: rev.visualizer })
+      if (method === 'POST' && revMatch[2] === '/children') {
+        const body = req.postDataJSON() as Record<string, unknown>
+        this.children.push({ parent: rev.id, body })
+        if (rev !== this.current() || body.base_version !== rev.version) {
+          return json(409, { code: 'version_conflict', message: 'stale', current_version: this.current().version, current_revision_id: this.current().id })
+        }
+        const n = this.revisions.length + 1
+        const child: Revision = { id: revisionId(n), number: n, version: rev.version + 1, parent_id: rev.id, score: body.score, lyrics: body.lyrics, visualizer: body.visualizer }
+        this.revisions.push(child)
+        return json(201, { ...this.summary(child), score: child.score, lyrics: child.lyrics, visualizer: child.visualizer })
+      }
+      if (method === 'POST' && revMatch[2] === '/render') {
+        const body = req.postDataJSON() as Record<string, unknown>
+        this.renderBodies.push(body)
+        if (body.reviewed !== true) return json(422, { code: 'review_required', message: 'review' })
+        if (body.soundfont_id !== SOUNDFONT) return json(422, { code: 'invalid_soundfont', message: 'sf' })
+        if (rev !== this.current()) return json(409, { code: 'stale_revision', message: 'stale' })
+        this.status = 'rendering'
+        this.polls = 0
+        this.job = this.renderJob('queued', 0)
+        return json(202, { job: { id: RENDER_JOB, production_id: PRODUCTION, revision_id: rev.id, kind: 'render_package', status: 'queued', input_hash: 'i', created_at: NOW }, package: null, created: true, render_config_hash: 'c'.repeat(64) })
+      }
+    }
+    if (method === 'GET' && p === '/v1/jobs') {
+      if (!this.job) return json(200, { items: [] })
+      this.polls++
+      if (this.polls === 1) this.job = this.renderJob('leased', 50)
+      else if (!this.published) {
+        this.published = { revision: this.current() }
+        this.status = 'published'
+        this.job = this.renderJob('succeeded', 100, { published_package_id: PACKAGE })
+      }
+      return json(200, { items: [this.job] })
+    }
+    if (method === 'GET' && p === `/v1/productions/${PRODUCTION}/packages`) return json(200, { items: this.published ? [this.packageBody(false)] : [] })
+    if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}`) return json(200, this.packageBody(true))
+    if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/files/lyrics/words.json`) return json(200, this.published.revision.lyrics)
+
+    this.unexpected.push(`${method} ${p}`)
+    return notFound()
+  }
+}

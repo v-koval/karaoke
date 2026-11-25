@@ -1,0 +1,423 @@
+import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Link, useParams } from 'react-router-dom'
+import { ApiError, isAbort } from '../api/client'
+import { getPackage, getPackageWords, packageDownloadUrl, packageFileUrl, VIDEO_PATH, type Package } from '../api/packages'
+import { useOptionalAuth } from '../auth/AuthProvider'
+import type { Line, Lyrics } from '../editor/types'
+import { formatDateTime, LANGUAGE_LABELS } from '../productions/labels'
+import { formatDuration } from './PackagesPage'
+import './player.css'
+
+// ---- timing ----
+
+interface Timed {
+  start_ms: number
+  end_ms: number
+}
+
+/** Index of the line whose [start_ms, end_ms) contains ms, by binary search over the ordered, non-overlapping lines; -1 if none. */
+export function findActiveLine(lines: readonly Timed[], ms: number): number {
+  let lo = 0
+  let hi = lines.length - 1
+  let found = -1
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    if (lines[mid].start_ms <= ms) {
+      found = mid
+      lo = mid + 1
+    } else hi = mid - 1
+  }
+  return found >= 0 && ms < lines[found].end_ms ? found : -1
+}
+
+/** Index of the line's word sung at ms (its timings lie inside the line); -1 between words. */
+export function findActiveWord(line: Line, ms: number): number {
+  return findActiveLine(line.words, ms)
+}
+
+/** Index of the first line starting after ms; -1 if none. */
+function nextLineAfter(lines: readonly Line[], ms: number): number {
+  let lo = 0
+  let hi = lines.length
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1
+    if (lines[mid].start_ms <= ms) lo = mid + 1
+    else hi = mid
+  }
+  return lo < lines.length ? lo : -1
+}
+
+const isNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v)
+const isTimed = (v: unknown): v is { text: string; start_ms: number; end_ms: number } => {
+  if (!v || typeof v !== 'object') return false
+  const o = v as Record<string, unknown>
+  return typeof o.text === 'string' && isNum(o.start_ms) && isNum(o.end_ms) && (o.start_ms as number) < (o.end_ms as number)
+}
+
+/** Validates a words.json document (structure and ordering the player relies on); null if unusable. */
+export function parseWords(data: unknown): Lyrics | null {
+  if (!data || typeof data !== 'object') return null
+  const doc = data as Record<string, unknown>
+  if (!Array.isArray(doc.lines)) return null
+  let previousEnd = -Infinity
+  for (const line of doc.lines as unknown[]) {
+    if (!isTimed(line) || line.start_ms < previousEnd) return null
+    previousEnd = line.end_ms
+    const words = (line as unknown as Record<string, unknown>).words
+    if (!Array.isArray(words)) return null
+    let wordEnd = line.start_ms
+    for (const w of words as unknown[]) {
+      if (!isTimed(w) || w.start_ms < wordEnd || w.end_ms > line.end_ms) return null
+      wordEnd = w.end_ms
+    }
+  }
+  return data as Lyrics
+}
+
+// ---- player ----
+
+const SIZES = [
+  ['small', 'Мелкий'],
+  ['medium', 'Средний'],
+  ['large', 'Крупный'],
+  ['xlarge', 'Очень крупный'],
+] as const
+type CaptionSize = (typeof SIZES)[number][0]
+
+type LyricsState = { status: 'loading' } | { status: 'error' } | { status: 'invalid' } | { status: 'ready'; lyrics: Lyrics }
+
+function fullscreenSupported(): boolean {
+  return typeof document !== 'undefined' && document.fullscreenEnabled === true && typeof HTMLElement.prototype.requestFullscreen === 'function'
+}
+
+/**
+ * Karaoke playback of a published package: one inline <video> plays
+ * video/final.mp4 and HTML captions from lyrics/words.json are overlaid on it.
+ * video.currentTime is the only clock: it is read on animation frames while
+ * playing and on seek/time/pause events, never advanced by a timer.
+ */
+export function KaraokePlayer({ packageId }: { packageId: string }) {
+  const ids = useId()
+  const auth = useOptionalAuth()
+  const expireRef = useRef(auth?.expire)
+  expireRef.current = auth?.expire
+
+  const videoRef = useRef<HTMLVideoElement>(null)
+  const playerRef = useRef<HTMLDivElement>(null)
+  const rafRef = useRef<number | null>(null)
+  const resumeRef = useRef<number | null>(null)
+  const [lyrics, setLyrics] = useState<LyricsState>({ status: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+  const [ms, setMs] = useState(0)
+  const [size, setSize] = useState<CaptionSize>('medium')
+  const [contrast, setContrast] = useState(false)
+  const [fullscreen, setFullscreen] = useState(false)
+  const [fsError, setFsError] = useState(false)
+  const [mediaError, setMediaError] = useState(false)
+  const [playing, setPlaying] = useState(false)
+  const [canFullscreen] = useState(fullscreenSupported)
+
+  const videoUrl = packageFileUrl(packageId, VIDEO_PATH)
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    setLyrics({ status: 'loading' })
+    getPackageWords(packageId, ctrl.signal).then(
+      (data) => {
+        const parsed = parseWords(data)
+        setLyrics(parsed ? { status: 'ready', lyrics: parsed } : { status: 'invalid' })
+      },
+      (err: unknown) => {
+        if (isAbort(err) || ctrl.signal.aborted) return
+        if (err instanceof ApiError && err.status === 401) expireRef.current?.()
+        setLyrics({ status: 'error' })
+      },
+    )
+    return () => ctrl.abort()
+  }, [packageId, attempt])
+
+  const sample = useCallback(() => {
+    const el = videoRef.current
+    if (el) setMs(el.currentTime * 1000)
+  }, [])
+
+  // Media events and the animation-frame loop (only while playing).
+  useEffect(() => {
+    const el = videoRef.current
+    if (!el) return
+    const stopLoop = () => {
+      if (rafRef.current !== null) cancelAnimationFrame(rafRef.current)
+      rafRef.current = null
+    }
+    const tick = () => {
+      rafRef.current = null
+      if (el.paused) return
+      sample()
+      rafRef.current = requestAnimationFrame(tick)
+    }
+    const onPlay = () => {
+      setPlaying(true)
+      if (rafRef.current === null) rafRef.current = requestAnimationFrame(tick)
+    }
+    const onStop = () => {
+      setPlaying(false)
+      stopLoop()
+      sample()
+    }
+    const onLoaded = () => {
+      const resume = resumeRef.current
+      resumeRef.current = null
+      if (resume !== null) el.currentTime = resume
+      setMediaError(false)
+      sample()
+    }
+    const onError = () => {
+      if (!el.getAttribute('src')) return
+      stopLoop()
+      setPlaying(false)
+      setMediaError(true)
+    }
+    el.addEventListener('play', onPlay)
+    el.addEventListener('pause', onStop)
+    el.addEventListener('ended', onStop)
+    el.addEventListener('seeked', sample)
+    el.addEventListener('seeking', sample)
+    el.addEventListener('timeupdate', sample)
+    el.addEventListener('loadedmetadata', onLoaded)
+    el.addEventListener('error', onError)
+    return () => {
+      stopLoop()
+      el.removeEventListener('play', onPlay)
+      el.removeEventListener('pause', onStop)
+      el.removeEventListener('ended', onStop)
+      el.removeEventListener('seeked', sample)
+      el.removeEventListener('seeking', sample)
+      el.removeEventListener('timeupdate', sample)
+      el.removeEventListener('loadedmetadata', onLoaded)
+      el.removeEventListener('error', onError)
+    }
+  }, [sample])
+
+  // Never keep playing in a background tab; pause on unmount.
+  useEffect(() => {
+    const el = videoRef.current
+    const onVisibility = () => {
+      if (document.hidden && el && !el.paused) el.pause()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility)
+      if (el && !el.paused) el.pause()
+    }
+  }, [])
+
+  useEffect(() => {
+    const onChange = () => setFullscreen(document.fullscreenElement === playerRef.current && playerRef.current !== null)
+    document.addEventListener('fullscreenchange', onChange)
+    return () => document.removeEventListener('fullscreenchange', onChange)
+  }, [])
+
+  const toggleFullscreen = async () => {
+    setFsError(false)
+    try {
+      if (document.fullscreenElement) await document.exitFullscreen()
+      else await playerRef.current?.requestFullscreen()
+    } catch {
+      setFsError(true)
+    }
+  }
+
+  const togglePlay = () => {
+    const el = videoRef.current
+    if (!el) return
+    if (el.paused) void el.play()?.catch(() => {})
+    else el.pause()
+  }
+
+  const reloadVideo = () => {
+    const el = videoRef.current
+    if (!el) return
+    resumeRef.current = el.currentTime
+    setMediaError(false)
+    el.src = videoUrl
+    el.load()
+  }
+
+  return (
+    <div className="karaoke">
+      <div
+        ref={playerRef}
+        className="karaoke-player"
+        data-testid="karaoke-player"
+        data-contrast={contrast ? 'high' : undefined}
+      >
+        <div className="karaoke-stage">
+          <video ref={videoRef} className="karaoke-video" src={videoUrl} controls playsInline preload="metadata" controlsList="nofullscreen" disablePictureInPicture />
+          {lyrics.status === 'ready' && <Captions lyrics={lyrics.lyrics} ms={ms} size={size} />}
+        </div>
+      </div>
+
+      <div className="karaoke-controls" role="group" aria-label="Управление плеером">
+        <button type="button" onClick={togglePlay}>
+          {playing ? 'Пауза' : 'Воспроизвести'}
+        </button>
+        <div className="field">
+          <label htmlFor={`${ids}-size`}>Размер субтитров</label>
+          <select id={`${ids}-size`} value={size} onChange={(e) => setSize(e.target.value as CaptionSize)}>
+            {SIZES.map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </div>
+        <label className="karaoke-check">
+          <input type="checkbox" checked={contrast} onChange={(e) => setContrast(e.target.checked)} />
+          Высокий контраст
+        </label>
+        <button type="button" onClick={() => void toggleFullscreen()} disabled={!canFullscreen} aria-pressed={fullscreen}>
+          {fullscreen ? 'Выйти из полноэкранного режима' : 'Во весь экран'}
+        </button>
+      </div>
+      {!canFullscreen && (
+        <p className="muted">
+          Полноэкранный режим недоступен в этом браузере. Поверните устройство горизонтально — плеер займёт всю ширину экрана.
+        </p>
+      )}
+      {fsError && <p className="field-error">Не удалось включить полноэкранный режим.</p>}
+
+      {lyrics.status === 'loading' && (
+        <p className="muted" role="status">
+          Загрузка субтитров…
+        </p>
+      )}
+      {lyrics.status === 'invalid' && (
+        <p className="field-error" role="alert">
+          Файл субтитров повреждён — видео можно смотреть без подсветки текста.
+        </p>
+      )}
+      {lyrics.status === 'error' && (
+        <div className="field-error" role="alert">
+          Не удалось загрузить субтитры.{' '}
+          <button type="button" onClick={() => setAttempt((n) => n + 1)}>
+            Загрузить субтитры снова
+          </button>
+        </div>
+      )}
+      {mediaError && (
+        <div className="field-error" role="alert">
+          Не удалось загрузить видео — ссылка могла истечь.{' '}
+          <button type="button" onClick={reloadVideo}>
+            Перезагрузить видео
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+
+function Captions({ lyrics, ms, size }: { lyrics: Lyrics; ms: number; size: CaptionSize }) {
+  const lines = lyrics.lines
+  const active = findActiveLine(lines, ms)
+  const current = active >= 0 ? active : nextLineAfter(lines, ms)
+  const shown = current >= 0 ? [current, current + 1].filter((i) => i < lines.length) : []
+  return (
+    <div className="karaoke-captions" role="region" aria-label="Субтитры" data-size={size}>
+      {shown.map((i) => {
+        const line = lines[i]
+        const isActive = i === active
+        const word = isActive ? findActiveWord(line, ms) : -1
+        return (
+          <p key={line.id} className="karaoke-line" data-line="" data-state={isActive ? 'active' : i === current ? 'next' : 'upcoming'}>
+            {line.words.length === 0
+              ? line.text
+              : line.words.map((w, j) => {
+                  const state = !isActive ? 'upcoming' : j === word ? 'active' : w.end_ms <= ms ? 'sung' : 'upcoming'
+                  return (
+                    <Fragment key={j}>
+                      {j > 0 && ' '}
+                      <span className="karaoke-word" data-word="" data-state={state}>
+                        {w.text}
+                      </span>
+                    </Fragment>
+                  )
+                })}
+          </p>
+        )
+      })}
+    </div>
+  )
+}
+
+// ---- page ----
+
+type PageState = { status: 'loading' } | { status: 'error'; message: string } | { status: 'ready'; pkg: Package }
+
+/** /packages/:id — internal staff view of one published package with the karaoke player. */
+export function PackagePlayerPage() {
+  const { id = '' } = useParams()
+  const auth = useOptionalAuth()
+  const expire = auth?.expire
+  const [state, setState] = useState<PageState>({ status: 'loading' })
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    setState({ status: 'loading' })
+    getPackage(id, ctrl.signal).then(
+      (pkg) => setState({ status: 'ready', pkg }),
+      (err: unknown) => {
+        if (isAbort(err) || ctrl.signal.aborted) return
+        if (err instanceof ApiError && err.status === 401) expire?.()
+        const notFound = err instanceof ApiError && (err.status === 404 || err.status === 403)
+        setState({ status: 'error', message: notFound ? 'Пакет не найден.' : 'Не удалось загрузить пакет.' })
+      },
+    )
+    return () => ctrl.abort()
+  }, [id, expire])
+
+  const manifest = state.status === 'ready' ? state.pkg.manifest : undefined
+  return (
+    <div className="page package-page">
+      <p>
+        <Link to="/packages">← Все пакеты</Link>
+      </p>
+      {state.status === 'loading' && (
+        <p className="muted" role="status">
+          Загрузка пакета…
+        </p>
+      )}
+      {state.status === 'error' && <p role="alert">{state.message}</p>}
+      {state.status === 'ready' && (
+        <>
+          <h1>{manifest?.title ?? 'Пакет'}</h1>
+          <p className="muted package-meta">
+            {manifest?.artist || 'Исполнитель не указан'}
+            {manifest && ` · ${LANGUAGE_LABELS[manifest.language] ?? manifest.language}`} · Версия {state.pkg.version} ·{' '}
+            {formatDuration(state.pkg.duration_ms)} · опубликовано {formatDateTime(state.pkg.created_at)}
+          </p>
+          <KaraokePlayer packageId={state.pkg.id} />
+          <details className="card package-details">
+            <summary>Сведения о пакете</summary>
+            <ul>
+              {manifest && <li>SoundFont {manifest.soundfont.version} ({manifest.soundfont.sha256.slice(0, 12)}…)</li>}
+              {manifest &&
+                Object.entries(manifest.renderer_versions).map(([k, v]) => (
+                  <li key={k}>
+                    {k}: {v}
+                  </li>
+                ))}
+              <li>
+                <Link to={`/productions/${encodeURIComponent(state.pkg.production_id)}`}>Постановка</Link>
+              </li>
+            </ul>
+          </details>
+          <p>
+            <a className="button" href={packageDownloadUrl(state.pkg.id)} download>
+              Скачать пакет (ZIP)
+            </a>
+          </p>
+        </>
+      )}
+    </div>
+  )
+}

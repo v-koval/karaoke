@@ -4,6 +4,8 @@ import { AuthProvider, useAuth } from './auth/AuthProvider'
 import { LoginPage } from './auth/LoginPage'
 import { RequireStaff } from './auth/RequireStaff'
 import { EditorPage } from './editor/EditorPage'
+import { PackagePlayerPage } from './packages/KaraokePlayer'
+import { PackagesPage } from './packages/PackagesPage'
 import { ProductionPage } from './productions/ProductionPage'
 import { ProductionsPage } from './productions/ProductionsPage'
 import { UploadPage } from './productions/UploadPage'
@@ -34,6 +36,9 @@ function Shell() {
             Постановки
           </NavLink>
           <NavLink to="/productions/new">Новая постановка</NavLink>
+          <NavLink to="/packages" end>
+            Пакеты
+          </NavLink>
         </nav>
         <div className="account">
           <span className="user-email" title={email}>
@@ -81,6 +86,8 @@ export const routes: RouteObject[] = [
           { path: '/productions/new', element: <UploadPage /> },
           { path: '/productions/:id', element: <ProductionPage /> },
           { path: '/productions/:id/editor', element: <EditorPage /> },
+          { path: '/packages', element: <PackagesPage /> },
+          { path: '/packages/:id', element: <PackagePlayerPage /> },
         ],
       },
       { path: '/', element: <Navigate to="/productions" replace /> },

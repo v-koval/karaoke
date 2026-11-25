@@ -1961,7 +1961,15 @@ Run all frontend tests and build. Exercise keyboard-only line/timing editing in 
 **Files:**
 - Create: `web/src/packages/PublishDialog.tsx`, `web/src/packages/PackagesPage.tsx`
 - Create: `web/src/packages/KaraokePlayer.tsx`, `web/src/packages/player.css`, `web/src/api/packages.ts`
-- Test: `web/src/packages/KaraokePlayer.test.tsx`, `web/e2e/editor-to-player.spec.ts`
+- Create: `web/playwright.config.ts`, `web/e2e/global-setup.ts`, `web/e2e/support/{media.ts,fakeApi.ts,storage-server.mjs}`
+- Modify: `web/src/App.tsx` (routes `/packages`, `/packages/:id`, nav link), `web/src/editor/EditorPage.tsx` (“Опубликовать…”), `web/vite.config.ts` (`KARAOKE_API_PROXY`), `.gitignore`, `README.md`
+- Test: `web/src/packages/{KaraokePlayer,PublishDialog,PackagesPage}.test.tsx`, `web/e2e/editor-to-player.spec.ts`
+
+Implemented contract (corrections recorded during Task 15):
+- There is no staff-wide package list route: `/packages` lists `GET /v1/productions` and fans out to `GET /v1/productions/{id}/packages` for productions in `needs_editing`, `rendering` or `published` (the only statuses that can be rendered); a production that disappears meanwhile (404) is skipped.
+- There is no `GET /v1/jobs/{id}`: render progress polls `GET /v1/jobs?production_id=` and follows only the `render_package` job returned by the render request (or one already active when the dialog opens). The published package ID is the job's `output.published_package_id`; if absent, the newest package of the rendered revision from the package list. A render answer carrying `package` (configuration already published) links at once.
+- The player is mounted on `/packages/:id` (`PackagePlayerPage`, with metadata from `GET /v1/packages/{id}` and the ZIP download) and reads `video/final.mp4` and `lyrics/words.json` through `/v1/packages/{id}/files/{path}` (302 to signed storage URLs). Word timings are absolute song times inside their line (the contract), so the active word is searched within the active line.
+- Browser media answered by Playwright request interception does not play in WebKit (and redirects from interception fail in Chromium), so the E2E serves the video through `vite preview`'s proxy (`KARAOKE_API_PROXY`) to `e2e/support/storage-server.mjs` (302 to a cross-origin byte-range server); every other API call is an in-browser fake. The generated fixture lives in the ignored `web/e2e/.output`.
 
 - [ ] **Step 1: Write failing publication/player tests**
 
