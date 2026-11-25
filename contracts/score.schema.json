@@ -1,5 +1,5 @@
 {
-  "$schema": "https://json-schema.org/2020-12/schema",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://karaoke.local/contracts/score.schema.json",
   "type": "object",
   "required": ["schema_version", "duration_ms", "ppq", "tempos", "tracks"],

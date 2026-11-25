@@ -416,7 +416,7 @@ Create `contracts/score.schema.json` requiring all shown fields and rejecting ad
 
 ```json
 {
-  "$schema": "https://json-schema.org/2020-12/schema",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://karaoke.local/contracts/score.schema.json",
   "type": "object",
   "required": ["schema_version", "duration_ms", "ppq", "tempos", "tracks"],
@@ -470,7 +470,7 @@ Create `contracts/lyrics.schema.json`:
 
 ```json
 {
-  "$schema": "https://json-schema.org/2020-12/schema",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://karaoke.local/contracts/lyrics.schema.json",
   "type": "object",
   "required": ["schema_version", "duration_ms", "language", "lines"],
@@ -512,7 +512,7 @@ Create `contracts/visualizer.schema.json`:
 
 ```json
 {
-  "$schema": "https://json-schema.org/2020-12/schema",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://karaoke.local/contracts/visualizer.schema.json",
   "type": "object",
   "required": ["schema_version", "theme", "background", "foreground", "show_wave"],
@@ -1541,7 +1541,7 @@ Create `contracts/manifest.schema.json`:
 
 ```json
 {
-  "$schema": "https://json-schema.org/2020-12/schema",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://karaoke.local/contracts/manifest.schema.json",
   "type": "object",
   "required": ["format_version", "package_id", "revision_id", "title", "artist", "language", "duration_ms", "soundfont", "renderer_versions", "files"],

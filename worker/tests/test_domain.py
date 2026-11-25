@@ -111,3 +111,36 @@ def test_lyrics_overlapping_words():
     lyrics["lines"][0]["words"].append({"text": "мир", "start_ms": 400, "end_ms": 500, "confidence": 0.8})
     with pytest.raises(ValueError, match="overlapping words"):
         validate_lyrics(lyrics)
+
+
+@pytest.mark.parametrize("name", ["score", "lyrics", "visualizer"])
+def test_schema_declares_draft_2020_12_dialect(name):
+    from jsonschema.validators import validator_for
+    schema = json.loads((ROOT / f"{name}.schema.json").read_text(encoding="utf-8"))
+    assert validator_for(schema, default=None) is Draft202012Validator
+
+
+def test_score_rejects_bad_track_and_note_uuid():
+    score = load("score_valid.json")
+    score["tracks"][0]["id"] = "not-a-uuid"
+    with pytest.raises(ValueError, match="score contract"):
+        validate_score(score)
+    score = load("score_valid.json")
+    score["tracks"][0]["notes"][0]["id"] = "not-a-uuid"
+    with pytest.raises(ValueError, match="score contract"):
+        validate_score(score)
+
+
+def test_lyrics_rejects_bad_line_uuid():
+    lyrics = load("lyrics_valid.json")
+    lyrics["lines"][0]["id"] = "not-a-uuid"
+    with pytest.raises(ValueError, match="lyrics contract"):
+        validate_lyrics(lyrics)
+
+
+def test_visualizer_rejects_bad_cover_asset_uuid():
+    from karaoke_worker.contracts import validate_contract
+    value = {"schema_version": 1, "theme": "dark", "background": "#000000",
+             "foreground": "#FFFFFF", "show_wave": True, "cover_asset": "not-a-uuid"}
+    with pytest.raises(ValueError, match="visualizer contract"):
+        validate_contract("visualizer", value)
