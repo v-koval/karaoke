@@ -14,3 +14,4 @@ __pycache__/
 *.mp4
 *.sf2
 !web/e2e/fixtures/.gitkeep
+*.tsbuildinfo
