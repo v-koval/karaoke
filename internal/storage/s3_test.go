@@ -36,14 +36,23 @@ func TestValidateKey(t *testing.T) {
 func TestSourceKeyPattern(t *testing.T) {
 	const prod = "11111111-2222-4333-8444-555555555555"
 	const obj = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	if got := SourceKey(prod, obj); got != "sources/"+prod+"/"+obj {
-		t.Fatalf("key %q", got)
-	}
+	const sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
 	if got := SourcePrefix(prod); got != "sources/"+prod+"/" {
 		t.Fatalf("prefix %q", got)
 	}
-	if err := ValidateKey(SourceKey(prod, obj)); err != nil {
-		t.Fatal(err)
+	if got := SourceUploadPrefix(prod); got != "sources/"+prod+"/uploads/" {
+		t.Fatalf("upload prefix %q", got)
+	}
+	if got := SourceUploadKey(prod, obj); got != "sources/"+prod+"/uploads/"+obj {
+		t.Fatalf("upload key %q", got)
+	}
+	if got := SourceFinalKey(prod, sha); got != "sources/"+prod+"/"+sha {
+		t.Fatalf("final key %q", got)
+	}
+	for _, k := range []string{SourceUploadKey(prod, obj), SourceFinalKey(prod, sha)} {
+		if err := ValidateKey(k); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
 
@@ -174,10 +183,10 @@ func TestS3Integration(t *testing.T) {
 		t.Fatalf("upload status %d", code)
 	}
 	info, err := s.Head(ctx, key)
-	if err != nil || info.Size != int64(len(body)) || info.ContentType != "audio/mpeg" {
+	if err != nil || info.Size != int64(len(body)) || info.ContentType != "audio/mpeg" || info.ETag == "" {
 		t.Fatalf("head %+v %v", info, err)
 	}
-	d, err := s.StreamSHA256(ctx, key)
+	d, err := s.StreamSHA256(ctx, key, info.ETag)
 	if err != nil || d.SHA256 != hex.EncodeToString(sum[:]) || d.Size != int64(len(body)) {
 		t.Fatalf("digest %+v %v", d, err)
 	}
@@ -215,7 +224,7 @@ func TestS3Integration(t *testing.T) {
 	if _, err := s.Head(ctx, key); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("after delete: %v", err)
 	}
-	if _, err := s.StreamSHA256(ctx, key); !errors.Is(err, ErrNotFound) {
+	if _, err := s.StreamSHA256(ctx, key, ""); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("hash after delete: %v", err)
 	}
 	if err := s.Delete(ctx, key); err != nil {
@@ -265,5 +274,69 @@ func TestS3UnavailableReturnsError(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "super-secret-value") {
 		t.Fatal("error leaks secret")
+	}
+}
+
+// Conditional reads and copies detect an object replaced after verification.
+func TestS3ConditionalGetAndCopy(t *testing.T) {
+	cfg := testConfig(t)
+	ctx := context.Background()
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureBucket(ctx); err != nil {
+		t.Fatal(err)
+	}
+	base := "test/storage/" + randHex(6)
+	src := base + "/up load+src (1)"
+	dst := base + "/final dst+1"
+	t.Cleanup(func() {
+		_ = s.Delete(context.Background(), src)
+		_ = s.Delete(context.Background(), dst)
+	})
+	upload := func(body []byte) {
+		t.Helper()
+		req, err := s.PresignPut(ctx, Internal, src, "audio/wav", int64(len(body)), time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if code := put(t, req, body); code != 200 {
+			t.Fatalf("put %d", code)
+		}
+	}
+	first := []byte("first-version-bytes")
+	upload(first)
+	info, err := s.Head(ctx, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Copy(ctx, src, dst, info.ETag); err != nil {
+		t.Fatalf("copy with matching etag: %v", err)
+	}
+	sum := sha256.Sum256(first)
+	if d, err := s.StreamSHA256(ctx, dst, ""); err != nil || d.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatalf("copied digest %+v %v", d, err)
+	}
+	if di, err := s.Head(ctx, dst); err != nil || di.ContentType != "audio/wav" || di.Size != int64(len(first)) {
+		t.Fatalf("copied head %+v %v", di, err)
+	}
+
+	// Replace the source with same-size different bytes: the old ETag no longer matches.
+	upload([]byte("other-version-bytes"))
+	if _, err := s.StreamSHA256(ctx, src, info.ETag); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("stale get: %v", err)
+	}
+	if err := s.Copy(ctx, src, dst, info.ETag); !errors.Is(err, ErrPreconditionFailed) {
+		t.Fatalf("stale copy: %v", err)
+	}
+	if d, _ := s.StreamSHA256(ctx, dst, ""); d.SHA256 != hex.EncodeToString(sum[:]) {
+		t.Fatal("failed copy must not alter destination")
+	}
+	if err := s.Copy(ctx, base+"/missing", dst, ""); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing source: %v", err)
+	}
+	if err := s.Copy(ctx, "../x", dst, ""); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("invalid key: %v", err)
 	}
 }

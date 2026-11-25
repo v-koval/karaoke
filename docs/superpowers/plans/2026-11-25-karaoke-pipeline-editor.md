@@ -882,6 +882,8 @@ CREATE TABLE deletion_tasks (
 );
 ```
 
+Note: `jobs_idempotency_idx` above is the initial (000001) form. Task 5's `migrations/000003_attachment_integrity.sql` replaces it with the partial unique index `jobs_active_idempotency_idx` on the same columns `WHERE status IN ('queued','leased')`: idempotency applies to active jobs only, terminal jobs (`succeeded`, `failed`, `cancelled`) remain as history, and a genuinely new attachment may enqueue a fresh job with the same input hash. Its Down restores the all-status index and intentionally fails if terminal history now contains duplicates.
+
 Then, in the same file, after the Up section:
 
 ```sql
@@ -1013,7 +1015,8 @@ git add cmd internal go.mod go.sum && git commit -m "feat: secure staff authenti
 - Create: `internal/storage/s3.go`, `internal/storage/s3_test.go`
 - Create: `internal/productions/model.go`, `internal/productions/repository.go`
 - Create: `internal/productions/service.go`, `internal/productions/handler.go`, `internal/productions/service_test.go`
-- Create: `migrations/000002_source_uploads.sql`
+- Create: `migrations/000002_source_uploads.sql`, `migrations/000003_attachment_integrity.sql`
+- Test: `internal/productions/integrity_test.go`, `internal/productions/handler_test.go`
 
 - [ ] **Step 1: Write failing upload workflow tests**
 
@@ -1048,14 +1051,17 @@ type Store interface {
 	PresignPut(ctx context.Context, aud Audience, key, contentType string, size int64, ttl time.Duration) (PresignedRequest, error)
 	PresignGet(ctx context.Context, aud Audience, key string, ttl time.Duration) (PresignedRequest, error)
 	Head(ctx context.Context, key string) (ObjectInfo, error)
-	StreamSHA256(ctx context.Context, key string) (Digest, error)
+	StreamSHA256(ctx context.Context, key, ifMatch string) (Digest, error)
+	Copy(ctx context.Context, src, dst, ifMatch string) error
 	Delete(ctx context.Context, key string) error
 }
 ```
 
 Construct two presigning clients over the same bucket: the internal client uses `S3Endpoint` for worker URLs and the public client uses `S3PublicEndpoint` for browser URLs. `Head` and streaming hash verification use the internal client. Browser upload/source-preview handlers use public URLs; `/internal/v1/assets/sign` uses internal URLs. Never change the host of an already signed URL, because that invalidates its signature.
 
-`ObjectInfo` contains only `Size` and `ContentType`: S3 HEAD cannot compute a content SHA-256. `StreamSHA256` streams the object through SHA-256 with `io.Copy` (never loading the whole source into memory) and returns the digest and byte count. The content hash is unknown before upload, so source object keys use the server-generated pattern `sources/{production_uuid}/{new_server_uuid}` and the SHA-256 is persisted in `sources.sha256`. Keys reject empty, absolute, backslashed and `..` forms, and completion requires the exact production prefix.
+`ObjectInfo` contains `Size`, `ContentType` and `ETag`: S3 HEAD cannot compute a content SHA-256. `StreamSHA256` streams the object through SHA-256 with `io.Copy` (never loading the whole source into memory), conditional on `IfMatch` = the HEAD ETag, and returns the digest and byte count. `Copy` is a server-side `CopyObject` on the internal endpoint with a per-segment escaped `bucket/key` copy source and `CopySourceIfMatch`; a 412 maps to `ErrPreconditionFailed`.
+
+Two key kinds exist. The browser's presigned PUT targets the mutable upload key `sources/{production_uuid}/uploads/{ticket_uuid}` (the hash is unknown before upload). After verification the server copies the exact verified bytes to the immutable final key `sources/{production_uuid}/{sha256}`; no presigned URL ever covers a final key, so reusing a still-valid upload URL can only create an orphan upload object, never change an attached source. `sources.storage_key` and the ticket's `final_key` hold the final key, `sources.sha256` the hash. Keys reject empty, absolute, backslashed and `..` forms, and completion requires the exact `sources/{production_uuid}/uploads/` prefix.
 
 - [ ] **Step 4: Implement production handlers**
 
@@ -1072,16 +1078,25 @@ DELETE /v1/productions/{id}/source
 GET    /v1/productions/{id}/source-url
 ```
 
-Source upload tickets are persisted in `source_uploads` (`migrations/000002_source_uploads.sql`) so completion can prove the server issued the key and reload the declared state. Each ticket records the production, the server-generated storage key (unique), the declared size and content type (both signed into the presigned PUT), the original filename, the requesting user and the presigned-URL expiry. `source-upload` inserts the ticket; `source-complete` accepts only a key that has a ticket for the same production, verifies the object against the ticket's declared size and type and its streamed SHA-256, then in one transaction (production row locked `FOR UPDATE`) upserts the source, sets the production's `source_id` and status `processing`, enqueues the ingest job through the jobs idempotency index, and consumes (deletes) the ticket. A failed check or a rolled-back transaction leaves the ticket, source and jobs unchanged. Ticket expiry governs only the presigned upload request: completion may happen after a large upload that started before expiry has finished, so completion does not reject expired tickets. Sweeping abandoned tickets and their objects is outside this task.
+Source upload tickets are persisted in `source_uploads` (`migrations/000002_source_uploads.sql`, extended by `000003_attachment_integrity.sql`) so completion can prove the server issued the key and reload the declared state. Each ticket records the production, the upload key (unique), the declared size and content type (both signed into the presigned PUT), the original filename, the requesting user, the presigned-URL expiry, and on consumption `consumed_at`, `final_key` and `sha256` (all three set together or not at all). Tickets are consumed, never deleted. Ticket expiry governs only the presigned upload request: completion may happen after a large upload that started before expiry has finished, so completion does not reject expired tickets. Sweeping abandoned tickets and their objects is outside this task.
 
-Deletion requires admin, succeeds only when no published package depends on the source, deletes the S3 object after the DB transaction and records an outbox-style cleanup on S3 failure. Source preview is a ten-minute GET URL available only to authorized staff.
+`source-complete` (body: only `key`):
+
+1. Load the ticket for this production and key, else 422 `unknown_upload`.
+2. Consumed ticket (fast path, no S3 access): return the latest ingest job for its hash (whatever its status) only while the live source has exactly the ticket's `final_key` and `sha256`; otherwise 409 `upload_consumed` and nothing is mutated.
+3. A different live source: 409 `source_exists`.
+4. HEAD the upload key (exists, declared size and type, ETag), stream SHA-256 with `IfMatch` ETag, re-check the byte count. A changed object is 409 `object_changed`; nothing in the database changes.
+5. One transaction: lock the production `FOR UPDATE`; consume with `UPDATE source_uploads SET consumed_at = now(), final_key = $final, sha256 = $sha WHERE id = $ticket AND production_id = $production AND consumed_at IS NULL`. Zero rows means another request consumed it first: answer as in step 2 and never upsert. Then refuse a different attached source, delete any pending `deletion_tasks` row for the final key (its row lock serializes with a running deletion), `CopyObject` upload key to final key with `CopySourceIfMatch`, upsert the source, set `source_id` and status `processing`, insert the ingest job (`input_hash` = SHA-256, `whisper_model=small`, `demucs_model=htdemucs`) with `ON CONFLICT DO NOTHING` against the active-job index, and insert a deletion task for the upload key. Any failure rolls back everything, including consumption.
+6. After commit, delete the upload object through its deletion task; a failure keeps the task (attempts, last error) and does not fail the valid attachment.
+
+Deletion requires admin and succeeds only when no package depends on the production (409 `has_packages`). One transaction: lock the production, cancel every `queued`/`leased` job of the production and clear `lease_owner`, `lease_token_hash`, `lease_expires_at` and `heartbeat_at` (so a stale worker lease can never validate), mark the source deleted, clear `source_id`, return `processing`/`failed` status to `uploaded`, and insert a deletion task for the final key. After commit each pending task for the production prefix is processed while holding its row lock: a key that is a live source again is dropped without touching S3; otherwise the object is deleted and the task removed, or on S3 failure the attempt count and error are kept (202 `cleanup_pending`) and a later DELETE retries. Re-uploading identical bytes after deletion consumes a new ticket, re-creates the same final key, and enqueues a fresh queued ingest job; terminal jobs remain history. Source preview is a ten-minute GET URL available only to authorized staff.
 
 `PATCH` accepts only title, artist and ru/en language; render copies these values into the new package manifest without mutating old manifests. Source upload accepts only filenames ending in `.mp3`, `.wav`, `.flac`, `.ogg`, `.m4a`, `.mp4`, `.mkv` or `.webm` (case-insensitive). MIME and declared size are preliminary checks; FFprobe remains authoritative. Reject path separators in the original filename and use only the server-generated object key.
 
 - [ ] **Step 5: Verify and commit**
 
 Run PostgreSQL/MinIO integration tests, then `go test ./...`.
-Expected: PASS and no duplicate ingest job after two completion calls.
+Expected: PASS and no duplicate ingest job after two completion calls. Also verify `migrations/000003_attachment_integrity.sql` Down and Up on a scratch database, and cover: stale completion after source deletion does not reattach; identical bytes re-attached after deletion get a new active ingest job; detach cancels active jobs and clears leases; bytes changed between HEAD/hash/copy (including swap-and-restore) fail with no database change; re-PUT after completion does not change the final source.
 
 Commit:
 
@@ -1110,6 +1125,8 @@ Go tests must prove:
 - A retryable failure is requeued with exponential delay until three attempts, then becomes failed and marks production failed.
 - A non-retryable failure becomes failed immediately.
 - Completion with a stale token cannot modify artifacts or production state.
+- A job cancelled by source deletion (status `cancelled`, lease fields cleared) rejects heartbeat, checkpoint, complete and fail with its old lease token (409).
+- Enqueue is idempotent only among active (`queued`/`leased`) jobs; a terminal job with the same input hash does not block a new one.
 
 - [ ] **Step 2: Run tests and verify failure**
 
@@ -1132,7 +1149,7 @@ POST /internal/v1/jobs/{id}/fail
 POST /internal/v1/assets/sign
 ```
 
-Use constant-time worker-token comparison and separate lease-token verification. Job progress is an integer 0–100. Checkpoints store structured warnings and asset metadata in a transaction. `complete` enqueues the next automatic stage; `transcribe_score` instead sets production to `needs_editing`. Cancelling the active pipeline job sets its production to `cancelled`; retry resets it to `processing`. Cancelling a preview does not cancel the production.
+Use constant-time worker-token comparison and separate lease-token verification. Job progress is an integer 0–100. Checkpoints store structured warnings and asset metadata in a transaction. `complete` enqueues the next automatic stage; `transcribe_score` instead sets production to `needs_editing`. Cancelling the active pipeline job sets its production to `cancelled`; retry resets it to `processing`. Cancelling a preview does not cancel the production. Job idempotency uses the partial unique index `jobs_active_idempotency_idx` (`WHERE status IN ('queued','leased')`): enqueueing uses `ON CONFLICT DO NOTHING` and returns the existing active job; terminal jobs are history, so retry may requeue or insert a new job for the same input hash. Source deletion (Task 5) cancels queued/leased jobs and clears their lease fields; heartbeat, checkpoint, complete and fail must therefore reject a job that is not `leased` or whose lease token hash does not match, returning 409.
 
 - [ ] **Step 4: Add the typed Python client and polling loop**
 

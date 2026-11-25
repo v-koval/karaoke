@@ -22,9 +22,8 @@ const (
 	UploadURLTTL = 5 * time.Minute
 	SourceURLTTL = 10 * time.Minute
 
-	maxTextRunes    = 500
-	maxFilenameLen  = 255
-	maxDeleteErrLen = 1000
+	maxTextRunes   = 500
+	maxFilenameLen = 255
 )
 
 // ObjectStore is the subset of storage the service needs.
@@ -32,7 +31,8 @@ type ObjectStore interface {
 	PresignPut(ctx context.Context, aud storage.Audience, key, contentType string, size int64, ttl time.Duration) (storage.PresignedRequest, error)
 	PresignGet(ctx context.Context, aud storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error)
 	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
-	StreamSHA256(ctx context.Context, key string) (storage.Digest, error)
+	StreamSHA256(ctx context.Context, key, ifMatch string) (storage.Digest, error)
+	Copy(ctx context.Context, src, dst, ifMatch string) error
 	Delete(ctx context.Context, key string) error
 }
 
@@ -54,10 +54,13 @@ func NewService(repo *Repository, store ObjectStore, opts Options) *Service {
 }
 
 var (
-	uuidRe        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	allowedExts   = map[string]bool{".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".m4a": true, ".mp4": true, ".mkv": true, ".webm": true}
-	errNoSource   = &Error{Kind: KindNotFound, Code: "source_not_found", Message: "Production has no source"}
-	errUnknownKey = invalid("unknown_upload", "Key was not issued for this production")
+	uuidRe           = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	allowedExts      = map[string]bool{".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".m4a": true, ".mp4": true, ".mkv": true, ".webm": true}
+	errNoSource      = &Error{Kind: KindNotFound, Code: "source_not_found", Message: "Production has no source"}
+	errUnknownKey    = invalid("unknown_upload", "Key was not issued for this production")
+	errObjectMissing = invalid("object_missing", "Uploaded object was not found")
+	errSizeMismatch  = invalid("size_mismatch", "Uploaded object size does not match the declared size")
+	errObjectChanged = conflict("object_changed", "Uploaded object changed during verification; upload it again and retry")
 )
 
 func newUUID() (string, error) {
@@ -239,7 +242,7 @@ func (s *Service) RequestUpload(ctx context.Context, actor auth.User, id string,
 	if err != nil {
 		return UploadTicket{}, err
 	}
-	key := storage.SourceKey(p.ID, objID)
+	key := storage.SourceUploadKey(p.ID, objID)
 	req, err := s.store.PresignPut(ctx, storage.Public, key, ct, in.Size, UploadURLTTL)
 	if err != nil {
 		return UploadTicket{}, err
@@ -253,30 +256,19 @@ func (s *Service) RequestUpload(ctx context.Context, actor auth.User, id string,
 	return UploadTicket{ProductionID: p.ID, Key: key, Method: req.Method, URL: req.URL, Headers: req.Headers, ExpiresAt: req.ExpiresAt}, nil
 }
 
-// CompleteUpload verifies the uploaded object against its ticket (existence,
-// size, content type) and its streamed SHA-256, then records the source and
-// enqueues ingest. Repeating it for the attached source returns the existing job.
+// CompleteUpload verifies the mutable upload object against its ticket
+// (existence, size, content type), streams its SHA-256 conditionally on the
+// HEAD ETag, and attaches it by conditionally copying those exact bytes to the
+// immutable key sources/{production}/{sha256}. A consumed ticket is answered
+// from the database without rehashing: the existing job is returned only while
+// the live source is the one this ticket attached.
 func (s *Service) CompleteUpload(ctx context.Context, actor auth.User, id, key string) (CompleteResult, error) {
 	p, err := s.load(ctx, actor, id)
 	if err != nil {
 		return CompleteResult{}, err
 	}
-	if storage.ValidateKey(key) != nil || !strings.HasPrefix(key, storage.SourcePrefix(p.ID)) {
+	if storage.ValidateKey(key) != nil || !strings.HasPrefix(key, storage.SourceUploadPrefix(p.ID)) {
 		return CompleteResult{}, invalid("invalid_key", "Key does not belong to this production")
-	}
-	if p.SourceID != nil {
-		src, err := s.repo.LiveSource(ctx, p.ID)
-		if err != nil {
-			return CompleteResult{}, err
-		}
-		if src.StorageKey != key {
-			return CompleteResult{}, errSourceExists
-		}
-		job, err := s.repo.IngestJob(ctx, p.ID, src.SHA256)
-		if err != nil {
-			return CompleteResult{}, err
-		}
-		return CompleteResult{Job: job, Source: src}, nil
 	}
 	up, err := s.repo.Upload(ctx, p.ID, key)
 	if errors.Is(err, errNoRows) {
@@ -285,39 +277,65 @@ func (s *Service) CompleteUpload(ctx context.Context, actor auth.User, id, key s
 	if err != nil {
 		return CompleteResult{}, err
 	}
+	if up.ConsumedAt != nil {
+		return s.repo.ConsumedResult(ctx, up)
+	}
+	if p.SourceID != nil {
+		return CompleteResult{}, errSourceExists
+	}
 	info, err := s.store.Head(ctx, key)
 	if errors.Is(err, storage.ErrNotFound) {
-		return CompleteResult{}, invalid("object_missing", "Uploaded object was not found")
+		return CompleteResult{}, errObjectMissing
 	}
 	if err != nil {
 		return CompleteResult{}, err
 	}
 	if info.Size != up.DeclaredSize {
-		return CompleteResult{}, invalid("size_mismatch", "Uploaded object size does not match the declared size")
+		return CompleteResult{}, errSizeMismatch
 	}
 	if info.ContentType != up.MIME {
 		return CompleteResult{}, invalid("content_type_mismatch", "Uploaded object content type does not match the declared type")
 	}
-	d, err := s.store.StreamSHA256(ctx, key)
-	if errors.Is(err, storage.ErrNotFound) {
-		return CompleteResult{}, invalid("object_missing", "Uploaded object was not found")
-	}
+	d, err := s.store.StreamSHA256(ctx, key, info.ETag)
 	if err != nil {
-		return CompleteResult{}, err
+		return CompleteResult{}, mapObjectErr(err)
 	}
 	if d.Size != up.DeclaredSize {
-		return CompleteResult{}, invalid("size_mismatch", "Uploaded object size does not match the declared size")
+		return CompleteResult{}, errSizeMismatch
 	}
-	res, err := s.repo.CompleteSource(ctx, up, d.SHA256, d.Size)
+	finalKey := storage.SourceFinalKey(p.ID, d.SHA256)
+	res, task, err := s.repo.CompleteSource(ctx, attachment{
+		Upload: up, FinalKey: finalKey, SHA256: d.SHA256, Size: d.Size, RequestedBy: actor.ID,
+		Copy: func(ctx context.Context) error { return s.store.Copy(ctx, key, finalKey, info.ETag) },
+	})
 	if errors.Is(err, errNoRows) {
 		return CompleteResult{}, ErrNotFound
 	}
-	return res, err
+	if err != nil {
+		return CompleteResult{}, mapObjectErr(err)
+	}
+	if task != nil {
+		// The attachment is committed; a failed cleanup stays as a durable task.
+		if _, err := s.repo.ProcessDeletion(ctx, task.ID, s.store.Delete); err != nil {
+			log.Printf("productions: upload cleanup bookkeeping failed (task %s): %v", task.ID, err)
+		}
+	}
+	return res, nil
 }
 
-// DeleteSource (admin only) detaches the source and records a deletion task in
-// one transaction, then deletes the object. On S3 failure the task keeps the
-// attempt count and error, and a later call retries it.
+func mapObjectErr(err error) error {
+	switch {
+	case errors.Is(err, storage.ErrPreconditionFailed):
+		return errObjectChanged
+	case errors.Is(err, storage.ErrNotFound):
+		return errObjectMissing
+	}
+	return err
+}
+
+// DeleteSource (admin only) detaches the source, cancels active jobs and
+// records a deletion task in one transaction, then deletes the object. On S3
+// failure the task keeps the attempt count and error; a later call retries it.
 func (s *Service) DeleteSource(ctx context.Context, actor auth.User, id string) (DeleteResult, error) {
 	if actor.Role != auth.RoleAdmin {
 		return DeleteResult{}, ErrForbidden
@@ -342,21 +360,11 @@ func (s *Service) DeleteSource(ctx context.Context, actor auth.User, id string) 
 	}
 	var res DeleteResult
 	for _, t := range tasks {
-		if derr := s.store.Delete(ctx, t.Key); derr != nil {
-			res.CleanupPending = true
-			msg := derr.Error()
-			if len(msg) > maxDeleteErrLen {
-				msg = msg[:maxDeleteErrLen]
-			}
-			log.Printf("productions: delete source object failed (task %s): %v", t.ID, derr)
-			if err := s.repo.FailDeletion(ctx, t.ID, msg); err != nil {
-				return DeleteResult{}, err
-			}
-			continue
-		}
-		if err := s.repo.FinishDeletion(ctx, t.ID); err != nil {
+		pending, err := s.repo.ProcessDeletion(ctx, t.ID, s.store.Delete)
+		if err != nil {
 			return DeleteResult{}, err
 		}
+		res.CleanupPending = res.CleanupPending || pending
 	}
 	return res, nil
 }

@@ -29,6 +29,8 @@ import (
 var (
 	ErrNotFound   = errors.New("storage: object not found")
 	ErrInvalidKey = errors.New("storage: invalid object key")
+	// ErrPreconditionFailed means the object no longer matches the expected ETag.
+	ErrPreconditionFailed = errors.New("storage: object changed (precondition failed)")
 )
 
 // Audience selects which endpoint a presigned URL is signed for.
@@ -53,6 +55,9 @@ type Config struct {
 type ObjectInfo struct {
 	Size        int64
 	ContentType string
+	// ETag identifies this version of the object's bytes; pass it as ifMatch
+	// to StreamSHA256 and Copy so a concurrent overwrite is detected.
+	ETag string
 }
 
 // Digest is the result of streaming an object through SHA-256.
@@ -129,6 +134,11 @@ func New(cfg Config) (*S3, error) {
 	}, nil
 }
 
+func isPreconditionFailed(err error) bool {
+	var re *awshttp.ResponseError
+	return errors.As(err, &re) && re.HTTPStatusCode() == http.StatusPreconditionFailed
+}
+
 func isNotFound(err error) bool {
 	var nf *types.NotFound
 	var nk *types.NoSuchKey
@@ -176,12 +186,23 @@ func ValidateKey(key string) error {
 	return nil
 }
 
-// SourcePrefix is the key prefix owned by one production's source uploads.
+// SourcePrefix is the key prefix owned by one production's source objects.
 func SourcePrefix(productionID string) string { return "sources/" + productionID + "/" }
 
-// SourceKey is the server-generated key sources/{production_uuid}/{object_uuid}.
-// The content hash is unknown before upload, so it lives in the database.
-func SourceKey(productionID, objectID string) string { return SourcePrefix(productionID) + objectID }
+// SourceUploadPrefix holds mutable browser upload targets for a production.
+func SourceUploadPrefix(productionID string) string { return SourcePrefix(productionID) + "uploads/" }
+
+// SourceUploadKey is the presigned-PUT target sources/{production}/uploads/{ticket}.
+// It stays writable while its URL is valid, so it is never used as a source.
+func SourceUploadKey(productionID, ticketID string) string {
+	return SourceUploadPrefix(productionID) + ticketID
+}
+
+// SourceFinalKey is the immutable verified source key sources/{production}/{sha256}.
+// Only a server-side conditional copy writes it; no presigned URL covers it.
+func SourceFinalKey(productionID, sha256Hex string) string {
+	return SourcePrefix(productionID) + sha256Hex
+}
 
 func (s *S3) presigner(aud Audience) *s3.PresignClient {
 	if aud == Public {
@@ -252,16 +273,24 @@ func (s *S3) Head(ctx context.Context, key string) (ObjectInfo, error) {
 		}
 		return ObjectInfo{}, fmt.Errorf("storage: head: %w", err)
 	}
-	return ObjectInfo{Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType)}, nil
+	return ObjectInfo{Size: aws.ToInt64(out.ContentLength), ContentType: aws.ToString(out.ContentType), ETag: aws.ToString(out.ETag)}, nil
 }
 
-// StreamSHA256 streams the object through SHA-256 without buffering it in memory.
-func (s *S3) StreamSHA256(ctx context.Context, key string) (Digest, error) {
+// StreamSHA256 streams the object through SHA-256 without buffering it in
+// memory. A non-empty ifMatch makes the read conditional on that ETag.
+func (s *S3) StreamSHA256(ctx context.Context, key, ifMatch string) (Digest, error) {
 	if err := ValidateKey(key); err != nil {
 		return Digest{}, err
 	}
-	out, err := s.client.GetObject(ctx, &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)})
+	in := &s3.GetObjectInput{Bucket: aws.String(s.bucket), Key: aws.String(key)}
+	if ifMatch != "" {
+		in.IfMatch = aws.String(ifMatch)
+	}
+	out, err := s.client.GetObject(ctx, in)
 	if err != nil {
+		if isPreconditionFailed(err) {
+			return Digest{}, ErrPreconditionFailed
+		}
 		if isNotFound(err) {
 			return Digest{}, ErrNotFound
 		}
@@ -274,6 +303,43 @@ func (s *S3) StreamSHA256(ctx context.Context, key string) (Digest, error) {
 		return Digest{}, fmt.Errorf("storage: read object: %w", err)
 	}
 	return Digest{SHA256: hex.EncodeToString(h.Sum(nil)), Size: n}, nil
+}
+
+func copySource(bucket, key string) string {
+	segs := strings.Split(bucket+"/"+key, "/")
+	for i, seg := range segs {
+		segs[i] = url.PathEscape(seg)
+	}
+	return strings.Join(segs, "/")
+}
+
+// Copy performs a server-side copy (internal endpoint) of src to dst, keeping
+// metadata. A non-empty ifMatch makes it conditional on the source ETag.
+func (s *S3) Copy(ctx context.Context, src, dst, ifMatch string) error {
+	if err := ValidateKey(src); err != nil {
+		return err
+	}
+	if err := ValidateKey(dst); err != nil {
+		return err
+	}
+	in := &s3.CopyObjectInput{
+		Bucket:     aws.String(s.bucket),
+		Key:        aws.String(dst),
+		CopySource: aws.String(copySource(s.bucket, src)),
+	}
+	if ifMatch != "" {
+		in.CopySourceIfMatch = aws.String(ifMatch)
+	}
+	if _, err := s.client.CopyObject(ctx, in); err != nil {
+		if isPreconditionFailed(err) {
+			return ErrPreconditionFailed
+		}
+		if isNotFound(err) {
+			return ErrNotFound
+		}
+		return fmt.Errorf("storage: copy: %w", err)
+	}
+	return nil
 }
 
 // Delete removes the object. Deleting a missing object succeeds.

@@ -89,6 +89,7 @@ func (e *env) cleanup() {
 	}
 	var keys []string
 	rows, err := e.pool.Query(ctx, `SELECT storage_key FROM sources s JOIN productions p ON p.id = s.production_id WHERE p.created_by = ANY($1::uuid[])
+UNION SELECT final_key FROM source_uploads u JOIN productions p ON p.id = u.production_id WHERE p.created_by = ANY($1::uuid[]) AND final_key IS NOT NULL
 UNION SELECT storage_key FROM source_uploads u JOIN productions p ON p.id = u.production_id WHERE p.created_by = ANY($1::uuid[])
 UNION SELECT storage_key FROM deletion_tasks WHERE requested_by = ANY($1::uuid[])`, e.users)
 	if err == nil {
@@ -237,7 +238,7 @@ func TestRequestUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.keys = append(e.keys, tk.Key)
-	prefix := "sources/" + p.ID + "/"
+	prefix := "sources/" + p.ID + "/uploads/"
 	if tk.ProductionID != p.ID || !strings.HasPrefix(tk.Key, prefix) || !uuidRE(strings.TrimPrefix(tk.Key, prefix)) {
 		t.Fatalf("ticket %+v", tk)
 	}
@@ -316,8 +317,24 @@ func TestCompleteUploadCreatesIngestJobOnce(t *testing.T) {
 	if res.Job.Parameters["whisper_model"] != "small" || res.Job.Parameters["demucs_model"] != "htdemucs" || len(res.Job.Parameters) != 2 {
 		t.Fatalf("params %v", res.Job.Parameters)
 	}
-	if res.Source.SHA256 != hash || res.Source.SizeBytes != int64(len(body)) || res.Source.StorageKey != tk.Key || res.Source.MIME != "audio/mpeg" {
+	finalKey := "sources/" + p.ID + "/" + hash
+	if res.Source.SHA256 != hash || res.Source.SizeBytes != int64(len(body)) || res.Source.StorageKey != finalKey || res.Source.MIME != "audio/mpeg" {
 		t.Fatalf("source %+v", res.Source)
+	}
+	// the verified bytes live at the immutable final key; the upload object is cleaned up
+	if d, err := e.store.StreamSHA256(ctx, finalKey, ""); err != nil || d.SHA256 != hash {
+		t.Fatalf("final object %+v %v", d, err)
+	}
+	if _, err := e.store.Head(ctx, tk.Key); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("upload object not cleaned: %v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE starts_with(storage_key, $1)`, "sources/"+p.ID+"/"); n != 0 {
+		t.Fatalf("cleanup tasks left %d", n)
+	}
+	var consumed bool
+	var tFinal, tSHA string
+	if err := e.pool.QueryRow(ctx, `SELECT consumed_at IS NOT NULL, final_key, sha256 FROM source_uploads WHERE storage_key=$1`, tk.Key).Scan(&consumed, &tFinal, &tSHA); err != nil || !consumed || tFinal != finalKey || tSHA != hash {
+		t.Fatalf("ticket %v %q %q %v", consumed, tFinal, tSHA, err)
 	}
 	got, _ := e.svc.Get(ctx, ed, p.ID)
 	if got.Status != "processing" || got.SourceID == nil || *got.SourceID != res.Source.ID {
@@ -414,6 +431,8 @@ func TestCompleteUploadRejections(t *testing.T) {
 	bad := []string{
 		otk.Key,
 		"sources/" + p.ID + "/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		"sources/" + p.ID + "/uploads/aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+		"sources/" + p.ID + "/uploads/",
 		"sources/" + p.ID + "/../" + other.ID + "/x",
 		"/sources/" + p.ID + "/x",
 		`sources\` + p.ID + `\x`,
@@ -593,7 +612,8 @@ func TestDeleteSource(t *testing.T) {
 	// editors (even the owner) cannot delete
 	p := e.production(t, ed)
 	tk := e.upload(t, ed, p, []byte("to be deleted"))
-	if _, err := e.svc.CompleteUpload(ctx, ed, p.ID, tk.Key); err != nil {
+	done, err := e.svc.CompleteUpload(ctx, ed, p.ID, tk.Key)
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.svc.DeleteSource(ctx, ed, p.ID); !errors.Is(err, ErrForbidden) {
@@ -605,7 +625,7 @@ func TestDeleteSource(t *testing.T) {
 	if err != nil || res.CleanupPending {
 		t.Fatalf("%+v %v", res, err)
 	}
-	if _, err := e.store.Head(ctx, tk.Key); !errors.Is(err, storage.ErrNotFound) {
+	if _, err := e.store.Head(ctx, done.Source.StorageKey); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("object remains: %v", err)
 	}
 	got, _ := e.svc.Get(ctx, admin, p.ID)
@@ -615,7 +635,7 @@ func TestDeleteSource(t *testing.T) {
 	if n := e.count(t, `SELECT count(*) FROM sources WHERE production_id=$1::uuid AND deleted_at IS NOT NULL`, p.ID); n != 1 {
 		t.Fatalf("deleted marker %d", n)
 	}
-	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE storage_key=$1`, tk.Key); n != 0 {
+	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE storage_key=$1`, done.Source.StorageKey); n != 0 {
 		t.Fatalf("task left %d", n)
 	}
 	if _, err := e.svc.DeleteSource(ctx, admin, p.ID); !errors.Is(err, ErrNotFound) {
@@ -633,26 +653,29 @@ func TestDeleteSource(t *testing.T) {
 	// blocked by a package
 	pp := e.production(t, ed)
 	ptk := e.upload(t, ed, pp, []byte("published source"))
-	if _, err := e.svc.CompleteUpload(ctx, ed, pp.ID, ptk.Key); err != nil {
+	pdone, err := e.svc.CompleteUpload(ctx, ed, pp.ID, ptk.Key)
+	if err != nil {
 		t.Fatal(err)
 	}
 	insertPackage(t, e, pp, admin)
 	if _, err := e.svc.DeleteSource(ctx, admin, pp.ID); !errors.Is(err, ErrConflict) || codeOf(err) != "has_packages" {
 		t.Fatalf("with package: %v", err)
 	}
-	if _, err := e.store.Head(ctx, ptk.Key); err != nil {
+	if _, err := e.store.Head(ctx, pdone.Source.StorageKey); err != nil {
 		t.Fatalf("object must survive: %v", err)
 	}
-	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE storage_key=$1`, ptk.Key); n != 0 {
+	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE storage_key=$1`, pdone.Source.StorageKey); n != 0 {
 		t.Fatal("no task when blocked")
 	}
 
 	// S3 failure keeps a durable task; a retry finishes it
 	fp := e.production(t, ed)
 	ftk := e.upload(t, ed, fp, []byte("flaky storage"))
-	if _, err := e.svc.CompleteUpload(ctx, ed, fp.ID, ftk.Key); err != nil {
+	fdone, err := e.svc.CompleteUpload(ctx, ed, fp.ID, ftk.Key)
+	if err != nil {
 		t.Fatal(err)
 	}
+	fkey := fdone.Source.StorageKey
 	flaky := NewService(e.repo, failingDelete{e.store, errors.New("s3 down")}, Options{MaxSourceBytes: 10 << 20})
 	res, err = flaky.DeleteSource(ctx, admin, fp.ID)
 	if err != nil || !res.CleanupPending {
@@ -660,10 +683,10 @@ func TestDeleteSource(t *testing.T) {
 	}
 	var attempts int
 	var lastErr string
-	if err := e.pool.QueryRow(ctx, `SELECT attempts, last_error FROM deletion_tasks WHERE storage_key=$1`, ftk.Key).Scan(&attempts, &lastErr); err != nil || attempts != 1 || !strings.Contains(lastErr, "s3 down") {
+	if err := e.pool.QueryRow(ctx, `SELECT attempts, last_error FROM deletion_tasks WHERE storage_key=$1`, fkey).Scan(&attempts, &lastErr); err != nil || attempts != 1 || !strings.Contains(lastErr, "s3 down") {
 		t.Fatalf("task %d %q %v", attempts, lastErr, err)
 	}
-	if _, err := e.store.Head(ctx, ftk.Key); err != nil {
+	if _, err := e.store.Head(ctx, fkey); err != nil {
 		t.Fatalf("object should still exist: %v", err)
 	}
 	if got, _ := e.svc.Get(ctx, admin, fp.ID); got.SourceID != nil {
@@ -673,17 +696,17 @@ func TestDeleteSource(t *testing.T) {
 	if err != nil || !res.CleanupPending {
 		t.Fatalf("flaky retry: %+v %v", res, err)
 	}
-	if err := e.pool.QueryRow(ctx, `SELECT attempts FROM deletion_tasks WHERE storage_key=$1`, ftk.Key).Scan(&attempts); err != nil || attempts != 2 {
+	if err := e.pool.QueryRow(ctx, `SELECT attempts FROM deletion_tasks WHERE storage_key=$1`, fkey).Scan(&attempts); err != nil || attempts != 2 {
 		t.Fatalf("attempts %d %v", attempts, err)
 	}
 	res, err = e.svc.DeleteSource(ctx, admin, fp.ID)
 	if err != nil || res.CleanupPending {
 		t.Fatalf("retry: %+v %v", res, err)
 	}
-	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE storage_key=$1`, ftk.Key); n != 0 {
+	if n := e.count(t, `SELECT count(*) FROM deletion_tasks WHERE storage_key=$1`, fkey); n != 0 {
 		t.Fatal("task not removed after retry")
 	}
-	if _, err := e.store.Head(ctx, ftk.Key); !errors.Is(err, storage.ErrNotFound) {
+	if _, err := e.store.Head(ctx, fkey); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("object remains after retry: %v", err)
 	}
 }
