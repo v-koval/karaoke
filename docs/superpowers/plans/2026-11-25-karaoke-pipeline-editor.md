@@ -168,7 +168,9 @@ dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7"]
 media = [
   "demucs>=4.0,<5",
   "faster-whisper>=1.1,<2",
-  "basic-pitch>=0.3,<1",
+  # Basic Pitch needs TensorFlow (tensorflow-io-gcs-filesystem has Linux wheels
+  # only), so it is installed in the Linux worker image, not on native Windows.
+  "basic-pitch>=0.3,<1; sys_platform == 'linux'",
   "librosa>=0.11,<1",
   "pretty-midi>=0.2,<1",
 ]
@@ -1288,7 +1290,7 @@ Implemented contract (corrections recorded during Task 7):
 - Each job runs in its own `tempfile.mkdtemp` workspace (under `KARAOKE_WORKSPACE_DIR` if set), removed in `finally`. The dispatcher heartbeat runs throughout; `ctx.lease_lost` is the subprocess cancel event, a cancelled subprocess or lost lease raises `LeaseLost` (no completion, no failure report) and every upload/checkpoint checks the lease first. Timeouts: `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600).
 - `default_handlers()` registers `ingest` and `separate` only, and the worker claims with exactly those kinds.
 - Go ingest completion validates the output above (`working_wav` under the job production's working prefix, integer `duration_ms` in `1..MAX_DURATION_MS`, `media_kind`, object `technical`; else 422 `invalid_output`, nothing changes) and, in the completion transaction before enqueueing `separate`, sets `productions.duration_ms` and the live source's `duration_ms`, `media_kind` and `technical` (the source must still be the job's `source_key`, else 409 `source_changed`).
-- `uv sync --locked --extra media` cannot install on Windows: `basic-pitch` pulls `tensorflow-io-gcs-filesystem`, which has Linux wheels only. Linux/the worker image is unaffected; on Windows the slow Demucs test runs in a separate venv with the locked `demucs`/`torch` versions (see README).
+- `basic-pitch` is a Linux-only media dependency (`"basic-pitch>=0.3,<1; sys_platform == 'linux'"`): it pulls `tensorflow-io-gcs-filesystem`, which has Linux wheels only. `uv sync --locked --project worker --extra dev --extra media` therefore succeeds on the Windows development host (Demucs, faster-whisper, librosa, pretty-midi installed; Basic Pitch skipped) and installs Basic Pitch in the Linux worker container from the same lock. Real Basic Pitch runs and its slow tests (Task 9) run in that container.
 
 - [ ] **Step 5: Run real media smoke test and commit**
 

@@ -57,7 +57,7 @@ export TORCH_HOME=/path/outside/git/torch HF_HOME=/path/outside/git/hf   # model
 uv run --locked --directory worker pytest tests/test_demucs.py -m slow -q -s
 ```
 
-The `media` extra cannot be installed on Windows (`basic-pitch` depends on `tensorflow-io-gcs-filesystem`, which ships Linux wheels only). On Windows, run the Demucs test from a separate virtual environment holding the locked `demucs`/`torch` versions plus the dev requirements (`uv export --locked --project worker --extra dev --no-hashes --no-emit-project`), with `PYTHONPATH=worker`.
+The same locked commands work on the Windows development host and in the Linux worker container. `basic-pitch` is declared `sys_platform == 'linux'` only: its TensorFlow chain (`tensorflow-io-gcs-filesystem`) has Linux wheels only and cannot be installed on native Windows. On Windows the `media` extra therefore installs Demucs, faster-whisper, librosa and pretty-midi but not Basic Pitch; real Basic Pitch transcription (and its slow tests) runs in the Linux worker container, which installs it from the same lock.
 
 Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory).
 

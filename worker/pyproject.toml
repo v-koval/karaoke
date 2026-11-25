@@ -15,7 +15,9 @@ dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7"]
 media = [
   "demucs>=4.0,<5",
   "faster-whisper>=1.1,<2",
-  "basic-pitch>=0.3,<1",
+  # Basic Pitch needs TensorFlow (tensorflow-io-gcs-filesystem has Linux wheels
+  # only), so it is installed in the Linux worker image, not on native Windows.
+  "basic-pitch>=0.3,<1; sys_platform == 'linux'",
   "librosa>=0.11,<1",
   "pretty-midi>=0.2,<1",
 ]
