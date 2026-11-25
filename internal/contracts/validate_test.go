@@ -362,3 +362,70 @@ func TestOrdinaryNumbersStayValid(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Number literals longer than MaxNumberLiteral characters are rejected at
+// their path before the schema library or big.Rat sees them (a long mantissa
+// is in float64 range but costs exact arithmetic time and memory).
+func TestLongNumberLiteralsAreRejectedQuickly(t *testing.T) {
+	v := validator(t)
+	score := string(readFixture(t, "score_valid.json"))
+	lyrics := string(readFixture(t, "lyrics_valid.json"))
+	zeros := strings.Repeat("0", 1_100_000)
+	cases := []struct {
+		name, contract, doc, path string
+	}{
+		{"long bpm mantissa", "score", strings.Replace(score, `"bpm": 120.0`, `"bpm": 120.`+zeros+`1`, 1), "$.tempos[0].bpm"},
+		{"long duration mantissa", "score", strings.Replace(score, `"duration_ms": 4000`, `"duration_ms": 4000.`+zeros, 1), "$.duration_ms"},
+		{"65 characters", "lyrics", strings.Replace(lyrics, `"confidence": 0.9,`, `"confidence": 0.`+strings.Repeat("9", 63)+`,`, 1), "$.lines[0].confidence"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.doc == score || tc.doc == lyrics {
+				t.Fatal("fixture replacement did not apply")
+			}
+			start := time.Now()
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("panic: %v", r)
+					}
+				}()
+				_, err = v.Validate(tc.contract, []byte(tc.doc))
+			}()
+			d := time.Since(start)
+			t.Logf("rejected in %v", d)
+			if d > 500*time.Millisecond {
+				t.Fatalf("took %v", d)
+			}
+			f := firstField(t, err)
+			if f.Path != tc.path || f.Message != "number is out of range" || len(err.(*ValidationError).Fields) != 1 {
+				t.Fatalf("field %+v", f)
+			}
+		})
+	}
+}
+
+func TestNumberLiteralsUpTo64CharactersStayValid(t *testing.T) {
+	v := validator(t)
+	lyrics := string(readFixture(t, "lyrics_valid.json"))
+	conf := "0." + strings.Repeat("9", 62) // 64 characters
+	if len(conf) != MaxNumberLiteral {
+		t.Fatal(len(conf))
+	}
+	if _, err := v.Validate("lyrics", []byte(strings.Replace(lyrics, `"confidence": 0.9,`, `"confidence": `+conf+`,`, 1))); err != nil {
+		t.Fatal(err)
+	}
+	score := string(readFixture(t, "score_valid.json"))
+	dur := "4000." + strings.Repeat("0", 59) // 64 characters
+	for _, s := range []string{
+		strings.Replace(score, `"duration_ms": 4000`, `"duration_ms": `+dur, 1),
+		strings.Replace(score, `"bpm": 120.0`, `"bpm": 1.2E+2`, 1),
+		strings.Replace(score, `"bpm": 120.0`, `"bpm": 97.531`, 1),
+		strings.Replace(score, `"bpm": 120.0`, `"bpm": 12000e-2`, 1),
+	} {
+		if _, err := v.Validate("score", []byte(s)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

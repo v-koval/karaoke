@@ -403,11 +403,21 @@ func findNUL(v any, path string) string {
 	return ""
 }
 
+// MaxNumberLiteral is the longest accepted number literal, in characters:
+// stricter than JSON, ample for every contract value (Python's json.dumps
+// writes at most about 25), and it keeps exact arithmetic cheap.
+const MaxNumberLiteral = 64
+
 // findHugeNumber returns the path of the first number literal (in document
-// order, object members sorted by name) outside the float64 range: one that
+// order, object members sorted by name) longer than MaxNumberLiteral
+// characters or outside the float64 range: one that
 // overflows to +/-Inf, or a nonzero literal that underflows to zero. Such
-// literals (e.g. 1e9999999, 1e-999999) are rejected before validation
-// because exact arithmetic on them (big.Rat, in the schema library and in the
+// literals (e.g. 1e9999999, 1e-999999, or a mantissa with a million digits)
+// are rejected before validation. The schema library parses numbers with
+// big.Rat.SetString and ignores its ok result: SetString returns nil for a
+// decimal exponent (fraction digits included) beyond 1e6, and the next
+// minimum/maximum Cmp dereferences that nil (a panic). Below that limit, exact
+// arithmetic on them (big.Rat, in the schema library and in the
 // semantic checks) costs CPU and memory proportional to the exponent, and
 // PostgreSQL numeric cannot store them (SQLSTATE 22003). Python's json module
 // turns overflowing literals into inf, which its schema checks reject at the
@@ -416,6 +426,9 @@ func findNUL(v any, path string) string {
 func findHugeNumber(v any, path string) string {
 	switch x := v.(type) {
 	case json.Number:
+		if len(x) > MaxNumberLiteral {
+			return path
+		}
 		f, err := strconv.ParseFloat(x.String(), 64)
 		if err != nil || math.IsInf(f, 0) || (f == 0 && nonzeroDigits(x.String())) {
 			return path
