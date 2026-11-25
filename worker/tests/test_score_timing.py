@@ -104,3 +104,21 @@ def test_invalid_ppq_is_rejected(ppq):
 def test_tempos_from_score():
     score = {"tempos": [{"time_ms": 0, "bpm": 120}, {"time_ms": 1000, "bpm": 60.5}]}
     assert tempos_from_score(score) == [Tempo(0, 120.0), Tempo(1000, 60.5)]
+
+
+def test_exact_quarter_positions_and_inverse():
+    from fractions import Fraction
+
+    from karaoke_worker.score.timing import ms_to_quarters, quarters_to_ms
+    tempos = [Tempo(0, 120.0), Tempo(1000, 60.0)]
+    assert ms_to_quarters(0, tempos) == 0
+    assert ms_to_quarters(1000, tempos) == 2
+    assert ms_to_quarters(1500, tempos) == Fraction(5, 2)
+    assert ms_to_quarters(1, tempos) == Fraction(1, 500)  # no tick or grid rounding
+    for ms in (0, 1, 999, 1000, 1001, 4321):
+        assert quarters_to_ms(ms_to_quarters(ms, tempos), tempos) == ms
+    odd = [Tempo(0, 97.531), Tempo(1333, 61.7)]
+    for ms in (7, 1332, 1333, 1334, 5000):
+        assert quarters_to_ms(ms_to_quarters(ms, odd), odd) == ms
+    with pytest.raises(ValueError):
+        quarters_to_ms(Fraction(-1), tempos)

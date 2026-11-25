@@ -1,50 +1,70 @@
 """MusicXML (partwise 4.0) export of a canonical score through music21.
 
-The canonical JSON score is the source of truth; notation is a derived,
-human-readable export. :func:`score_to_musicxml_bytes` validates the score
-with the domain rules, then builds a music21 ``Score``:
+The canonical JSON score is the source of truth; notation is a derived export
+that keeps its timing. :func:`score_to_musicxml_bytes` validates the score with
+the domain rules, then builds a music21 ``Score``:
 
 * one ``Part`` per *unmuted* track (muted tracks never sound in exports),
   named after the track, with GM instrument metadata from its program and
   channel. Drum tracks hold ``Unpitched`` notes whose display pitch is the
-  stored MIDI pitch (36 displays as C2);
-* offsets and lengths come from the same tempo map as MIDI
-  (:func:`~karaoke_worker.score.timing.ms_to_tick` at PPQ 480), quantized to a
-  32nd-note grid (60 ticks) so every duration is expressible; a note is at
-  least one grid step. Overlapping notes become voices;
-* every canonical tempo is a ``MetronomeMark`` in the first part, 4/4 time;
+  stored MIDI pitch (36 displays as C2) and a percussion clef;
+* positions are the exact quarter-note positions of the canonical
+  milliseconds on the canonical tempo map
+  (:func:`~karaoke_worker.score.timing.ms_to_quarters`), with no musical grid:
+  each note start and end is only rounded to the MusicXML resolution of
+  1/:data:`DIVISIONS` quarter (at most 0.08 ms at 20 bpm), so a parsed note
+  maps back to its canonical start and duration within 1 ms;
+* measures (4/4) and voices are built explicitly: overlapping notes go to
+  separate voices, gaps are rests, and notes crossing a barline are split
+  into tied pieces. A length music21 cannot name (e.g. 389 ms at 97.531 bpm)
+  is written as a quarter note with a tuplet ratio of exactly that length;
+* every canonical tempo is a ``MetronomeMark`` in the first part at its exact
+  position;
 * a score with no sounding track exports one silent part.
 
-Output is made byte-deterministic: the encoding date is removed and
-music21's random part/instrument ids are renumbered in document order.
+Output is byte-deterministic: the encoding date is removed and music21's
+random part/instrument ids are renumbered in document order.
 """
 
 from __future__ import annotations
 
+import math
 import re
 from fractions import Fraction
 from typing import Any, Mapping
 
-from music21 import clef, instrument, metadata, meter, note, pitch, stream, tempo
+from music21 import clef, duration, instrument, metadata, meter, note, pitch, stream, tempo, tie
 from music21.musicxml.m21ToXml import GeneralObjectExporter
 
 from ..domain import validate_score
-from .timing import ms_to_tick, tempo_ticks, tempos_from_score
+from .timing import ms_to_quarters, tempos_from_score
 
-PPQ = 480
-GRID = PPQ // 8  # 32nd note
+DIVISIONS = 10080  # music21's MusicXML divisions per quarter note
+MEASURE = Fraction(4)  # 4/4
 TITLE = "Karaoke score"
 
+# Note types music21 can write to MusicXML (2048th is refused as too short).
+_NAMED = frozenset({"breve", "whole", "half", "quarter", "eighth", "16th", "32nd", "64th", "128th", "256th", "512th", "1024th"})
 _ID = re.compile(rb'id="([PI])[0-9a-f]{32}"')
 _DATE = re.compile(rb"\s*<encoding-date>[^<]*</encoding-date>")
 
 
-def _grid(tick: int) -> int:
-    return ((tick + GRID // 2) // GRID) * GRID
+def _position(ms: int, tempos) -> Fraction:
+    """Exact quarter position, rounded half up to 1/DIVISIONS quarter."""
+    exact = ms_to_quarters(ms, tempos) * DIVISIONS
+    return Fraction(math.floor(exact + Fraction(1, 2)), DIVISIONS)
 
 
-def _ql(ticks: int) -> Fraction:
-    return Fraction(ticks, PPQ)
+def _duration(length: Fraction) -> duration.Duration:
+    """A duration of exactly ``length`` quarters that MusicXML can name."""
+    d = duration.Duration(length)
+    if d.type in _NAMED and all(t.durationActual.type in _NAMED for t in d.tuplets) and d.quarterLength == length:
+        return d
+    d = duration.Duration("quarter")
+    d.appendTuplet(duration.Tuplet(numberNotesActual=length.denominator, numberNotesNormal=length.numerator,
+                                   durationActual="quarter", durationNormal="quarter"))
+    assert d.quarterLength == length
+    return d
 
 
 def _instrument(track: Mapping[str, Any]) -> instrument.Instrument:
@@ -61,46 +81,88 @@ def _instrument(track: Mapping[str, Any]) -> instrument.Instrument:
     return inst
 
 
-def _note(track: Mapping[str, Any], midi: int, length: int) -> note.NotRest:
+def _sounding(track: Mapping[str, Any], midi: int) -> note.NotRest:
     if track["kind"] == "drums":
         shown = pitch.Pitch(midi=midi)
-        n = note.Unpitched(quarterLength=_ql(length))
+        n = note.Unpitched()
         n.displayStep, n.displayOctave = shown.step, shown.octave
-    else:
-        n = note.Note(midi=midi, quarterLength=_ql(length))
-    return n
+        return n
+    return note.Note(midi=midi)
+
+
+def _voices(spans: list[tuple[Fraction, Fraction, int]]) -> list[list[tuple[Fraction, Fraction, int]]]:
+    """Greedy, deterministic assignment of (start, end, pitch) spans to non-overlapping voices."""
+    voices: list[list[tuple[Fraction, Fraction, int]]] = []
+    for span in sorted(spans):
+        for voice in voices:
+            if voice[-1][1] <= span[0]:
+                voice.append(span)
+                break
+        else:
+            voices.append([span])
+    return voices or [[]]
+
+
+def _measure_voice(track, voice, m_start: Fraction, number: int) -> stream.Voice:
+    v = stream.Voice(id=str(number))
+    m_end = m_start + MEASURE
+    cursor = m_start
+    for start, end, midi in voice:
+        piece_start, piece_end = max(start, m_start), min(end, m_end)
+        if piece_start >= piece_end:
+            continue
+        if piece_start > cursor:
+            v.append(note.Rest(duration=_duration(piece_start - cursor)))
+        n = _sounding(track, midi)
+        n.duration = _duration(piece_end - piece_start)
+        if start < m_start or end > m_end:
+            n.tie = tie.Tie("continue" if start < m_start and end > m_end else "stop" if start < m_start else "start")
+        v.append(n)
+        cursor = piece_end
+    if cursor < m_end:
+        v.append(note.Rest(duration=_duration(m_end - cursor)))
+    return v
 
 
 def score_to_musicxml_bytes(score: Mapping[str, Any]) -> bytes:
     validate_score(dict(score))
     tempos = tempos_from_score(score)
+    tracks = [t for t in score["tracks"] if not t["muted"]]
+    layouts = []
+    end = _position(score["duration_ms"], tempos)
+    for track in tracks:
+        spans = []
+        for n in track["notes"]:
+            start = _position(n["start_ms"], tempos)
+            stop = max(_position(n["start_ms"] + n["duration_ms"], tempos), start + Fraction(1, DIVISIONS))
+            spans.append((start, stop, n["pitch"]))
+            end = max(end, stop)
+        layouts.append((track, _voices(spans)))
+    if not layouts:
+        layouts.append(({"name": "Silence", "kind": "pitched", "program": 0, "channel": 0}, [[]]))
+    measures = max(1, math.ceil(end / MEASURE))
+    marks = [(_position(t.time_ms, tempos), t.bpm) for t in tempos]
+
     out = stream.Score()
     out.metadata = metadata.Metadata(title=TITLE)
-    parts = []
-    for track in score["tracks"]:
-        if track["muted"]:
-            continue
+    for index, (track, voices) in enumerate(layouts):
         part = stream.Part()
         part.partName = track["name"]
-        part.insert(0, _instrument(track))
-        part.insert(0, meter.TimeSignature("4/4"))
-        if track["kind"] == "drums":
-            part.insert(0, clef.PercussionClef())
-        for n in sorted(track["notes"], key=lambda n: (n["start_ms"], n["pitch"], n["duration_ms"])):
-            start = _grid(ms_to_tick(n["start_ms"], tempos, PPQ))
-            end = max(_grid(ms_to_tick(n["start_ms"] + n["duration_ms"], tempos, PPQ)), start + GRID)
-            part.insert(_ql(start), _note(track, n["pitch"], end - start))
-        parts.append(part)
-    if not parts:
-        part = stream.Part()
-        part.partName = "Silence"
-        part.insert(0, meter.TimeSignature("4/4"))
-        end = _grid(ms_to_tick(score["duration_ms"], tempos, PPQ))
-        part.insert(0, note.Rest(quarterLength=_ql(max(end, GRID))))
-        parts.append(part)
-    for tick, t in zip(tempo_ticks(tempos, PPQ), tempos):
-        parts[0].insert(_ql(_grid(tick)), tempo.MetronomeMark(number=t.bpm, referent="quarter"))
-    for part in parts:
+        for m in range(measures):
+            m_start = MEASURE * m
+            measure = stream.Measure(number=m + 1)
+            if m == 0:
+                if tracks:
+                    measure.insert(0, _instrument(track))
+                measure.insert(0, clef.PercussionClef() if track["kind"] == "drums" else clef.TrebleClef())
+                measure.insert(0, meter.TimeSignature("4/4"))
+            if index == 0:
+                for position, bpm in marks:
+                    if m_start <= position < m_start + MEASURE:
+                        measure.insert(position - m_start, tempo.MetronomeMark(number=bpm, referent="quarter"))
+            for number, voice in enumerate(voices, start=1):
+                measure.insert(0, _measure_voice(track, voice, m_start, number))
+            part.append(measure)
         out.insert(0, part)
 
     data = GeneralObjectExporter(out).parse()

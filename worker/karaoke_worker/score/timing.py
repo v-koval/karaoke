@@ -100,6 +100,35 @@ def tick_to_ms(tick: int, tempos: Sequence[Tempo], ppq: int) -> int:
     return _round_half_up(tempo.time_ms + (tick - starts[index]) / _rate(tempo, ppq))
 
 
+def _quarter_starts(tempos: Sequence[Tempo]) -> list[Fraction]:
+    """Exact (unrounded) quarter-note position of each tempo change."""
+    starts = [Fraction(0)]
+    for tempo, nxt in zip(tempos, tempos[1:]):
+        starts.append(starts[-1] + Fraction(tempo.bpm) * (nxt.time_ms - tempo.time_ms) / 60000)
+    return starts
+
+
+def ms_to_quarters(ms: int, tempos: Sequence[Tempo]) -> Fraction:
+    """Exact quarter-note position of ``ms``: no tick, grid or float rounding."""
+    _check_position(ms, "ms")
+    validate_tempos(tempos)
+    starts = _quarter_starts(tempos)
+    index = max(i for i, t in enumerate(tempos) if t.time_ms <= ms)
+    tempo = tempos[index]
+    return starts[index] + Fraction(tempo.bpm) * (ms - tempo.time_ms) / 60000
+
+
+def quarters_to_ms(quarters: Fraction | int, tempos: Sequence[Tempo]) -> Fraction:
+    """Exact inverse of :func:`ms_to_quarters` (a Fraction of milliseconds)."""
+    if isinstance(quarters, bool) or not isinstance(quarters, (int, Fraction)) or quarters < 0:
+        raise ValueError("quarters must be a non-negative integer or Fraction")
+    validate_tempos(tempos)
+    starts = _quarter_starts(tempos)
+    index = max(i for i, start in enumerate(starts) if start <= quarters)
+    tempo = tempos[index]
+    return tempo.time_ms + (Fraction(quarters) - starts[index]) * 60000 / Fraction(tempo.bpm)
+
+
 def tempos_from_score(score: Mapping[str, Any]) -> list[Tempo]:
     tempos = [Tempo(t["time_ms"], float(t["bpm"])) for t in score["tempos"]]
     validate_tempos(tempos)
