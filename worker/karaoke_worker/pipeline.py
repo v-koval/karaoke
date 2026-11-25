@@ -360,7 +360,7 @@ def _transcribe_lyrics(transcriber: Any, stage: _Stage) -> HandlerResult:
     path = stage.ws / LYRICS_NAME
     path.write_bytes(contract_json_dumps(doc).encode("utf-8"))
     asset = stage.upload(LYRICS_NAME, path, "application/json", "lyrics")
-    stage.checkpoint(90, [asset], warnings)
+    stage.checkpoint(90, [asset])  # warnings go only with completion, so they are recorded once
     output = {"lyrics": asset, "language": doc["language"], "line_count": len(doc["lines"]), "model": model, "warnings": warnings}
     return stage.finish(output, [asset], warnings)
 

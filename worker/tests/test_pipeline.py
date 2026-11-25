@@ -414,7 +414,7 @@ def test_transcribe_lyrics_uses_vocals_and_uploads_utf8_lyrics(client, storage, 
     assert result.output["language"] == "ru" and result.output["line_count"] == 1 and result.output["model"] == "small"
     assert [w["code"] for w in result.output["warnings"]] == ["low_confidence"]
     assert result.warnings == result.output["warnings"]
-    assert any(cp["warnings"] == result.warnings and asset in cp["assets"] for cp in storage.checkpoints)
+    assert any(asset in cp["assets"] for cp in storage.checkpoints)
     assert list(settings.workspace_root.iterdir()) == []
     contract_json_dumps(result.output)
 
@@ -615,3 +615,20 @@ def test_auto_language_always_recomputes(client, settings, separated):
     run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params(None)), transcriber=fake)
     run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=_lyrics_params(None)), transcriber=fake)
     assert len(fake.calls) == 2
+
+
+def _reported_codes(checkpoints, result):
+    """Every warning code the API receives for one run: checkpoints plus completion."""
+    return [w["code"] for cp in checkpoints for w in cp["warnings"]] + [w["code"] for w in result.warnings]
+
+
+def test_asr_warnings_are_reported_once_for_fresh_and_reused_runs(client, storage, settings, separated):
+    fake = FakeTranscriber()  # yields low_confidence
+    params = {"whisper_model": "small", "language": "ru"}
+    before = len(storage.checkpoints)
+    _, fresh = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=params), transcriber=fake)
+    assert _reported_codes(storage.checkpoints[before:], fresh) == ["low_confidence"]
+    before = len(storage.checkpoints)
+    _, reused = run("transcribe_lyrics", client, settings, lyrics_job(separated, parameters=params), transcriber=fake)
+    assert len(fake.calls) == 1
+    assert _reported_codes(storage.checkpoints[before:], reused) == ["low_confidence"]
