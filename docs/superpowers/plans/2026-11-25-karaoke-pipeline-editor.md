@@ -76,10 +76,13 @@ Worker claim response:
   "lease_token": "opaque-random-token",
   "production_id": "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f",
   "revision_id": null,
-  "input": {"source_key": "sources/e0af75c1/source"},
-  "parameters": {"whisper_model": "small", "demucs_model": "htdemucs"}
+  "input": {"source_key": "sources/e0af75c1-b57f-4a24-b2ff-a0f775aaf37f/<sha256>"},
+  "parameters": {"whisper_model": "small", "demucs_model": "htdemucs"},
+  "attempt": 1
 }
 ```
+
+`input` is the job's explicit, deterministic `jobs.input` column (migration `000004_job_inputs.sql`), never derived at claim time and never a mutable upload key. Ingest input is `{"source_key": <immutable sources/{production}/{sha256} key>}`. Each later automatic stage receives the completed stage's input plus that stage's output under the completed kind, e.g. `separate` gets `{"source_key": ..., "ingest": {...}}` and `transcribe_score` gets `source_key`, `ingest`, `separate` and `transcribe_lyrics`. `attempt` is the 1-based attempt number (for worker logs). An empty queue answers `204 No Content`.
 
 Worker error body:
 
@@ -882,6 +885,8 @@ CREATE TABLE deletion_tasks (
 );
 ```
 
+Note: Task 6's `migrations/000004_job_inputs.sql` adds `jobs.input jsonb NOT NULL DEFAULT '{}'` (CHECK object), back-fills existing ingest jobs with `{"source_key": "sources/{production}/{input_hash}"}` (the immutable key derives from the source hash) and leaves other existing rows at `{}`; Down drops the column without touching rows.
+
 Note: `jobs_idempotency_idx` above is the initial (000001) form. Task 5's `migrations/000003_attachment_integrity.sql` replaces it with the partial unique index `jobs_active_idempotency_idx` on the same columns `WHERE status IN ('queued','leased')`: idempotency applies to active jobs only, terminal jobs (`succeeded`, `failed`, `cancelled`) remain as history, and a genuinely new attachment may enqueue a fresh job with the same input hash. Its Down restores the all-status index and intentionally fails if terminal history now contains duplicates.
 
 Then, in the same file, after the Up section:
@@ -1086,7 +1091,7 @@ Source upload tickets are persisted in `source_uploads` (`migrations/000002_sour
 2. Consumed ticket (fast path, no S3 access): return the latest ingest job for its hash (whatever its status) only while the live source has exactly the ticket's `final_key` and `sha256`; otherwise 409 `upload_consumed` and nothing is mutated.
 3. A different live source: 409 `source_exists`.
 4. HEAD the upload key (exists, declared size and type, ETag), stream SHA-256 with `IfMatch` ETag, re-check the byte count. A changed object is 409 `object_changed`; nothing in the database changes.
-5. One transaction: lock the production `FOR UPDATE`; consume with `UPDATE source_uploads SET consumed_at = now(), final_key = $final, sha256 = $sha WHERE id = $ticket AND production_id = $production AND consumed_at IS NULL`. Zero rows means another request consumed it first: answer as in step 2 and never upsert. Then refuse a different attached source, delete any pending `deletion_tasks` row for the final key (its row lock serializes with a running deletion), `CopyObject` upload key to final key with `CopySourceIfMatch`, upsert the source, set `source_id` and status `processing`, insert the ingest job (`input_hash` = SHA-256, `whisper_model=small`, `demucs_model=htdemucs`) with `ON CONFLICT DO NOTHING` against the active-job index, and insert a deletion task for the upload key. Any failure rolls back everything, including consumption.
+5. One transaction: lock the production `FOR UPDATE`; consume with `UPDATE source_uploads SET consumed_at = now(), final_key = $final, sha256 = $sha WHERE id = $ticket AND production_id = $production AND consumed_at IS NULL`. Zero rows means another request consumed it first: answer as in step 2 and never upsert. Then refuse a different attached source, delete any pending `deletion_tasks` row for the final key (its row lock serializes with a running deletion), `CopyObject` upload key to final key with `CopySourceIfMatch`, upsert the source, set `source_id` and status `processing`, insert the ingest job (`input_hash` = SHA-256, `input` = `{"source_key": <final key>}` once Task 6's migration 000004 exists, `whisper_model=small`, `demucs_model=htdemucs`) with `ON CONFLICT DO NOTHING` against the active-job index, and insert a deletion task for the upload key. Any failure rolls back everything, including consumption.
 6. After commit, delete the upload object through its deletion task; a failure keeps the task (attempts, last error) and does not fail the valid attachment.
 
 Deletion requires admin and succeeds only when no package depends on the production (409 `has_packages`). One transaction: lock the production, cancel every `queued`/`leased` job of the production and clear `lease_owner`, `lease_token_hash`, `lease_expires_at` and `heartbeat_at` (so a stale worker lease can never validate), mark the source deleted, clear `source_id`, return `processing`/`failed` status to `uploaded`, and insert a deletion task for the final key. After commit each pending task for the production prefix is processed while holding its row lock: a key that is a live source again is dropped without touching S3; otherwise the object is deleted and the task removed, or on S3 failure the attempt count and error are kept (202 `cleanup_pending`) and a later DELETE retries. Re-uploading identical bytes after deletion consumes a new ticket, re-creates the same final key, and enqueues a fresh queued ingest job; terminal jobs remain history. Source preview is a ten-minute GET URL available only to authorized staff.
@@ -1112,7 +1117,8 @@ git add internal migrations && git commit -m "feat: ingest productions through d
 - Create: `internal/jobs/model.go`, `internal/jobs/repository.go`, `internal/jobs/service.go`
 - Create: `internal/jobs/handler.go`, `internal/jobs/service_test.go`, `internal/jobs/handler_test.go`
 - Create: `worker/karaoke_worker/api_client.py`, `worker/karaoke_worker/main.py`
-- Test: `worker/tests/test_api_client.py`
+- Create: `migrations/000004_job_inputs.sql`; Modify: `internal/productions/repository.go` (ingest input), `internal/httpapi/router.go`, `cmd/api/main.go`
+- Test: `worker/tests/test_api_client.py`, `internal/jobs/flow_test.go` (source-complete to claim to complete, detach, migration Down/Up, MinIO signing), `internal/jobs/main_test.go` (scratch database)
 
 - [ ] **Step 1: Write failing lease and stale-worker tests**
 
@@ -1149,11 +1155,23 @@ POST /internal/v1/jobs/{id}/fail
 POST /internal/v1/assets/sign
 ```
 
+Implemented contract (corrections recorded during Task 6):
+
+- Internal routes accept only `Authorization: Bearer <WORKER_TOKEN>` (SHA-256 of both sides, then constant-time compare); a staff session is not a worker credential and the worker token is not a staff session. Bodies are strict JSON (unknown fields 400); internal bodies are limited to 1 MiB.
+- Claim body `{"worker_id"}` (1-128 of `[A-Za-z0-9._:@-]`). Claim first requeues expired leases, then in one statement leases the oldest available queued job (`ORDER BY available_at, created_at, id ... FOR UPDATE SKIP LOCKED`), sets `attempts = attempts + 1`, `lease_owner`, `heartbeat_at = now()`, `lease_expires_at = now() + 15 min` and stores only `sha256(lease_token)`. The raw 256-bit token (raw URL base64) exists only in the response. All lease times use the database clock.
+- Every lease mutation (heartbeat, checkpoint, complete, fail, sign) locks the production row (`FOR NO KEY UPDATE`) and then the job row, the same order as source detachment, and requires `status = 'leased'`, an unexpired lease and a constant-time hash match. Anything else, including unknown or malformed job IDs, is 409 `lease_lost`.
+- Expired leases are requeued (`attempts` unchanged, lease fields cleared) by `RequeueExpired`, which runs on every claim and every 30 s in the API (stopped and awaited on shutdown). An expired lease with `attempts >= 3` fails the job with `{"code":"lease_expired",...}` and, for pipeline kinds, the production.
+- Fail body `{lease_token, code (snake_case, at most 64), message (at most 2000 bytes), retryable}` is stored as the job `error`. Retryable with `attempts < 3`: requeue with `available_at = now() + Backoff(attempts)`, `Backoff(n) = 2^n s` capped at 30 s. Otherwise the job fails and a pipeline kind sets the production `failed` with `last_error` (only while it is `processing`). Render kinds never change production status here (Task 11).
+- Checkpoint `{lease_token, progress 0..100, warnings[{code,message}], assets[{kind,storage_key,mime,size_bytes,sha256}]}` sets progress, appends warnings and upserts assets by `storage_key` (metadata updated in place, never across productions) in one transaction. Asset keys must pass `storage.ValidateKey` and lie under `productions/{production}/working/`; sha256 is lowercase hex, size >= 0, MIME parseable. Complete takes `{lease_token, output (JSON object, at most 1 MiB), warnings, assets}`.
+- Complete marks the job `succeeded`, progress 100, stores `output`, clears the lease and, in the same transaction, inserts the next stage (`ingest -> separate -> transcribe_lyrics -> transcribe_score`) with the composed input described under the claim contract, `input_hash = sha256(canonical {"kind","input"})`, the same parameters, and `ON CONFLICT DO NOTHING` on `jobs_active_idempotency_idx`. `transcribe_score` completion sets the production `needs_editing` (initial revision creation is wired by Tasks 9/10). A duplicate completion is 409 and enqueues nothing.
+- Staff: `GET /v1/jobs?production_id=` (422 when missing; malformed, unknown and foreign IDs 404), cancel and retry follow production ownership (admin all, editor own). Cancel is allowed for queued/leased jobs only (else 409 `not_cancellable`), clears the lease, and a pipeline kind cancels the production. Retry is allowed for failed jobs only (else 409 `not_retryable`); it requeues the same row with attempts 0, clears error, output, progress and lease, and sets the production `processing`. A pipeline retry requires the job input's `source_key` to be the live source (409 `source_changed`) and refuses when an identical job is already active (409 `already_active`); terminal rows are otherwise kept as history.
+- `POST /internal/v1/assets/sign` `{job_id, lease_token, key, operation GET|PUT, content_type, size}` signs with the internal endpoint for at most 15 minutes. GET is allowed for the job input's immutable source key or keys under `productions/{production}/working/`; PUT only under that working prefix, with positive size and content type signed. Package prefixes arrive in Task 11. Other productions, upload keys and traversal are refused (403 `key_not_allowed` / 422) before signing.
+
 Use constant-time worker-token comparison and separate lease-token verification. Job progress is an integer 0–100. Checkpoints store structured warnings and asset metadata in a transaction. `complete` enqueues the next automatic stage; `transcribe_score` instead sets production to `needs_editing`. Cancelling the active pipeline job sets its production to `cancelled`; retry resets it to `processing`. Cancelling a preview does not cancel the production. Job idempotency uses the partial unique index `jobs_active_idempotency_idx` (`WHERE status IN ('queued','leased')`): enqueueing uses `ON CONFLICT DO NOTHING` and returns the existing active job; terminal jobs are history, so retry may requeue or insert a new job for the same input hash. Source deletion (Task 5) cancels queued/leased jobs and clears their lease fields; heartbeat, checkpoint, complete and fail must therefore reject a job that is not `leased` or whose lease token hash does not match, returning 409.
 
 - [ ] **Step 4: Add the typed Python client and polling loop**
 
-Create `api_client.py` using `httpx.Client`, bounded retries for connection errors only, and methods `claim`, `heartbeat`, `checkpoint`, `complete`, `fail`, `download`, `upload`. Build the `Authorization` header as `"Bearer " + config.worker_token` and never include tokens in exception strings.
+Create `api_client.py` using `httpx.Client`, bounded retries for connection errors only, and methods `claim`, `heartbeat`, `checkpoint`, `complete`, `fail`, `sign`, `download`, `upload`, `interruptible_sleep`. Only `ConnectError`/`ConnectTimeout` are retried (`connect_retries`, default 3); read timeouts and other transport failures raise `ApiUnavailable` without retry; 409 `lease_lost` raises `LeaseLost`; other 4xx raise `RequestRejected` (never retried); 5xx raise `ServerError`. Presigned storage requests use a separate client without the bearer header, and presigned URLs never appear in errors. Build the `Authorization` header as `"Bearer " + config.worker_token` and never include tokens in exception strings.
 
 Create `main.py`:
 
@@ -1170,7 +1188,7 @@ def run_forever(config, client, dispatcher) -> None:
             client.fail(job, classify_error(exc))
 ```
 
-The dispatcher heartbeat runs in a background thread every 30 seconds; a lost heartbeat raises `LeaseLost` and stops further publication. Log job ID, kind, attempt and elapsed time, never credentials.
+The dispatcher heartbeat runs in a background thread every 30 seconds; a lost heartbeat raises `LeaseLost` and stops further publication. `run_forever` does not report a failure for a lost lease, and claim errors from an unavailable API back off instead of crashing. `classify_error` keeps any exception's `code`/`message`/`retryable` attributes (the Task 7 `StageError` shape), marks connection/API availability errors retryable, and maps everything else to nonretryable `internal_error` naming only the exception type. Log job ID, kind, attempt and elapsed time, never credentials.
 
 - [ ] **Step 5: Test client and commit**
 
@@ -1180,6 +1198,8 @@ Use `httpx.MockTransport` to verify 204 claim polling, 409 lease handling and no
 go test ./...
 uv run --locked --directory worker pytest tests/test_api_client.py -q
 ```
+
+The job queue tests create a scratch database next to `KARAOKE_TEST_DATABASE_URL` (the role needs CREATEDB; the compose superuser has it), migrate it to the latest version and drop it afterwards, because `Claim` takes the oldest job in the whole database and would race with productions tests on a shared database.
 
 Expected: PASS. Commit Go and Python queue changes with `feat: add durable cpu worker job protocol`.
 

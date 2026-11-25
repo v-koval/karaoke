@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/jobs"
 	"karaoke/internal/productions"
 )
 
@@ -15,6 +16,11 @@ type Dependencies struct {
 	Auth *auth.Service
 	// Productions, when set together with Auth, mounts /v1/productions routes.
 	Productions productions.API
+	// Jobs, when set together with Auth, mounts the staff /v1/jobs routes and
+	// the worker /internal/v1 routes. Internal routes accept only
+	// "Authorization: Bearer <WorkerToken>" (never a staff session).
+	Jobs        jobs.API
+	WorkerToken string
 }
 
 func NewRouter(deps Dependencies) http.Handler {
@@ -29,6 +35,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	auth.NewHandler(deps.Auth).Register(mux)
 	if deps.Productions != nil {
 		productions.NewHandler(deps.Productions).Register(mux)
+	}
+	if deps.Jobs != nil {
+		jobs.NewHandler(deps.Jobs, deps.WorkerToken).Register(mux)
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes such as soundfont management.

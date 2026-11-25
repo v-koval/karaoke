@@ -1,0 +1,332 @@
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+
+	"karaoke/internal/auth"
+	"karaoke/internal/database"
+	"karaoke/internal/productions"
+	"karaoke/internal/storage"
+	"karaoke/migrations"
+)
+
+func base64Decode(s string) ([]byte, error) { return base64.RawURLEncoding.DecodeString(s) }
+
+// memStore is an in-memory productions.ObjectStore: the production service
+// runs unmodified against real PostgreSQL while S3 is simulated.
+type memStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	types   map[string]string
+}
+
+func newMemStore() *memStore {
+	return &memStore{objects: map[string][]byte{}, types: map[string]string{}}
+}
+
+func (m *memStore) put(key, ct string, b []byte) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objects[key], m.types[key] = b, ct
+}
+
+func (m *memStore) PresignPut(_ context.Context, _ storage.Audience, key, ct string, size int64, ttl time.Duration) (storage.PresignedRequest, error) {
+	return storage.PresignedRequest{Method: "PUT", URL: "mem://" + key, Headers: map[string]string{"Content-Type": ct}, ExpiresAt: time.Now().Add(ttl)}, nil
+}
+
+func (m *memStore) PresignGet(_ context.Context, _ storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error) {
+	return storage.PresignedRequest{Method: "GET", URL: "mem://" + key, ExpiresAt: time.Now().Add(ttl)}, nil
+}
+
+func (m *memStore) Head(_ context.Context, key string) (storage.ObjectInfo, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.objects[key]
+	if !ok {
+		return storage.ObjectInfo{}, storage.ErrNotFound
+	}
+	return storage.ObjectInfo{Size: int64(len(b)), ContentType: m.types[key], ETag: sha(string(b))}, nil
+}
+
+func (m *memStore) StreamSHA256(_ context.Context, key, _ string) (storage.Digest, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	b, ok := m.objects[key]
+	if !ok {
+		return storage.Digest{}, storage.ErrNotFound
+	}
+	return storage.Digest{SHA256: sha(string(b)), Size: int64(len(b))}, nil
+}
+
+func (m *memStore) Copy(_ context.Context, src, dst, _ string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.objects[dst], m.types[dst] = m.objects[src], m.types[src]
+	return nil
+}
+
+func (m *memStore) Delete(_ context.Context, key string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.objects, key)
+	return nil
+}
+
+type flow struct {
+	*env
+	prods *productions.Service
+	store *memStore
+}
+
+func newFlow(t *testing.T) *flow {
+	e := newEnv(t)
+	st := newMemStore()
+	return &flow{env: e, store: st, prods: productions.NewService(productions.NewRepository(e.pool), st, productions.Options{MaxSourceBytes: 1 << 20})}
+}
+
+// attach runs the real source-upload/source-complete workflow.
+func (f *flow) attach(t *testing.T, u auth.User, body []byte) (productions.Production, productions.CompleteResult) {
+	t.Helper()
+	ctx := context.Background()
+	p, err := f.prods.Create(ctx, u, productions.CreateInput{Title: "Song", Language: "ru"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tk, err := f.prods.RequestUpload(ctx, u, p.ID, productions.UploadRequest{Filename: "song.mp3", ContentType: "audio/mpeg", Size: int64(len(body))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.put(tk.Key, "audio/mpeg", body)
+	res, err := f.prods.CompleteUpload(ctx, u, p.ID, tk.Key)
+	if err != nil || !res.Created {
+		t.Fatalf("source-complete %+v %v", res, err)
+	}
+	return p, res
+}
+
+func TestSourceCompleteToSeparateJobEndToEnd(t *testing.T) {
+	f := newFlow(t)
+	ctx := context.Background()
+	ed := f.user(t, "editor")
+	body := []byte("immutable source bytes")
+	p, res := f.attach(t, ed, body)
+	finalKey := "sources/" + p.ID + "/" + sha(string(body))
+	if res.Source.StorageKey != finalKey {
+		t.Fatalf("source key %s", res.Source.StorageKey)
+	}
+
+	c := f.claim(t)
+	if c.ID != res.Job.ID || c.Kind != "ingest" {
+		t.Fatalf("claim %+v", c)
+	}
+	var in map[string]any
+	if err := json.Unmarshal(c.Input, &in); err != nil || in["source_key"] != finalKey || len(in) != 1 {
+		t.Fatalf("ingest input %s must reference only the immutable source key %s", c.Input, finalKey)
+	}
+	if strings.Contains(string(c.Input), "/uploads/") {
+		t.Fatalf("input references the mutable upload key: %s", c.Input)
+	}
+	if _, err := f.svc.Sign(ctx, SignInput{JobID: c.ID, LeaseToken: c.LeaseToken, Key: finalKey, Operation: "GET"}); err != nil {
+		t.Fatalf("worker cannot sign its input: %v", err)
+	}
+	wav := "productions/" + p.ID + "/working/ingest/" + sha(string(body)) + "/working.wav"
+	if err := f.svc.Checkpoint(ctx, c.ID, CheckpointInput{LeaseToken: c.LeaseToken, Progress: 50,
+		Assets: []AssetInput{{Kind: "normalized_audio", StorageKey: wav, MIME: "audio/wav", SizeBytes: 88200, SHA256: sha("wav")}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{"normalized_key":"` + wav + `","duration_ms":2000}`)}); err != nil {
+		t.Fatal(err)
+	}
+	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind='separate'`, p.ID); n != 1 {
+		t.Fatalf("separate jobs %d", n)
+	}
+	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind='separate' AND status='queued' AND input->>'source_key'=$2 AND input->'ingest'->>'normalized_key'=$3`, p.ID, finalKey, wav); n != 1 {
+		t.Fatal("separate job input does not carry the source key and ingest output")
+	}
+	if n := f.count(t, `SELECT count(*) FROM assets WHERE production_id=$1::uuid AND storage_key=$2`, p.ID, wav); n != 1 {
+		t.Fatal("checkpoint asset missing")
+	}
+	got, _ := f.prods.Get(ctx, ed, p.ID)
+	if got.Status != "processing" {
+		t.Fatalf("production %s", got.Status)
+	}
+}
+
+func TestDetachedSourceRejectsOldLeaseEverywhere(t *testing.T) {
+	f := newFlow(t)
+	ctx := context.Background()
+	ed := f.user(t, "editor")
+	admin := f.user(t, "admin")
+	p, _ := f.attach(t, ed, []byte("detach me please"))
+	c := f.claim(t)
+	if _, err := f.prods.DeleteSource(ctx, admin, p.ID); err != nil {
+		t.Fatal(err)
+	}
+	r := f.job(t, c.ID)
+	if r.Status != "cancelled" || r.LeaseHash != nil {
+		t.Fatalf("detach did not cancel job %+v", r)
+	}
+	_, err := f.svc.Heartbeat(ctx, c.ID, c.LeaseToken)
+	wantLeaseLost(t, "heartbeat", err)
+	err = f.svc.Checkpoint(ctx, c.ID, CheckpointInput{LeaseToken: c.LeaseToken, Progress: 5})
+	wantLeaseLost(t, "checkpoint", err)
+	err = f.svc.Complete(ctx, c.ID, CompleteInput{LeaseToken: c.LeaseToken, Output: json.RawMessage(`{}`)})
+	wantLeaseLost(t, "complete", err)
+	_, err = f.svc.Fail(ctx, c.ID, FailInput{LeaseToken: c.LeaseToken, Code: "x", Message: "x"})
+	wantLeaseLost(t, "fail", err)
+	_, err = f.svc.Sign(ctx, SignInput{JobID: c.ID, LeaseToken: c.LeaseToken, Key: "sources/" + p.ID + "/" + sha("detach me please"), Operation: "GET"})
+	wantLeaseLost(t, "sign", err)
+	if n := f.count(t, `SELECT count(*) FROM jobs WHERE production_id=$1::uuid AND kind='separate'`, p.ID); n != 0 {
+		t.Fatal("stale lease advanced the pipeline")
+	}
+	got, _ := f.prods.Get(ctx, admin, p.ID)
+	if got.Status != "uploaded" {
+		t.Fatalf("production %s", got.Status)
+	}
+}
+
+// TestInputMigrationDownUp checks 000004 on its own scratch database:
+// existing jobs survive the upgrade, ingest jobs get their immutable source
+// key back-filled, other jobs default to {}, and Down removes the column.
+func TestInputMigrationDownUp(t *testing.T) {
+	base := os.Getenv("KARAOKE_TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("KARAOKE_TEST_DATABASE_URL not set")
+	}
+	ctx := context.Background()
+	dbURL, drop, err := scratchDatabase(ctx, base, "karaoke_jobs_mig_")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer drop()
+	db, err := sql.Open("pgx", dbURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	goose.SetBaseFS(migrations.FS)
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpToContext(ctx, db, ".", 3); err != nil {
+		t.Fatal(err)
+	}
+	var uid, pidv string
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(db.QueryRowContext(ctx, `INSERT INTO users (email, password_hash, role) VALUES ('m@x.example', 'x', 'admin') RETURNING id::text`).Scan(&uid))
+	must(db.QueryRowContext(ctx, `INSERT INTO productions (title, language, created_by) VALUES ('t','en',$1::uuid) RETURNING id::text`, uid).Scan(&pidv))
+	h := strings.Repeat("ef", 32)
+	_, err = db.ExecContext(ctx, `INSERT INTO jobs (production_id, kind, input_hash, status) VALUES ($1::uuid,'ingest',$2,'succeeded'), ($1::uuid,'render_preview',$2,'queued')`, pidv, h)
+	must(err)
+
+	must(database.Up(ctx, dbURL))
+	var ingestKey, previewInput string
+	must(db.QueryRowContext(ctx, `SELECT input->>'source_key' FROM jobs WHERE kind='ingest'`).Scan(&ingestKey))
+	must(db.QueryRowContext(ctx, `SELECT input::text FROM jobs WHERE kind='render_preview'`).Scan(&previewInput))
+	if ingestKey != "sources/"+pidv+"/"+h || previewInput != "{}" {
+		t.Fatalf("backfill: ingest %q preview %q", ingestKey, previewInput)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO jobs (production_id, kind, input_hash, input) VALUES ($1::uuid,'separate','x','[]')`, pidv); err == nil {
+		t.Fatal("non-object input accepted")
+	}
+
+	must(goose.DownToContext(ctx, db, ".", 3))
+	var has bool
+	must(db.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name='jobs' AND column_name='input')`).Scan(&has))
+	if has {
+		t.Fatal("down did not drop jobs.input")
+	}
+	var n int
+	must(db.QueryRowContext(ctx, `SELECT count(*) FROM jobs`).Scan(&n))
+	if n != 2 {
+		t.Fatalf("down lost jobs: %d", n)
+	}
+	must(database.Up(ctx, dbURL))
+}
+
+// TestSignedWorkerURLsAgainstMinIO round-trips a working object through real
+// presigned internal URLs. It needs KARAOKE_TEST_S3_ENDPOINT as well.
+func TestSignedWorkerURLsAgainstMinIO(t *testing.T) {
+	s3URL := os.Getenv("KARAOKE_TEST_S3_ENDPOINT")
+	if s3URL == "" {
+		t.Skip("KARAOKE_TEST_S3_ENDPOINT not set")
+	}
+	get := func(k, def string) string {
+		if v := os.Getenv(k); v != "" {
+			return v
+		}
+		return def
+	}
+	st, err := storage.New(storage.Config{Endpoint: s3URL, PublicEndpoint: "http://public.invalid:1", Region: "us-east-1",
+		Bucket: get("KARAOKE_TEST_S3_BUCKET", "karaoke-test"), AccessKey: get("KARAOKE_TEST_S3_ACCESS_KEY", "karaoke"),
+		SecretKey: get("KARAOKE_TEST_S3_SECRET_KEY", "karaoke-local-only")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := st.EnsureBucket(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e := newEnv(t)
+	svc := NewService(e.repo, st, Options{})
+	p := e.production(t, e.user(t, "editor"))
+	id := e.enqueue(t, p, "ingest")
+	c, ok, err := svc.Claim(ctx, "w")
+	if err != nil || !ok || c.ID != id {
+		t.Fatalf("claim %+v %v %v", c, ok, err)
+	}
+	key := WorkingPrefix(p.ID) + "ingest/" + p.SHA + "/working.wav"
+	t.Cleanup(func() { _ = st.Delete(context.Background(), key) })
+	body := []byte("worker-written-bytes")
+	put, err := svc.Sign(ctx, SignInput{JobID: id, LeaseToken: c.LeaseToken, Key: key, Operation: "PUT", ContentType: "audio/wav", Size: int64(len(body))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(put.URL, "public.invalid") || strings.Contains(put.URL, "karaoke-local-only") {
+		t.Fatalf("worker URL must use the internal endpoint and never embed the secret: %s", put.URL)
+	}
+	req, _ := http.NewRequest(put.Method, put.URL, bytes.NewReader(body))
+	for k, v := range put.Headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("PUT %v %v", resp, err)
+	}
+	resp.Body.Close()
+	g, err := svc.Sign(ctx, SignInput{JobID: id, LeaseToken: c.LeaseToken, Key: key, Operation: "GET"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err = http.Get(g.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != 200 || !bytes.Equal(got, body) {
+		t.Fatalf("GET %d %q", resp.StatusCode, got)
+	}
+	if until := time.Until(g.ExpiresAt); until <= 0 || until > SignTTL+time.Minute {
+		t.Fatalf("expiry not bounded: %v", until)
+	}
+}

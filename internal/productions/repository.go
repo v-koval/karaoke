@@ -217,9 +217,10 @@ type attachment struct {
 //     request consumed it first, answer from the consumed ticket instead;
 //  3. refuse if a different source is attached;
 //  4. remove any pending deletion of FinalKey, then copy to FinalKey;
-//  5. upsert the source, set the production processing, enqueue ingest through
-//     the active-job idempotency index, and record durable cleanup of the
-//     mutable upload object.
+//  5. upsert the source, set the production processing, enqueue ingest (input
+//     {"source_key": FinalKey}, never the mutable upload key) through the
+//     active-job idempotency index, and record durable cleanup of the mutable
+//     upload object.
 //
 // The returned task (if any) is the upload-object cleanup to run after commit.
 func (r *Repository) CompleteSource(ctx context.Context, a attachment) (CompleteResult, *deletionTask, error) {
@@ -289,9 +290,9 @@ RETURNING `+sourceCols, u.ProductionID, a.FinalKey, a.SHA256, a.Size, u.MIME))
 	}
 	created := true
 	job, err := scanJob(tx.QueryRow(ctx, `
-INSERT INTO jobs (production_id, kind, input_hash, parameters) VALUES ($1::uuid, 'ingest', $2, $3)
+INSERT INTO jobs (production_id, kind, input_hash, input, parameters) VALUES ($1::uuid, 'ingest', $2, $3, $4)
 ON CONFLICT DO NOTHING
-RETURNING `+jobCols, u.ProductionID, a.SHA256, ingestParameters))
+RETURNING `+jobCols, u.ProductionID, a.SHA256, map[string]string{"source_key": a.FinalKey}, ingestParameters))
 	if errors.Is(err, errNoRows) {
 		created = false
 		job, err = scanJob(tx.QueryRow(ctx, `

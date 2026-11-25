@@ -43,6 +43,8 @@ export KARAOKE_TEST_S3_PUBLIC_ENDPOINT=http://127.0.0.1:9100   # optional; defau
 go test ./... -count=1
 ```
 
+The `internal/jobs` queue tests create their own scratch database next to `KARAOKE_TEST_DATABASE_URL` (the role needs `CREATEDB`; the compose superuser has it), migrate it to the latest version and drop it afterwards, so claims never pick up jobs from other packages' tests. They need only `KARAOKE_TEST_DATABASE_URL`; the MinIO signing round-trip additionally uses `KARAOKE_TEST_S3_ENDPOINT`.
+
 Optional: `KARAOKE_TEST_S3_BUCKET` (default `karaoke-test`, created if missing), `KARAOKE_TEST_S3_ACCESS_KEY` / `KARAOKE_TEST_S3_SECRET_KEY` (default `karaoke` / `karaoke-local-only`). Production tests need both the database and S3 variables. Tests delete only the users, productions and objects they create; the `karaoke-test` bucket itself is kept.
 
 ## Object storage

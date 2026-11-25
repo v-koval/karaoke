@@ -1,0 +1,199 @@
+"""Worker process: poll the API for one job at a time and dispatch it.
+
+Stage handlers are registered per job kind (media/ML stages arrive in later
+tasks). A handler receives a :class:`JobContext` and returns a
+:class:`HandlerResult`; the dispatcher heartbeats in the background every 30
+seconds and publishes the result only while the lease is still held.
+
+Logs carry only job id, kind, attempt and elapsed time, never tokens, presigned
+URLs or job payloads.
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import re
+import signal
+import socket
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Any, Callable, Mapping
+
+import httpx
+
+from .api_client import (
+    ApiClient,
+    ApiUnavailable,
+    ClientConfig,
+    Job,
+    LeaseLost,
+    RequestRejected,
+    ServerError,
+    WorkerError,
+)
+
+log = logging.getLogger("karaoke_worker")
+
+HEARTBEAT_INTERVAL = 30.0
+POLL_INTERVAL = 2.0
+_CODE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+_MAX_MESSAGE = 2000
+
+
+@dataclass
+class HandlerResult:
+    output: Mapping[str, Any]
+    assets: list[Mapping[str, Any]] = field(default_factory=list)
+    warnings: list[Mapping[str, str]] = field(default_factory=list)
+
+
+class UnsupportedJob(Exception):
+    code = "unsupported_kind"
+    retryable = False
+
+    def __init__(self, kind: str):
+        self.message = f"This worker has no handler for job kind {kind!r}"
+        super().__init__(self.message)
+
+
+@dataclass
+class JobContext:
+    job: Job
+    client: Any
+    lease_lost: threading.Event = field(default_factory=threading.Event)
+
+    def check(self) -> None:
+        """Raise LeaseLost once the lease is gone; call between long steps."""
+        if self.lease_lost.is_set():
+            raise LeaseLost(409, "lease_lost", "Lease lost during processing")
+
+
+Handler = Callable[[JobContext], HandlerResult]
+
+
+class Dispatcher:
+    def __init__(self, client: Any, handlers: Mapping[str, Handler], heartbeat_interval: float = HEARTBEAT_INTERVAL):
+        self.client = client
+        self.handlers = dict(handlers)
+        self.heartbeat_interval = heartbeat_interval
+
+    def _heartbeat(self, ctx: JobContext, stop: threading.Event) -> None:
+        while not stop.wait(self.heartbeat_interval):
+            try:
+                self.client.heartbeat(ctx.job)
+            except LeaseLost:
+                ctx.lease_lost.set()
+                log.warning("job %s kind=%s attempt=%d lease lost", ctx.job.id, ctx.job.kind, ctx.job.attempt)
+                return
+            except Exception as exc:  # transient: the lease outlives several missed beats
+                log.warning("job %s heartbeat failed: %s", ctx.job.id, type(exc).__name__)
+
+    def dispatch(self, job: Job) -> None:
+        handler = self.handlers.get(job.kind)
+        if handler is None:
+            raise UnsupportedJob(job.kind)
+        started = time.monotonic()
+        log.info("job %s kind=%s attempt=%d started", job.id, job.kind, job.attempt)
+        ctx = JobContext(job=job, client=self.client)
+        stop = threading.Event()
+        beat = threading.Thread(target=self._heartbeat, args=(ctx, stop), name=f"heartbeat-{job.id}", daemon=True)
+        beat.start()
+        try:
+            result = handler(ctx)
+        finally:
+            stop.set()
+            beat.join()
+        ctx.check()
+        if not isinstance(result, HandlerResult):
+            result = HandlerResult(output=dict(result))
+        self.client.complete(job, result.output, warnings=result.warnings, assets=result.assets)
+        log.info("job %s kind=%s attempt=%d completed elapsed=%.1fs", job.id, job.kind, job.attempt, time.monotonic() - started)
+
+
+def classify_error(exc: BaseException) -> WorkerError:
+    """Map an exception to the structured worker error body.
+
+    Stage errors (anything with string ``code``/``message`` and bool
+    ``retryable`` attributes) keep their classification. Connection and API
+    availability problems are retryable. Anything else is a nonretryable
+    ``internal_error`` whose message names only the exception type, so
+    secrets in exception text never reach the API.
+    """
+    code, message, retryable = getattr(exc, "code", None), getattr(exc, "message", None), getattr(exc, "retryable", None)
+    if isinstance(code, str) and _CODE.match(code) and isinstance(message, str) and message.strip() and isinstance(retryable, bool):
+        return WorkerError(code, message[:_MAX_MESSAGE], retryable)
+    if isinstance(exc, (ApiUnavailable, httpx.TransportError, ConnectionError, TimeoutError)):
+        return WorkerError("connection_error", f"Connection problem during processing ({type(exc).__name__})", True)
+    if isinstance(exc, ServerError):
+        return WorkerError("api_error", f"The API answered HTTP {exc.status}", True)
+    return WorkerError("internal_error", f"Unexpected worker error ({type(exc).__name__})", False)
+
+
+def run_forever(config: ClientConfig, client: Any, dispatcher: Any) -> None:
+    """Claim and dispatch one job at a time until the client is stopped."""
+    while not client.stopped:
+        try:
+            job = client.claim()
+        except (ApiUnavailable, ServerError) as exc:
+            log.warning("claim failed: %s", type(exc).__name__)
+            client.interruptible_sleep(POLL_INTERVAL)
+            continue
+        if job is None:
+            client.interruptible_sleep(POLL_INTERVAL)
+            continue
+        started = time.monotonic()
+        try:
+            dispatcher.dispatch(job)
+        except LeaseLost:
+            log.warning("job %s kind=%s attempt=%d abandoned: lease lost elapsed=%.1fs", job.id, job.kind, job.attempt, time.monotonic() - started)
+        except Exception as exc:
+            error = classify_error(exc)
+            log.warning("job %s kind=%s attempt=%d failed code=%s retryable=%s elapsed=%.1fs",
+                        job.id, job.kind, job.attempt, error.code, error.retryable, time.monotonic() - started)
+            try:
+                client.fail(job, error)
+            except LeaseLost:
+                log.warning("job %s: lease lost before failure was recorded", job.id)
+            except Exception as fail_exc:
+                log.warning("job %s: could not record failure: %s", job.id, type(fail_exc).__name__)
+
+
+def load_config(env: Mapping[str, str] = os.environ) -> ClientConfig:
+    token = env.get("WORKER_TOKEN", "")
+    if len(token) < 32:
+        raise SystemExit("WORKER_TOKEN must be set (at least 32 characters)")
+    return ClientConfig(
+        api_base=env.get("KARAOKE_API_URL", "http://localhost:8080"),
+        worker_token=token,
+        worker_id=env.get("WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"[:128],
+    )
+
+
+def default_handlers() -> dict[str, Handler]:
+    """Stage handlers; media and model stages are registered by later tasks."""
+    return {}
+
+
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    config = load_config()
+    client = ApiClient(config)
+
+    def stop(signum: int, _frame: Any) -> None:
+        log.info("signal %d received; stopping after the current job", signum)
+        client.stop()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        run_forever(config, client, Dispatcher(client, default_handlers()))
+    except RequestRejected as exc:
+        raise SystemExit(f"worker stopped: {exc}") from None
+    finally:
+        client.close()
+
+
+if __name__ == "__main__":
+    main()

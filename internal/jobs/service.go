@@ -1,0 +1,461 @@
+package jobs
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"mime"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"karaoke/internal/auth"
+	"karaoke/internal/storage"
+)
+
+// Signer is the subset of storage used to sign worker object URLs.
+type Signer interface {
+	PresignPut(ctx context.Context, aud storage.Audience, key, contentType string, size int64, ttl time.Duration) (storage.PresignedRequest, error)
+	PresignGet(ctx context.Context, aud storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error)
+}
+
+type Options struct {
+	// LeaseDuration defaults to LeaseDuration (15 minutes).
+	LeaseDuration time.Duration
+	// SignTTL defaults to SignTTL and is capped at it.
+	SignTTL time.Duration
+}
+
+type Service struct {
+	repo   *Repository
+	signer Signer
+	opts   Options
+}
+
+var _ API = (*Service)(nil)
+
+func NewService(repo *Repository, signer Signer, opts Options) *Service {
+	if opts.LeaseDuration <= 0 {
+		opts.LeaseDuration = LeaseDuration
+	}
+	if opts.SignTTL <= 0 || opts.SignTTL > SignTTL {
+		opts.SignTTL = SignTTL
+	}
+	return &Service{repo: repo, signer: signer, opts: opts}
+}
+
+// Backoff is the delay before automatic retry number attempts+1:
+// 2^attempts seconds, capped at MaxBackoff.
+func Backoff(attempts int) time.Duration {
+	if attempts < 0 {
+		attempts = 0
+	}
+	if attempts >= 5 {
+		return MaxBackoff
+	}
+	d := time.Duration(1<<attempts) * time.Second
+	if d > MaxBackoff {
+		return MaxBackoff
+	}
+	return d
+}
+
+var (
+	uuidRe      = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	sha256Re    = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	codeRe      = regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`)
+	workerIDRe  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:@-]{0,127}$`)
+	sourceKeyRe = regexp.MustCompile(`^sources/[0-9a-f-]{36}/[0-9a-f]{64}$`)
+)
+
+const (
+	maxMessageLen = 2000
+	maxWarnings   = 100
+	maxAssets     = 100
+	maxMIMELen    = 255
+	maxOutputLen  = 1 << 20
+)
+
+// ---- worker protocol ----
+
+// Claim requeues expired leases, then leases the oldest available job for
+// workerID with a fresh random 256-bit token. Only the token's SHA-256 is
+// stored; the raw token exists solely in the returned Claim.
+func (s *Service) Claim(ctx context.Context, workerID string) (Claim, bool, error) {
+	if !workerIDRe.MatchString(workerID) {
+		return Claim{}, false, invalid("invalid_worker_id", "worker_id must be 1-128 characters of letters, digits and ._:@-")
+	}
+	if _, err := s.RequeueExpired(ctx); err != nil {
+		return Claim{}, false, err
+	}
+	raw, hash, err := auth.NewToken()
+	if err != nil {
+		return Claim{}, false, err
+	}
+	c, ok, err := s.repo.claim(ctx, workerID, hash, s.opts.LeaseDuration)
+	if err != nil || !ok {
+		return Claim{}, false, err
+	}
+	c.LeaseToken = raw
+	return c, true, nil
+}
+
+func validJobID(id string) bool { return uuidRe.MatchString(id) }
+
+func (s *Service) Heartbeat(ctx context.Context, id, leaseToken string) (Lease, error) {
+	if !validJobID(id) {
+		return Lease{}, ErrLeaseLost
+	}
+	return s.repo.heartbeat(ctx, strings.ToLower(id), leaseToken, s.opts.LeaseDuration)
+}
+
+func checkText(field, v string, max int) error {
+	if strings.TrimSpace(v) == "" || len(v) > max || !utf8.ValidString(v) {
+		return invalid("validation_failed", fmt.Sprintf("%s must be non-empty text of at most %d bytes", field, max))
+	}
+	for _, r := range v {
+		if unicode.IsControl(r) && r != '\n' && r != '\t' {
+			return invalid("validation_failed", field+" must not contain control characters")
+		}
+	}
+	return nil
+}
+
+func checkWarnings(ws []Warning) error {
+	if len(ws) > maxWarnings {
+		return invalid("validation_failed", "too many warnings")
+	}
+	for _, w := range ws {
+		if !codeRe.MatchString(w.Code) {
+			return invalid("validation_failed", "warning code must be snake_case")
+		}
+		if err := checkText("warning message", w.Message, maxMessageLen); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// WorkingPrefix is the only prefix a worker may write for a production.
+func WorkingPrefix(productionID string) string { return "productions/" + productionID + "/working/" }
+
+// underPrefix reports whether key is a valid key strictly below prefix.
+func underPrefix(key, prefix string) bool {
+	return storage.ValidateKey(key) == nil && strings.HasPrefix(key, prefix) && len(key) > len(prefix)
+}
+
+// checkAssets validates worker asset metadata. productionID comes from the
+// verified lease, so keys of other productions are rejected here.
+func checkAssets(productionID string, as []AssetInput) error {
+	if len(as) > maxAssets {
+		return invalid("validation_failed", "too many assets")
+	}
+	for _, a := range as {
+		if !codeRe.MatchString(a.Kind) {
+			return invalid("invalid_asset", "asset kind must be snake_case")
+		}
+		if !underPrefix(a.StorageKey, WorkingPrefix(productionID)) {
+			return invalid("invalid_asset", "asset key must be a safe key under the production's working prefix")
+		}
+		if len(a.MIME) > maxMIMELen {
+			return invalid("invalid_asset", "asset mime is too long")
+		}
+		if _, _, err := mime.ParseMediaType(a.MIME); err != nil || !strings.Contains(a.MIME, "/") {
+			return invalid("invalid_asset", "asset mime must be a media type")
+		}
+		if a.SizeBytes < 0 {
+			return invalid("invalid_asset", "asset size must not be negative")
+		}
+		if !sha256Re.MatchString(a.SHA256) {
+			return invalid("invalid_asset", "asset sha256 must be 64 lowercase hex characters")
+		}
+	}
+	return nil
+}
+
+// Checkpoint records progress, appends warnings and upserts assets in one
+// transaction under a verified lease.
+func (s *Service) Checkpoint(ctx context.Context, id string, in CheckpointInput) error {
+	if !validJobID(id) {
+		return ErrLeaseLost
+	}
+	if in.Progress < 0 || in.Progress > 100 {
+		return invalid("validation_failed", "progress must be between 0 and 100")
+	}
+	if err := checkWarnings(in.Warnings); err != nil {
+		return err
+	}
+	id = strings.ToLower(id)
+	return s.withProduction(ctx, id, in.LeaseToken, in.Assets, func() error {
+		return s.repo.checkpoint(ctx, id, in)
+	})
+}
+
+// withProduction validates assets against the leased job's production before
+// running the mutation. The lease is re-verified inside the mutation's own
+// transaction, so a lease lost in between still fails.
+func (s *Service) withProduction(ctx context.Context, id, token string, assets []AssetInput, fn func() error) error {
+	if len(assets) > 0 {
+		l, err := s.repo.leaseView(ctx, id, token)
+		if err != nil {
+			return err
+		}
+		if err := checkAssets(l.ProductionID, assets); err != nil {
+			return err
+		}
+	}
+	return fn()
+}
+
+// canonical re-encodes JSON with sorted object keys and exact numbers.
+func canonical(raw json.RawMessage) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+// nextJob composes the next stage's input: the completed stage's input with
+// its output added under the completed kind, e.g. separate receives
+// {"source_key": ..., "ingest": <ingest output>}. Its input hash is the
+// SHA-256 of the canonical JSON {"input": ..., "kind": ...}, so identical
+// inputs collide on the active-job index.
+func nextJob(l leased, output json.RawMessage) (*next, error) {
+	kind, ok := nextStage[l.Kind]
+	if !ok {
+		return nil, nil
+	}
+	prev, err := canonical(l.Input)
+	if err != nil {
+		return nil, err
+	}
+	in, ok := prev.(map[string]any)
+	if !ok {
+		in = map[string]any{}
+	}
+	out, err := canonical(output)
+	if err != nil {
+		return nil, err
+	}
+	in[l.Kind] = out
+	inputJSON, err := json.Marshal(in)
+	if err != nil {
+		return nil, err
+	}
+	hashed, err := json.Marshal(map[string]any{"kind": kind, "input": in})
+	if err != nil {
+		return nil, err
+	}
+	sum := sha256.Sum256(hashed)
+	return &next{Kind: kind, InputHash: hex.EncodeToString(sum[:]), Input: inputJSON}, nil
+}
+
+// Complete stores the output, marks the job succeeded (progress 100, lease
+// cleared) and performs the automatic stage transition in one transaction.
+func (s *Service) Complete(ctx context.Context, id string, in CompleteInput) error {
+	if !validJobID(id) {
+		return ErrLeaseLost
+	}
+	trimmed := bytes.TrimSpace(in.Output)
+	if len(trimmed) == 0 || len(trimmed) > maxOutputLen || trimmed[0] != '{' || !json.Valid(trimmed) {
+		return invalid("invalid_output", "output must be a JSON object")
+	}
+	in.Output = trimmed
+	if err := checkWarnings(in.Warnings); err != nil {
+		return err
+	}
+	id = strings.ToLower(id)
+	return s.withProduction(ctx, id, in.LeaseToken, in.Assets, func() error {
+		return s.repo.complete(ctx, id, in, func(l leased) (*next, error) { return nextJob(l, in.Output) })
+	})
+}
+
+// Fail records a structured worker error. A retryable error with attempts
+// left requeues the job after Backoff(attempts); otherwise the job fails and,
+// for pipeline kinds, so does the production (with last_error).
+func (s *Service) Fail(ctx context.Context, id string, in FailInput) (Job, error) {
+	if !validJobID(id) {
+		return Job{}, ErrLeaseLost
+	}
+	if !codeRe.MatchString(in.Code) {
+		return Job{}, invalid("validation_failed", "code must be snake_case of at most 64 characters")
+	}
+	if err := checkText("message", in.Message, maxMessageLen); err != nil {
+		return Job{}, err
+	}
+	return s.repo.fail(ctx, strings.ToLower(id), in, Backoff)
+}
+
+// RequeueExpired requeues or fails jobs whose lease expired.
+func (s *Service) RequeueExpired(ctx context.Context) (int, error) {
+	return s.repo.requeueExpired(ctx)
+}
+
+// RunReaper calls RequeueExpired every interval until ctx is done. It
+// returns only after ctx is done, so callers can wait for it on shutdown.
+func (s *Service) RunReaper(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = ReaperInterval
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		if _, err := s.RequeueExpired(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("jobs: requeue expired leases: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
+}
+
+// Sign returns an internal-endpoint presigned URL for one object of the
+// leased job's production:
+//   - GET: the job input's immutable source key, or any key under the
+//     production's working prefix;
+//   - PUT: keys under the production's working prefix only, with content type
+//     and size signed.
+//
+// Everything else (other productions, upload keys, traversal) is refused
+// before the signer is called.
+func (s *Service) Sign(ctx context.Context, in SignInput) (storage.PresignedRequest, error) {
+	op := in.Operation
+	if op != "GET" && op != "PUT" {
+		return storage.PresignedRequest{}, invalid("invalid_operation", "operation must be GET or PUT")
+	}
+	if op == "PUT" {
+		if in.Size <= 0 {
+			return storage.PresignedRequest{}, invalid("invalid_size", "size must be a positive number of bytes")
+		}
+		if len(in.ContentType) > maxMIMELen || !strings.Contains(in.ContentType, "/") {
+			return storage.PresignedRequest{}, invalid("invalid_content_type", "content_type must be a media type")
+		}
+		if _, _, err := mime.ParseMediaType(in.ContentType); err != nil {
+			return storage.PresignedRequest{}, invalid("invalid_content_type", "content_type must be a media type")
+		}
+	}
+	if storage.ValidateKey(in.Key) != nil {
+		return storage.PresignedRequest{}, invalid("invalid_key", "key is not a valid object key")
+	}
+	if !validJobID(in.JobID) {
+		return storage.PresignedRequest{}, ErrLeaseLost
+	}
+	l, err := s.repo.leaseView(ctx, strings.ToLower(in.JobID), in.LeaseToken)
+	if err != nil {
+		return storage.PresignedRequest{}, err
+	}
+	working := underPrefix(in.Key, WorkingPrefix(l.ProductionID))
+	if op == "PUT" {
+		if !working {
+			return storage.PresignedRequest{}, errKeyNotAllowed
+		}
+		return s.signer.PresignPut(ctx, storage.Internal, in.Key, in.ContentType, in.Size, s.opts.SignTTL)
+	}
+	var input struct {
+		SourceKey string `json:"source_key"`
+	}
+	_ = json.Unmarshal(l.Input, &input)
+	isSource := input.SourceKey != "" && in.Key == input.SourceKey && sourceKeyRe.MatchString(in.Key) &&
+		strings.HasPrefix(in.Key, storage.SourcePrefix(l.ProductionID))
+	if !working && !isSource {
+		return storage.PresignedRequest{}, errKeyNotAllowed
+	}
+	return s.signer.PresignGet(ctx, storage.Internal, in.Key, s.opts.SignTTL)
+}
+
+var errKeyNotAllowed = &Error{Kind: KindForbidden, Code: "key_not_allowed", Message: "This job may not access that object"}
+
+// ---- staff ----
+
+func isStaff(u auth.User) bool { return u.Role == auth.RoleAdmin || u.Role == auth.RoleEditor }
+
+func canAccess(actor auth.User, owner string) bool {
+	return actor.Role == auth.RoleAdmin || owner == actor.ID
+}
+
+// List returns a production's jobs, oldest first. Editors see only their own
+// productions; unknown, malformed and foreign IDs are all ErrNotFound.
+func (s *Service) List(ctx context.Context, actor auth.User, productionID string) ([]Job, error) {
+	if !isStaff(actor) {
+		return nil, ErrForbidden
+	}
+	if productionID == "" {
+		return nil, invalid("validation_failed", "production_id is required")
+	}
+	if !uuidRe.MatchString(productionID) {
+		return nil, ErrNotFound
+	}
+	productionID = strings.ToLower(productionID)
+	owner, err := s.repo.productionOwner(ctx, productionID)
+	if errors.Is(err, errNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !canAccess(actor, owner) {
+		return nil, ErrNotFound
+	}
+	return s.repo.list(ctx, productionID)
+}
+
+func (s *Service) authorizeJob(ctx context.Context, actor auth.User, id string) (string, error) {
+	if !isStaff(actor) {
+		return "", ErrForbidden
+	}
+	if !uuidRe.MatchString(id) {
+		return "", ErrNotFound
+	}
+	productionID, owner, err := s.repo.jobOwner(ctx, strings.ToLower(id))
+	if errors.Is(err, errNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	if !canAccess(actor, owner) {
+		return "", ErrNotFound
+	}
+	return productionID, nil
+}
+
+// Cancel cancels a queued or leased job and clears its lease. Cancelling a
+// pipeline job cancels the production; cancelling a render job does not.
+func (s *Service) Cancel(ctx context.Context, actor auth.User, id string) (Job, error) {
+	productionID, err := s.authorizeJob(ctx, actor, id)
+	if err != nil {
+		return Job{}, err
+	}
+	j, err := s.repo.cancel(ctx, strings.ToLower(id), productionID)
+	if errors.Is(err, errNoRows) {
+		return Job{}, ErrNotFound
+	}
+	return j, err
+}
+
+// Retry requeues the same failed row with attempts reset to 0 (terminal
+// history is the row's own error until it is retried). Pipeline retries set
+// the production back to processing.
+func (s *Service) Retry(ctx context.Context, actor auth.User, id string) (Job, error) {
+	productionID, err := s.authorizeJob(ctx, actor, id)
+	if err != nil {
+		return Job{}, err
+	}
+	j, err := s.repo.retry(ctx, strings.ToLower(id), productionID)
+	if errors.Is(err, errNoRows) {
+		return Job{}, ErrNotFound
+	}
+	return j, err
+}

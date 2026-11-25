@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"karaoke/internal/config"
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
+	"karaoke/internal/jobs"
 	"karaoke/internal/productions"
 	"karaoke/internal/storage"
 )
@@ -92,10 +94,28 @@ func run() error {
 		log.Printf("api: bootstrap admin account created")
 	}
 
+	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth:        authSvc,
 		Productions: productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes}),
+		Jobs:        jobSvc,
+		WorkerToken: cfg.WorkerToken,
 	}), ReadHeaderTimeout: 10 * time.Second}
+
+	// The lease reaper requeues expired leases every 30s (claims also reap).
+	// It stops with the server and is awaited before run returns.
+	reaperCtx, stopReaper := context.WithCancel(ctx)
+	var background sync.WaitGroup
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		jobSvc.RunReaper(reaperCtx, jobs.ReaperInterval)
+	}()
+	defer func() {
+		stopReaper()
+		background.Wait()
+	}()
+
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	select {
