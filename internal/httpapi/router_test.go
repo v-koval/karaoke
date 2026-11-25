@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/productions"
 )
 
 func TestHealthz(t *testing.T) {
@@ -58,6 +59,22 @@ func TestRouterMountsAuthRoutes(t *testing.T) {
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/auth/login", strings.NewReader(`{"email":"x@example.com","password":"p"}`)))
 	if rec.Code != http.StatusUnauthorized || !strings.Contains(rec.Body.String(), "invalid_credentials") {
 		t.Fatalf("login status %d %s", rec.Code, rec.Body)
+	}
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != 200 {
+		t.Fatalf("health %d", rec.Code)
+	}
+}
+
+type noProductions struct{ productions.API }
+
+func TestRouterMountsProductionRoutes(t *testing.T) {
+	r := NewRouter(Dependencies{Auth: auth.NewService(emptyStore{}, auth.Options{}), Productions: noProductions{}})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/v1/productions", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("productions status %d", rec.Code)
 	}
 	rec = httptest.NewRecorder()
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))

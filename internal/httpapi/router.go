@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/productions"
 )
 
 // Dependencies are the collaborators the router wires into routes. Later
@@ -12,6 +13,8 @@ import (
 type Dependencies struct {
 	// Auth, when set, mounts /v1/auth routes and session/CSRF middleware.
 	Auth *auth.Service
+	// Productions, when set together with Auth, mounts /v1/productions routes.
+	Productions productions.API
 }
 
 func NewRouter(deps Dependencies) http.Handler {
@@ -24,6 +27,9 @@ func NewRouter(deps Dependencies) http.Handler {
 		return mux
 	}
 	auth.NewHandler(deps.Auth).Register(mux)
+	if deps.Productions != nil {
+		productions.NewHandler(deps.Productions).Register(mux)
+	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes such as soundfont management.
 	return deps.Auth.Middleware(mux)

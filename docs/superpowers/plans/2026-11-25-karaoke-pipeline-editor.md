@@ -1044,16 +1044,17 @@ Use AWS SDK Go v2 with `BaseEndpoint`, path-style addressing and static credenti
 
 ```go
 type Store interface {
-	PresignPut(ctx context.Context, key, contentType string, size int64, ttl time.Duration) (string, error)
-	PresignGet(ctx context.Context, key string, ttl time.Duration) (string, error)
+	PresignPut(ctx context.Context, aud Audience, key, contentType string, size int64, ttl time.Duration) (PresignedRequest, error)
+	PresignGet(ctx context.Context, aud Audience, key string, ttl time.Duration) (PresignedRequest, error)
 	Head(ctx context.Context, key string) (ObjectInfo, error)
+	StreamSHA256(ctx context.Context, key string) (Digest, error)
 	Delete(ctx context.Context, key string) error
 }
 ```
 
 Construct two presigning clients over the same bucket: the internal client uses `S3Endpoint` for worker URLs and the public client uses `S3PublicEndpoint` for browser URLs. `Head` and streaming hash verification use the internal client. Browser upload/source-preview handlers use public URLs; `/internal/v1/assets/sign` uses internal URLs. Never change the host of an already signed URL, because that invalidates its signature.
 
-`ObjectInfo` contains `Size`, `SHA256`, `ContentType`. Upload completion computes SHA-256 by streaming S3 content, never loading the entire source into memory. Object keys use the concrete pattern `sources/{production_uuid}/{sha256}` and reject empty keys, absolute paths and `..` segments.
+`ObjectInfo` contains only `Size` and `ContentType`: S3 HEAD cannot compute a content SHA-256. `StreamSHA256` streams the object through SHA-256 with `io.Copy` (never loading the whole source into memory) and returns the digest and byte count. The content hash is unknown before upload, so source object keys use the server-generated pattern `sources/{production_uuid}/{new_server_uuid}` and the SHA-256 is persisted in `sources.sha256`. Keys reject empty, absolute, backslashed and `..` forms, and completion requires the exact production prefix.
 
 - [ ] **Step 4: Implement production handlers**
 

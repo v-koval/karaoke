@@ -1,0 +1,385 @@
+package productions
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"log"
+	"mime"
+	"path"
+	"regexp"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"karaoke/internal/auth"
+	"karaoke/internal/storage"
+)
+
+const (
+	UploadURLTTL = 5 * time.Minute
+	SourceURLTTL = 10 * time.Minute
+
+	maxTextRunes    = 500
+	maxFilenameLen  = 255
+	maxDeleteErrLen = 1000
+)
+
+// ObjectStore is the subset of storage the service needs.
+type ObjectStore interface {
+	PresignPut(ctx context.Context, aud storage.Audience, key, contentType string, size int64, ttl time.Duration) (storage.PresignedRequest, error)
+	PresignGet(ctx context.Context, aud storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error)
+	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
+	StreamSHA256(ctx context.Context, key string) (storage.Digest, error)
+	Delete(ctx context.Context, key string) error
+}
+
+type Options struct {
+	MaxSourceBytes int64
+}
+
+type Service struct {
+	repo  *Repository
+	store ObjectStore
+	opts  Options
+	now   func() time.Time
+}
+
+var _ API = (*Service)(nil)
+
+func NewService(repo *Repository, store ObjectStore, opts Options) *Service {
+	return &Service{repo: repo, store: store, opts: opts, now: time.Now}
+}
+
+var (
+	uuidRe        = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	allowedExts   = map[string]bool{".mp3": true, ".wav": true, ".flac": true, ".ogg": true, ".m4a": true, ".mp4": true, ".mkv": true, ".webm": true}
+	errNoSource   = &Error{Kind: KindNotFound, Code: "source_not_found", Message: "Production has no source"}
+	errUnknownKey = invalid("unknown_upload", "Key was not issued for this production")
+)
+
+func newUUID() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+func isStaff(u auth.User) bool { return u.Role == auth.RoleAdmin || u.Role == auth.RoleEditor }
+
+// load returns the production if actor may access it. Unknown, malformed and
+// foreign IDs are indistinguishable (ErrNotFound).
+func (s *Service) load(ctx context.Context, actor auth.User, id string) (Production, error) {
+	if !isStaff(actor) {
+		return Production{}, ErrForbidden
+	}
+	if !uuidRe.MatchString(id) {
+		return Production{}, ErrNotFound
+	}
+	p, err := s.repo.Get(ctx, strings.ToLower(id))
+	if errors.Is(err, errNoRows) {
+		return Production{}, ErrNotFound
+	}
+	if err != nil {
+		return Production{}, err
+	}
+	if actor.Role != auth.RoleAdmin && p.CreatedBy != actor.ID {
+		return Production{}, ErrNotFound
+	}
+	return p, nil
+}
+
+func cleanText(field, v string, required bool) (string, error) {
+	v = strings.TrimSpace(v)
+	if required && v == "" {
+		return "", invalid("validation_failed", field+" is required")
+	}
+	if !utf8.ValidString(v) || utf8.RuneCountInString(v) > maxTextRunes {
+		return "", invalid("validation_failed", fmt.Sprintf("%s must be valid text of at most %d characters", field, maxTextRunes))
+	}
+	for _, r := range v {
+		if unicode.IsControl(r) {
+			return "", invalid("validation_failed", field+" must not contain control characters")
+		}
+	}
+	return v, nil
+}
+
+func checkLanguage(v string) error {
+	if v != "ru" && v != "en" {
+		return invalid("validation_failed", "language must be ru or en")
+	}
+	return nil
+}
+
+func (s *Service) Create(ctx context.Context, actor auth.User, in CreateInput) (Production, error) {
+	if !isStaff(actor) {
+		return Production{}, ErrForbidden
+	}
+	var err error
+	if in.Title, err = cleanText("title", in.Title, true); err != nil {
+		return Production{}, err
+	}
+	if in.Artist, err = cleanText("artist", in.Artist, false); err != nil {
+		return Production{}, err
+	}
+	if err := checkLanguage(in.Language); err != nil {
+		return Production{}, err
+	}
+	return s.repo.Create(ctx, actor.ID, in)
+}
+
+func (s *Service) List(ctx context.Context, actor auth.User) ([]Production, error) {
+	if !isStaff(actor) {
+		return nil, ErrForbidden
+	}
+	owner := actor.ID
+	if actor.Role == auth.RoleAdmin {
+		owner = ""
+	}
+	return s.repo.List(ctx, owner)
+}
+
+func (s *Service) Get(ctx context.Context, actor auth.User, id string) (Production, error) {
+	return s.load(ctx, actor, id)
+}
+
+// Update changes only title, artist and language. Published packages carry
+// their own manifest copies and are never touched here.
+func (s *Service) Update(ctx context.Context, actor auth.User, id string, in UpdateInput) (Production, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return Production{}, err
+	}
+	if in.Title == nil && in.Artist == nil && in.Language == nil {
+		return Production{}, invalid("validation_failed", "at least one of title, artist, language is required")
+	}
+	if in.Title != nil {
+		v, err := cleanText("title", *in.Title, true)
+		if err != nil {
+			return Production{}, err
+		}
+		in.Title = &v
+	}
+	if in.Artist != nil {
+		v, err := cleanText("artist", *in.Artist, false)
+		if err != nil {
+			return Production{}, err
+		}
+		in.Artist = &v
+	}
+	if in.Language != nil {
+		if err := checkLanguage(*in.Language); err != nil {
+			return Production{}, err
+		}
+	}
+	out, err := s.repo.Update(ctx, p.ID, in)
+	if errors.Is(err, errNoRows) {
+		return Production{}, ErrNotFound
+	}
+	return out, err
+}
+
+func checkFilename(name string) error {
+	bad := invalid("invalid_filename", "Filename must be a plain name ending in .mp3, .wav, .flac, .ogg, .m4a, .mp4, .mkv or .webm")
+	if name == "" || len(name) > maxFilenameLen || !utf8.ValidString(name) || strings.ContainsAny(name, `/\`) {
+		return bad
+	}
+	for _, r := range name {
+		if unicode.IsControl(r) {
+			return bad
+		}
+	}
+	ext := strings.ToLower(path.Ext(name))
+	if !allowedExts[ext] || strings.TrimSpace(strings.TrimSuffix(name, path.Ext(name))) == "" {
+		return bad
+	}
+	return nil
+}
+
+// checkContentType is a preliminary check only; FFprobe during ingest is authoritative.
+func checkContentType(ct string) (string, error) {
+	mt, _, err := mime.ParseMediaType(ct)
+	if err == nil && (strings.HasPrefix(mt, "audio/") || strings.HasPrefix(mt, "video/") || mt == "application/octet-stream") {
+		return mt, nil
+	}
+	return "", invalid("invalid_content_type", "Content type must be audio/*, video/* or application/octet-stream")
+}
+
+// RequestUpload issues a five-minute presigned PUT for a fresh server-generated
+// key sources/{production}/{uuid}. Size and content type are signed, so S3
+// rejects an upload that differs from the declaration.
+func (s *Service) RequestUpload(ctx context.Context, actor auth.User, id string, in UploadRequest) (UploadTicket, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return UploadTicket{}, err
+	}
+	if err := checkFilename(in.Filename); err != nil {
+		return UploadTicket{}, err
+	}
+	ct, err := checkContentType(in.ContentType)
+	if err != nil {
+		return UploadTicket{}, err
+	}
+	if in.Size <= 0 {
+		return UploadTicket{}, invalid("invalid_size", "size must be a positive number of bytes")
+	}
+	if in.Size > s.opts.MaxSourceBytes {
+		return UploadTicket{}, ErrTooLarge
+	}
+	if p.SourceID != nil {
+		return UploadTicket{}, errSourceExists
+	}
+	objID, err := newUUID()
+	if err != nil {
+		return UploadTicket{}, err
+	}
+	key := storage.SourceKey(p.ID, objID)
+	req, err := s.store.PresignPut(ctx, storage.Public, key, ct, in.Size, UploadURLTTL)
+	if err != nil {
+		return UploadTicket{}, err
+	}
+	if err := s.repo.CreateUpload(ctx, upload{
+		ID: objID, ProductionID: p.ID, Key: key, Filename: in.Filename, MIME: ct,
+		DeclaredSize: in.Size, RequestedBy: actor.ID, ExpiresAt: req.ExpiresAt,
+	}); err != nil {
+		return UploadTicket{}, err
+	}
+	return UploadTicket{ProductionID: p.ID, Key: key, Method: req.Method, URL: req.URL, Headers: req.Headers, ExpiresAt: req.ExpiresAt}, nil
+}
+
+// CompleteUpload verifies the uploaded object against its ticket (existence,
+// size, content type) and its streamed SHA-256, then records the source and
+// enqueues ingest. Repeating it for the attached source returns the existing job.
+func (s *Service) CompleteUpload(ctx context.Context, actor auth.User, id, key string) (CompleteResult, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	if storage.ValidateKey(key) != nil || !strings.HasPrefix(key, storage.SourcePrefix(p.ID)) {
+		return CompleteResult{}, invalid("invalid_key", "Key does not belong to this production")
+	}
+	if p.SourceID != nil {
+		src, err := s.repo.LiveSource(ctx, p.ID)
+		if err != nil {
+			return CompleteResult{}, err
+		}
+		if src.StorageKey != key {
+			return CompleteResult{}, errSourceExists
+		}
+		job, err := s.repo.IngestJob(ctx, p.ID, src.SHA256)
+		if err != nil {
+			return CompleteResult{}, err
+		}
+		return CompleteResult{Job: job, Source: src}, nil
+	}
+	up, err := s.repo.Upload(ctx, p.ID, key)
+	if errors.Is(err, errNoRows) {
+		return CompleteResult{}, errUnknownKey
+	}
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	info, err := s.store.Head(ctx, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		return CompleteResult{}, invalid("object_missing", "Uploaded object was not found")
+	}
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	if info.Size != up.DeclaredSize {
+		return CompleteResult{}, invalid("size_mismatch", "Uploaded object size does not match the declared size")
+	}
+	if info.ContentType != up.MIME {
+		return CompleteResult{}, invalid("content_type_mismatch", "Uploaded object content type does not match the declared type")
+	}
+	d, err := s.store.StreamSHA256(ctx, key)
+	if errors.Is(err, storage.ErrNotFound) {
+		return CompleteResult{}, invalid("object_missing", "Uploaded object was not found")
+	}
+	if err != nil {
+		return CompleteResult{}, err
+	}
+	if d.Size != up.DeclaredSize {
+		return CompleteResult{}, invalid("size_mismatch", "Uploaded object size does not match the declared size")
+	}
+	res, err := s.repo.CompleteSource(ctx, up, d.SHA256, d.Size)
+	if errors.Is(err, errNoRows) {
+		return CompleteResult{}, ErrNotFound
+	}
+	return res, err
+}
+
+// DeleteSource (admin only) detaches the source and records a deletion task in
+// one transaction, then deletes the object. On S3 failure the task keeps the
+// attempt count and error, and a later call retries it.
+func (s *Service) DeleteSource(ctx context.Context, actor auth.User, id string) (DeleteResult, error) {
+	if actor.Role != auth.RoleAdmin {
+		return DeleteResult{}, ErrForbidden
+	}
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	detached, err := s.repo.DetachSource(ctx, p.ID, actor.ID)
+	if errors.Is(err, errNoRows) {
+		return DeleteResult{}, ErrNotFound
+	}
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	tasks, err := s.repo.PendingDeletions(ctx, storage.SourcePrefix(p.ID))
+	if err != nil {
+		return DeleteResult{}, err
+	}
+	if !detached && len(tasks) == 0 {
+		return DeleteResult{}, errNoSource
+	}
+	var res DeleteResult
+	for _, t := range tasks {
+		if derr := s.store.Delete(ctx, t.Key); derr != nil {
+			res.CleanupPending = true
+			msg := derr.Error()
+			if len(msg) > maxDeleteErrLen {
+				msg = msg[:maxDeleteErrLen]
+			}
+			log.Printf("productions: delete source object failed (task %s): %v", t.ID, derr)
+			if err := s.repo.FailDeletion(ctx, t.ID, msg); err != nil {
+				return DeleteResult{}, err
+			}
+			continue
+		}
+		if err := s.repo.FinishDeletion(ctx, t.ID); err != nil {
+			return DeleteResult{}, err
+		}
+	}
+	return res, nil
+}
+
+// SourceURL returns a ten-minute public GET URL for the live source.
+func (s *Service) SourceURL(ctx context.Context, actor auth.User, id string) (SignedURL, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return SignedURL{}, err
+	}
+	if p.SourceID == nil {
+		return SignedURL{}, errNoSource
+	}
+	src, err := s.repo.LiveSource(ctx, p.ID)
+	if errors.Is(err, errNoRows) {
+		return SignedURL{}, errNoSource
+	}
+	if err != nil {
+		return SignedURL{}, err
+	}
+	req, err := s.store.PresignGet(ctx, storage.Public, src.StorageKey, SourceURLTTL)
+	if err != nil {
+		return SignedURL{}, err
+	}
+	return SignedURL{URL: req.URL, ExpiresAt: req.ExpiresAt}, nil
+}

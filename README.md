@@ -29,3 +29,22 @@ make down    # stops local services
 MinIO host ports default to 9100 (API) and 9101 (console) to avoid clashing with other local MinIO instances. Override with `KARAOKE_MINIO_API_PORT` and `KARAOKE_MINIO_CONSOLE_PORT`; if you change the API port, update `S3_ENDPOINT` and `S3_PUBLIC_ENDPOINT` in `.env`.
 
 PostgreSQL is published on loopback only, host port 15433 by default (the usual 5432 often collides with a native PostgreSQL). Override with `KARAOKE_POSTGRES_PORT`; if you change it, update `DATABASE_URL` in `.env`.
+
+## Integration tests
+
+PostgreSQL and MinIO integration tests are skipped unless these are set (values below match `deploy/docker-compose.yml`):
+
+```sh
+make up
+go run ./cmd/api -migrate-only   # with .env loaded; migrates the compose database
+export KARAOKE_TEST_DATABASE_URL='postgres://karaoke:karaoke@127.0.0.1:15433/karaoke?sslmode=disable'
+export KARAOKE_TEST_S3_ENDPOINT=http://localhost:9100
+export KARAOKE_TEST_S3_PUBLIC_ENDPOINT=http://127.0.0.1:9100   # optional; defaults to the endpoint
+go test ./... -count=1
+```
+
+Optional: `KARAOKE_TEST_S3_BUCKET` (default `karaoke-test`, created if missing), `KARAOKE_TEST_S3_ACCESS_KEY` / `KARAOKE_TEST_S3_SECRET_KEY` (default `karaoke` / `karaoke-local-only`). Production tests need both the database and S3 variables. Tests delete only the users, productions and objects they create; the `karaoke-test` bucket itself is kept.
+
+## Object storage
+
+The API ensures `S3_BUCKET` exists at startup and exits with an error if storage is unreachable. `S3_ENDPOINT` is used for API/worker traffic and signing worker URLs; `S3_PUBLIC_ENDPOINT` signs browser URLs (source upload and preview). Source uploads go straight from the browser to S3 with a five-minute presigned PUT whose `Content-Type` and `Content-Length` are signed, under the server-generated key `sources/{production_id}/{uuid}`; the API then verifies size and streams the object to compute its SHA-256 before enqueuing ingest.

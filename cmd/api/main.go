@@ -18,6 +18,8 @@ import (
 	"karaoke/internal/config"
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
+	"karaoke/internal/productions"
+	"karaoke/internal/storage"
 )
 
 func main() {
@@ -63,6 +65,24 @@ func run() error {
 		return nil
 	}
 
+	store, err := storage.New(storage.Config{
+		Endpoint:       cfg.S3Endpoint,
+		PublicEndpoint: cfg.S3PublicEndpoint,
+		Region:         cfg.S3Region,
+		Bucket:         cfg.S3Bucket,
+		AccessKey:      cfg.S3AccessKey,
+		SecretKey:      cfg.S3SecretKey,
+	})
+	if err != nil {
+		return fmt.Errorf("configure object storage: %w", err)
+	}
+	storageCtx, cancelStorage := context.WithTimeout(ctx, 30*time.Second)
+	err = store.EnsureBucket(storageCtx)
+	cancelStorage()
+	if err != nil {
+		return fmt.Errorf("object storage unavailable at %s: %w", cfg.S3Endpoint, err)
+	}
+
 	authSvc := auth.NewService(auth.NewRepository(pool), auth.Options{TTL: cfg.SessionTTL})
 	created, err := authSvc.BootstrapAdmin(ctx, os.Getenv("ADMIN_EMAIL"), os.Getenv("ADMIN_PASSWORD"))
 	if err != nil {
@@ -72,7 +92,10 @@ func run() error {
 		log.Printf("api: bootstrap admin account created")
 	}
 
-	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{Auth: authSvc}), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
+		Auth:        authSvc,
+		Productions: productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes}),
+	}), ReadHeaderTimeout: 10 * time.Second}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.ListenAndServe() }()
 	select {
