@@ -9,7 +9,8 @@ acceptance stack described in [Real acceptance](#real-acceptance).
 
 ```sh
 # secrets live outside git, e.g. /secure/karaoke.env (chmod 600):
-#   KARAOKE_DB_PASSWORD=…  KARAOKE_S3_SECRET_KEY=…  KARAOKE_WORKER_TOKEN=… (>= 32 chars)
+#   KARAOKE_DB_PASSWORD='…'  KARAOKE_S3_SECRET_KEY='…'  KARAOKE_WORKER_TOKEN='…' (>= 32 chars)
+#   (single quotes: Compose then takes $ and other characters literally)
 #   KARAOKE_S3_PUBLIC_ENDPOINT=http://<venue-host>:9100   KARAOKE_CORS_ORIGINS=http://<venue-host>:8080
 #   KARAOKE_ADMIN_EMAIL=… KARAOKE_ADMIN_PASSWORD=…   (first start only, see below)
 docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env up -d --build
@@ -28,6 +29,22 @@ ports and binds are variables: `KARAOKE_API_PORT` (8080), `KARAOKE_API_BIND`
 (0.0.0.0), `KARAOKE_MINIO_API_PORT` (9100), `KARAOKE_MINIO_BIND` (0.0.0.0),
 `KARAOKE_MINIO_CONSOLE_PORT` (9101, loopback), `KARAOKE_POSTGRES_PORT`
 (15433, loopback).
+
+Database credentials: Compose hands the API the raw `DB_HOST`, `DB_PORT`,
+`DB_USER`, `DB_PASSWORD` and `DB_NAME` (from `KARAOKE_DB_USER`,
+`KARAOKE_DB_PASSWORD`, `KARAOKE_DB_NAME`); the API builds the connection URL
+with Go's `net/url`, so passwords may contain `@ : / # ? % & =` and the like.
+An explicit `DATABASE_URL` still takes precedence (existing deployments keep
+working; it must then be percent-encoded by whoever writes it). Errors never
+print the password.
+
+Package media: the player gets each video URL from the authenticated
+`GET /v1/packages/{id}/file-url/video/final.mp4` (a ten-minute signed URL)
+and re-resolves it one minute before it expires. A playing video switches to
+the new URL at the same position and keeps playing; a paused video keeps its
+source and position and switches when playback resumes; a media error after
+expiry re-resolves once automatically. Packages longer than ten minutes
+therefore play through without user action.
 
 Endpoints: the API and worker reach MinIO as `http://minio:9000`
 (`S3_ENDPOINT`; worker URLs are signed for it). Browsers load signed URLs from
@@ -142,18 +159,30 @@ key and hash):
 
 ```sh
 C="docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env"
-$C exec -T postgres pg_dump -U karaoke -Fc karaoke > karaoke-$(date +%F).dump
+# role and database names come from the container's own POSTGRES_USER/POSTGRES_DB
+# (KARAOKE_DB_USER/KARAOKE_DB_NAME), expanded inside the container
+$C exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -Fc "$POSTGRES_DB"' > karaoke-$(date +%F).dump
 $C run --rm --no-deps --entrypoint sh -v "$PWD/backup:/backup" minio-init -c \
   'mc alias set local http://minio:9000 "$S3_ACCESS_KEY" "$S3_SECRET_KEY" >/dev/null &&
    mc mirror --overwrite "local/$S3_BUCKET" /backup/bucket'
 ```
 
-Restore into an empty stack: start `postgres` and `minio` only, `mc mirror
-/backup/bucket local/$S3_BUCKET`, then `pg_restore -U karaoke -d karaoke
---clean --if-exists` from the dump, then start `api` and `worker`. The
-`model-cache` volume needs no backup (it is re-downloaded). Do not restore a
-database without its objects: published packages are re-verified when
-served and will 404 if their objects are missing.
+Restore into an empty stack: start `postgres` and `minio` only, mirror the
+bucket back (`mc mirror /backup/bucket "local/$S3_BUCKET"` in the same
+`minio-init` container as above), then
+
+```sh
+$C exec -T postgres sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --clean --if-exists' < karaoke-2026-11-26.dump
+```
+
+and start `api` and `worker`. The `model-cache` volume needs no backup (it
+is re-downloaded). Do not restore a database without its objects. What is
+checked when: every package object was fully verified (size, content type,
+SHA-256) once, at publication, before its rows were written; individual file
+requests (`/files/...`, `/file-url/...`) only sign a URL for a
+manifest-listed path, so MinIO serves the object or answers 404/403 itself;
+the ZIP download (`/download`) re-hashes each entry while streaming and
+aborts the archive on a size or SHA-256 mismatch.
 
 ## Model cache
 
@@ -235,11 +264,20 @@ validated with actionlint 1.7.7 but has not run on GitHub from this host.
 
 ### Results
 
-Final images, in this order: `test_recovery_real.py` **3 passed** (45 s),
-`test_real_pipeline.py` **2 passed** (230 s), `npm run test:e2e:real`
-**7 passed, 0 skipped** (2.8 min). A run on the same images just before the
-final CSS-only rebuild, with a new (cold) model cache, gave the same pass
-counts (3, 2, 7/0).
+Final images (code-review remediation, stack started with the
+URL-significant database password `p@ss:w/rd#?%&=+$x "…` passed raw through
+`DB_PASSWORD`; the API connected, migrated and bootstrapped the admin), in
+this order: fixture container smoke plus `test_recovery_real.py` **5 passed**
+(1 + 4, 39 s), `test_real_pipeline.py` **2 passed** (233 s),
+`npm run test:e2e:real` **7 passed, 0 skipped** (2.3 min). Earlier runs on
+the previous images gave the same counts (recovery 3 before the cleanup test
+was added; 2; 7/0).
+
+Fixture container fallback: `test_generate_fixtures.py` (slow smoke) ran espeak-ng
+in the worker image from a private (0700) temp directory with no mount and
+got a valid WAV; regenerating with `--container` gave a bit-identical
+`ru-audio.wav`. A recovery stack whose API cannot start leaves no scratch
+database or proxy behind (`test_failed_startup_cleans_up_database_and_proxy`).
 
 Real worker recovery: worker A ran the real ingest (FFmpeg), uploaded
 `working.wav` and `stage.json` to MinIO and died before completing (job
@@ -261,10 +299,11 @@ in seconds:
 
 | Fixture | Run | ingest | separate | lyrics (tiny) | score | pipeline total | preview (0–5 s) | package render + publish |
 |---|---|---|---|---|---|---|---|---|
-| `ru-audio.wav` (7.0 s) | final, warm cache | 3.9 | 11.5 | 15.9 | 25.8 | 57.5 | 4.1 | 8.6 |
-| `en-video.mp4` (9.0 s) | final, warm cache | 1.9 | 15.1 | 2.7 | 25.1 | 45.5 | 3.7 | 8.2 |
-| `ru-audio.wav` (7.0 s) | previous, cold cache (downloads htdemucs + Whisper tiny) | 7.2 | 29.9 | 12.6 | 26.7 | 78.5 | 4.2 | 11.1 |
-| `en-video.mp4` (9.0 s) | previous | 2.4 | 14.0 | 1.3 | 20.1 | 39.4 | 2.7 | 7.5 |
+| `ru-audio.wav` (7.0 s) | final (worker fast suite running in parallel) | 3.5 | 25.3 | 13.3 | 23.2 | 66.5 | 3.6 | 8.0 |
+| `en-video.mp4` (9.0 s) | final | 3.9 | 15.9 | 1.6 | 19.4 | 42.9 | 3.7 | 5.8 |
+| `ru-audio.wav` (7.0 s) | previous images, warm cache | 3.9 | 11.5 | 15.9 | 25.8 | 57.5 | 4.1 | 8.6 |
+| `en-video.mp4` (9.0 s) | previous images, warm cache | 1.9 | 15.1 | 2.7 | 25.1 | 45.5 | 3.7 | 8.2 |
+| `ru-audio.wav` (7.0 s) | cold cache (downloads htdemucs + Whisper tiny) | 7.2 | 29.9 | 12.6 | 26.7 | 78.5 | 4.2 | 11.1 |
 
 Earlier warm runs on the same host took 30–36 s per pipeline (ingest
 1.5–3.0, separate 9.5–11.0, lyrics 0.9–2.4, score 16.9–18.8, package
@@ -279,10 +318,10 @@ published version 1 packages whose manifests validate, whose nine files
 match their sizes and SHA-256 through the signed redirects, whose media last
 the package duration (±100 ms) and whose `final.mp4` has exactly one H.264
 and one AAC stream. The final audio correlates 0.9996 / 0.9997 with
-`accompaniment.flac` and −0.069 / −0.054 with the source audio (synthesized
+`accompaniment.flac` and −0.078 / −0.078 with the source audio (synthesized
 only). The audio source got the 1280×720 visualizer, the video source kept
-its 640×360 picture. Basic Pitch found 32 / 50 notes in the audible pitched
-tracks (Bass 16/32, Other 16/18; vocal reference 14/23; drum onsets 21/43).
+its 640×360 picture. Basic Pitch found 29 / 45 notes in the audible pitched
+tracks (Bass 15/27, Other 14/18; vocal reference 13/20; drum onsets 18/43).
 English was recognized verbatim with no warnings; Russian robotic speech was
 recognized wrongly by `tiny` with low confidences and the visible warning
 `low_confidence` (allowed, shown to the operator, editable, never
@@ -293,25 +332,24 @@ identical-content child (control), a child with only the added note (C5 at
 0 ms on the "Other" track) and a child with the note plus GM program 41
 (Violin) were rendered with the same SoundFont and 0–5 s range and decoded
 to PCM. Relative difference ‖a−b‖/max(‖a‖,‖b‖), ru / en: control 0.0000 /
-0.0000 (bit-identical render), note only vs draft 0.174 / 0.154, program vs
-note only 1.033 / 0.993, edited vs draft 1.022 / 0.984 (asserted: control
-< 0.02, note and program > 0.1, edited > 0.2; the previous run measured
-0.149 / 0.162, 1.005 / 1.037 and 0.997 / 1.029). The published `score.mid`
+0.0000 (bit-identical render), note only vs draft 0.188 / 0.142, program vs
+note only 1.080 / 0.970, edited vs draft 1.071 / 0.962 (asserted: control
+< 0.02, note and program > 0.1, edited > 0.2; earlier runs measured note
+0.149–0.174, program 0.993–1.037, edited 0.984–1.029). The published `score.mid`
 has `program_change 40` and a note-on of pitch 72 at tick 0 on the "Other"
 track.
 
 Browser: Chromium signed in through the login page, uploaded each fixture
 through the UI, waited for `needs_editing` (the editor link appears without
-a reload), read the stage table (ru: 0:03 / 0:13 / 0:01 / 0:24 with the
-warnings «Zero-length words were merged…; 1 lyric line(s) have confidence
-below 0.5»; en: 0:02 / 0:11 / 0:01 / 0:21, no warnings), added a note on the
+a reload), read the stage table (ru: 0:01 / 0:10 / 0:01 / 0:18 with its
+low-confidence warnings; en: 0:02 / 0:11 / 0:01 / 0:23, no warnings), added a note on the
 "Other" track and set its pitch to 74, changed that track to GM program 41,
-moved the end of word 1 of line 1 (ru «Но,» 1270 → 930 ms; en "We"
+moved the end of word 1 of line 1 (ru «Но,» 1290 → 940 ms; en "We"
 1260 → 940 ms), rendered and played a 0–5 s synth preview of the saved
 revision, switched to the original source, published with FluidR3_GM after
 the explicit review checkbox, verified every manifest file (302 to a
 MinIO-signed URL on another origin, size and SHA-256) and the FFprobe
-streams/duration of `final.mp4`, and played the package (1.1 min per test).
+streams/duration of `final.mp4`, and played the package (49 s and 60 s per test).
 Firefox and WebKit then each played both packages: the `<video>` element got
 only the signed MinIO URL (resolved through
 `GET /v1/packages/{id}/file-url/video/final.mp4`, never the
@@ -339,7 +377,7 @@ packages stay private.
 | Jobs fail or flap although the worker looks idle | Another worker process (for example a forgotten `docker run` debug container) is claiming jobs: `docker ps --filter ancestor=karaoke-worker:local`. Exactly one worker per stack. |
 | `model_download_failed` (retryable) | No internet on first use of a model; prefetch into `model-cache` (see above). |
 | Stage stays at the same progress | Long CPU stage; the job's heartbeat keeps it leased. Check `$C logs worker`; a dead worker's job is reclaimed after 15 min. |
-| Package video shows "Не удалось загрузить видео" | The ten-minute signed URL expired or storage is unreachable from the device; "Перезагрузить видео" resolves a fresh one from `GET /v1/packages/{id}/file-url/video/final.mp4` and resumes at the same position. Check `KARAOKE_S3_PUBLIC_ENDPOINT` and CORS. |
+| Package video shows "Не удалось загрузить видео" | Storage is unreachable from the device or the URL could not be refreshed (expired URLs are refreshed automatically); "Перезагрузить видео" resolves a fresh one from `GET /v1/packages/{id}/file-url/video/final.mp4` and resumes at the same position. Check `KARAOKE_S3_PUBLIC_ENDPOINT` and CORS. |
 | `409 duplicate_soundfont` | The same SoundFont is already imported (`existing_id` in the answer). |
 | API exits at start: `object storage unavailable` | MinIO not healthy or wrong credentials; `minio-init` must have exited 0. |
 | Race detector | `go test -race` needs a C toolchain (cgo); it was not available on the Windows development host and has not been run there. |

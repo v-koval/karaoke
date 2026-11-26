@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { FakeApi, PACKAGE, PRODUCTION, SIGNED_VIDEO_URL, SOUNDFONT } from './support/fakeApi'
+import { FakeApi, PACKAGE, PRODUCTION, SOUNDFONT } from './support/fakeApi'
 
 function watchErrors(page: Page) {
   const errors: string[] = []
@@ -65,7 +65,7 @@ test('edit a note and a cue, review and publish, then play the package in sync',
   const video = page.locator('video')
   await expect(video).toHaveCount(1)
   // Only the signed storage URL reaches the media element (no cookie needed).
-  await expect(video).toHaveAttribute('src', SIGNED_VIDEO_URL)
+  await expect(video).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/storage\/final\.mp4\?X-Amz-Signature=e2e&exp=\d+&n=1$/)
   await expect(page.getByRole('region', { name: 'Субтитры' })).toContainText('Раз')
 
   // Playback advances the media clock and the highlight follows it.
@@ -109,6 +109,55 @@ test('edit a note and a cue, review and publish, then play the package in sync',
 
   expect(api.requests.filter((u) => u.includes('/source-url'))).toEqual([])
   expect(api.unexpected).toEqual([])
+  expect(errors).toEqual([])
+})
+
+test('an expiring signed video URL is re-resolved in time, keeping position and play/pause state', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
+  const api = new FakeApi()
+  api.signedTtlMs = 8_000 // the storage stand-in answers 403 after this
+  await api.install(page)
+  const errors = watchErrors(page)
+  await api.publishInitial()
+  await page.goto(`/packages/${PACKAGE}`)
+  const video = page.locator('video')
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThanOrEqual(1)
+  const src = () => video.evaluate((v: HTMLVideoElement) => v.currentSrc || v.src)
+
+  // Playing through a refresh (half speed, so the five-second fixture lasts
+  // past the first refresh at about five seconds).
+  await video.evaluate((v: HTMLVideoElement) => {
+    v.defaultPlaybackRate = 0.5
+    v.playbackRate = 0.5
+  })
+  await page.getByRole('button', { name: 'Воспроизвести' }).click()
+  const first = await src()
+  await expect.poll(src, { timeout: 15_000, message: 'refreshed before expiry' }).not.toBe(first)
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => !v.paused && v.readyState >= 2), { timeout: 10_000 }).toBe(true)
+  const t1 = await video.evaluate((v: HTMLVideoElement) => v.currentTime)
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.currentTime), { message: 'still playing' }).not.toBe(t1)
+
+  // Paused through the next refresh: the video is not reloaded, it stays
+  // paused at the same position, and resuming continues on the new URL.
+  await page.getByRole('button', { name: 'Пауза' }).click()
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.paused)).toBe(true)
+  const pausedAt = await video.evaluate((v: HTMLVideoElement) => v.currentTime)
+  const pausedSrc = await src()
+  const issued = api.signedUrls.length
+  await expect.poll(() => api.signedUrls.length, { timeout: 15_000, message: 'refreshed while paused' }).toBeGreaterThan(issued)
+  expect(await src()).toBe(pausedSrc)
+  expect(await video.evaluate((v: HTMLVideoElement) => v.paused)).toBe(true)
+  expect(await video.evaluate((v: HTMLVideoElement) => v.currentTime)).toBeCloseTo(pausedAt, 1)
+  // Let the URL the paused element still holds expire (the storage stand-in then answers 403).
+  const heldExpiry = Number(new URL(pausedSrc).searchParams.get('exp'))
+  await page.waitForTimeout(Math.max(0, heldExpiry - Date.now()) + 500)
+  await page.getByRole('button', { name: 'Воспроизвести' }).click()
+  await expect.poll(src, { timeout: 10_000 }).toBe(api.signedUrls[api.signedUrls.length - 1])
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement, from: number) => !v.paused && v.currentTime > from + 0.3, pausedAt), {
+    timeout: 10_000, message: 'playback continues from the paused position on the new URL',
+  }).toBe(true)
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  expect(api.signedUrls.length).toBeGreaterThanOrEqual(3)
   expect(errors).toEqual([])
 })
 

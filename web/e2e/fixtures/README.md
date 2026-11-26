@@ -30,9 +30,15 @@ depends on the x264/AAC encoder build.
 docker build -f deploy/worker.Dockerfile -t karaoke-worker:local .
 python scripts/generate_fixtures.py                # writes web/e2e/fixtures/{ru-audio.wav,en-video.mp4}
 python scripts/generate_fixtures.py --espeak /usr/bin/espeak-ng   # or a locally installed espeak-ng
+python scripts/generate_fixtures.py --container                   # force the container even if espeak-ng is installed
 ```
 
-Options: `--out DIR`, `--espeak PATH`, `--espeak-image IMAGE` (default
+The container fallback mounts nothing: the text goes to `docker run -i` on
+stdin and the WAV comes back on stdout (written first to the container's own
+`/tmp`), so it works for the image's non-root user and for private (0700)
+host temp directories on Linux.
+
+Options: `--out DIR`, `--espeak PATH`, `--container`, `--espeak-image IMAGE` (default
 `karaoke-worker:local`, env `KARAOKE_ESPEAK_IMAGE`), `--ffmpeg PATH` (env
 `FFMPEG`; needs libx264 and AAC). The script prints each file's language,
 text, duration and size.

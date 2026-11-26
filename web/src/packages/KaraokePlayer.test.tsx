@@ -335,6 +335,140 @@ describe('KaraokePlayer', () => {
   })
 })
 
+describe('signed video URL expiry', () => {
+  // The signed storage URL lives ten minutes while a package may run twenty:
+  // the player re-resolves it before it expires (and once after an expiry
+  // error), keeping the position and the play/pause state.
+  const T0 = new Date('2026-11-26T10:00:00Z').getTime()
+  const OLD = 'http://storage.example/final.mp4?X-Amz-Signature=old'
+  const NEW = 'http://storage.example/final.mp4?X-Amz-Signature=new'
+  const at10min = (url: string, from = T0) => ({ status: 200, body: { url, expires_at: new Date(from + 10 * 60_000).toISOString() } })
+  const urlCalls = (m: ReturnType<typeof stubFetch>) => callsTo(m, 'GET', `/v1/packages/${PKG}/file-url/video/final.mp4`).length
+
+  beforeEach(() => vi.setSystemTime(T0))
+
+  it('refreshes before expiry while playing and resumes playback at the same position on the new URL', async () => {
+    const { fetchMock } = await open({ [VIDEO_URL]: [at10min(OLD), at10min(NEW, T0 + 9 * 60_000)] })
+    expect(video().getAttribute('src')).toBe(OLD)
+    await act(async () => {
+      await video().play()
+    })
+    at(512.25)
+    await settle(9 * 60_000 - 1000) // not yet: the refresh is due one minute before expiry
+    expect(urlCalls(fetchMock)).toBe(1)
+    await settle(1000)
+    expect(urlCalls(fetchMock)).toBe(2)
+    // Later (range) requests go to the new URL; the old one is no longer used.
+    expect(video().getAttribute('src')).toBe(NEW)
+    const play = vi.mocked(HTMLMediaElement.prototype.play)
+    play.mockClear()
+    act(() => {
+      video().currentTime = 0
+      video().dispatchEvent(new Event('loadedmetadata'))
+    })
+    expect(video().currentTime).toBeCloseTo(512.25)
+    expect(play).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('alert')).toBeNull()
+    // The next refresh is scheduled from the new expiry, exactly once.
+    await settle(9 * 60_000)
+    expect(urlCalls(fetchMock)).toBe(3)
+  })
+
+  it('refreshes a paused video without reloading it and resumes on the new URL at the same position', async () => {
+    const { fetchMock } = await open({ [VIDEO_URL]: [at10min(OLD), at10min(NEW, T0 + 9 * 60_000)] })
+    at(42)
+    const load = vi.mocked(HTMLMediaElement.prototype.load)
+    load.mockClear()
+    await settle(9 * 60_000)
+    expect(urlCalls(fetchMock)).toBe(2)
+    // Paused: nothing is reloaded or played, the position stays.
+    expect(video().getAttribute('src')).toBe(OLD)
+    expect(load).not.toHaveBeenCalled()
+    expect(video().paused).toBe(true)
+    expect(video().currentTime).toBeCloseTo(42)
+    // Resuming switches to the refreshed URL and continues from 42 s.
+    act(() => {
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    })
+    expect(video().getAttribute('src')).toBe(NEW)
+    const play = vi.mocked(HTMLMediaElement.prototype.play)
+    play.mockClear()
+    act(() => {
+      video().currentTime = 0
+      video().dispatchEvent(new Event('loadedmetadata'))
+    })
+    expect(video().currentTime).toBeCloseTo(42)
+    expect(play).toHaveBeenCalledTimes(1)
+    // The refreshed URL is not swapped again on the next play.
+    act(() => {
+      video().dispatchEvent(new Event('play'))
+    })
+    expect(video().getAttribute('src')).toBe(NEW)
+  })
+
+  it('cancels the scheduled refresh on unmount', async () => {
+    const { fetchMock, unmount } = await open({ [VIDEO_URL]: at10min(OLD) })
+    unmount()
+    await settle(20 * 60_000)
+    expect(urlCalls(fetchMock)).toBe(1)
+  })
+
+  it('keeps a single refresh schedule across a manual reload', async () => {
+    const { fetchMock } = await open({ [VIDEO_URL]: [at10min(OLD), at10min(NEW), at10min(NEW), at10min(NEW)] })
+    act(() => {
+      video().dispatchEvent(new Event('error')) // not expired: shown to the user
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить видео')
+    fireEvent.click(screen.getByRole('button', { name: 'Перезагрузить видео' }))
+    await settle()
+    expect(urlCalls(fetchMock)).toBe(2)
+    await settle(8 * 60_000)
+    expect(urlCalls(fetchMock)).toBe(2)
+    // The first URL's timer was cancelled: exactly one refresh at the reloaded URL's expiry - 60 s.
+    await settle(60_000 + 1000)
+    expect(urlCalls(fetchMock)).toBe(3)
+  })
+
+  it('shows a recoverable error when the refresh fails and retries on request', async () => {
+    const { fetchMock } = await open({
+      [VIDEO_URL]: [at10min(OLD), { status: 503, body: { code: 'unavailable', message: 'x' } }, at10min(NEW, T0 + 9 * 60_000)],
+    })
+    at(7)
+    await settle(9 * 60_000)
+    expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить видео')
+    expect(video().getAttribute('src')).toBe(OLD)
+    fireEvent.click(screen.getByRole('button', { name: 'Перезагрузить видео' }))
+    await settle()
+    expect(urlCalls(fetchMock)).toBe(3)
+    expect(video().getAttribute('src')).toBe(NEW)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('re-resolves once on a media error after expiry instead of failing', async () => {
+    const { fetchMock } = await open({ [VIDEO_URL]: [{ status: 200, body: { url: OLD, expires_at: new Date(T0 + 30_000).toISOString() } }, at10min(NEW, T0 + 40_000)] })
+    at(20)
+    vi.setSystemTime(T0 + 40_000) // e.g. the tab slept through the refresh; the old URL is expired
+    act(() => {
+      video().dispatchEvent(new Event('error'))
+    })
+    await settle()
+    expect(urlCalls(fetchMock)).toBe(2)
+    expect(video().getAttribute('src')).toBe(NEW)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('expires the session when a refresh answers 401', async () => {
+    const expire = vi.fn()
+    const auth = await import('../auth/AuthProvider')
+    const spy = vi.spyOn(auth, 'useOptionalAuth').mockReturnValue({ expire } as unknown as ReturnType<typeof auth.useOptionalAuth>)
+    await open({ [VIDEO_URL]: [at10min(OLD), { status: 401, body: { code: 'unauthenticated', message: 'x' } }] })
+    expect(expire).not.toHaveBeenCalled()
+    await settle(9 * 60_000)
+    expect(expire).toHaveBeenCalled()
+    spy.mockRestore()
+  })
+})
+
 describe('package player page', () => {
   const PACKAGE = {
     id: PKG, production_id: PRODUCTION, revision_id: REV, version: 2, render_config_hash: 'h'.repeat(64),

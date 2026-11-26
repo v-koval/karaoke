@@ -16,10 +16,15 @@ export function ProductionPage() {
   const expire = auth?.expire
   const [production, setProduction] = useState<Production | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The newest status reported by progress polling. It is kept apart from the
+  // initially loaded production, whose (possibly slower) response must never
+  // overwrite a newer, terminal status.
+  const [liveStatus, setLiveStatus] = useState<string | null>(null)
 
   useEffect(() => {
     const ctrl = new AbortController()
     setProduction(null)
+    setLiveStatus(null)
     setError(null)
     getProduction(id, ctrl.signal)
       .then(setProduction)
@@ -46,9 +51,9 @@ export function ProductionPage() {
             {production.artist || 'Исполнитель не указан'} · {LANGUAGE_LABELS[production.language] ?? production.language} ·
             создано {formatDateTime(production.created_at)}
           </p>
-          {EDITABLE.has(production.status) && (
+          {EDITABLE.has(liveStatus ?? production.status) && (
             <p className="card notice" role="note">
-              {production.status === 'needs_editing' ? 'Черновик готов к редактированию. ' : ''}
+              {(liveStatus ?? production.status) === 'needs_editing' ? 'Черновик готов к редактированию. ' : ''}
               <Link to={`/productions/${encodeURIComponent(production.id)}/editor`}>Открыть редактор</Link>
             </p>
           )}
@@ -57,7 +62,7 @@ export function ProductionPage() {
       {!error && (
         <JobProgress
           productionId={id}
-          onStatus={(status) => setProduction((p) => (p && p.status !== status ? { ...p, status: status as Production['status'] } : p))}
+          onStatus={setLiveStatus}
         />
       )}
     </div>

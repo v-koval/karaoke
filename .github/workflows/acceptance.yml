@@ -74,8 +74,8 @@ jobs:
           sha256sum "$RUNNER_TEMP/sf/FluidR3_GM.sf2"
       - name: Build the production images
         run: $COMPOSE build
-      - name: Regenerate both fixtures (espeak-ng from the worker image, FFmpeg mix)
-        run: python3 scripts/generate_fixtures.py --espeak-image karaoke-worker:local
+      - name: Regenerate both fixtures (espeak-ng container fallback as the non-root runner user, FFmpeg mix)
+        run: python3 scripts/generate_fixtures.py --container --espeak-image karaoke-worker:local
       - name: Start the isolated stack
         run: |
           $COMPOSE up -d
@@ -83,6 +83,10 @@ jobs:
           $COMPOSE ps; $COMPOSE logs --no-color; exit 1
       - name: Worker dependencies for the test drivers
         run: uv sync --locked --project worker --extra dev
+      - name: Fixture container fallback smoke (private temp dir, no host mount)
+        env:
+          KARAOKE_ESPEAK_IMAGE: karaoke-worker:local
+        run: uv run --locked --directory worker pytest tests/test_generate_fixtures.py -q
       - name: Real worker recovery (restart reuse, storage faults, invalid media)
         env:
           KARAOKE_RECOVERY_DATABASE_URL: postgres://karaoke:${{ env.ACCEPT_DB }}@127.0.0.1:15534/karaoke

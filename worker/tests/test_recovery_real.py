@@ -127,7 +127,8 @@ class FaultProxy:
 
         self.server = Server(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
 
     def fail(self, match, status: int, times: int) -> dict:
         rule = {"match": match, "status": status, "remaining": times, "hits": 0}
@@ -140,17 +141,36 @@ class FaultProxy:
 
     def close(self):
         self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(10)
 
 
 class Stack:
+    """The API on a scratch database behind the fault proxy. Construction is
+    exception-safe: whatever was created before a failure is cleaned up."""
+
     def __init__(self, tmp: Path):
         import psycopg
 
         self.psycopg = psycopg
+        self.db_name = self.proxy = self.log = self.process = None
+        self.tmp = tmp
+        try:
+            self._start(tmp)
+        except BaseException:
+            try:
+                self.close()
+            except Exception as cleanup:  # keep the original error primary
+                print(f"recovery stack cleanup after failed start also failed: {cleanup!r}")
+            raise
+
+    def _start(self, tmp: Path):
+        psycopg = self.psycopg
         suffix = secrets.token_hex(4)
-        self.db_name = f"karaoke_recovery_{suffix}"
+        name = f"karaoke_recovery_{suffix}"
         with psycopg.connect(DB_URL, autocommit=True) as admin:
-            admin.execute(f"CREATE DATABASE {self.db_name}")
+            admin.execute(f"CREATE DATABASE {name}")
+        self.db_name = name
         parts = urlsplit(DB_URL)
         self.db_url = parts._replace(path=f"/{self.db_name}").geturl()
         self.proxy = FaultProxy(S3_URL)
@@ -198,15 +218,38 @@ class Stack:
         return prod["id"], done["job"]["id"]
 
     def close(self):
-        self.process.terminate()
-        try:
-            self.process.wait(10)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-        self.log.close()
-        self.proxy.close()
-        with self.psycopg.connect(DB_URL, autocommit=True) as admin:
-            admin.execute(f"DROP DATABASE IF EXISTS {self.db_name} WITH (FORCE)")
+        """Stops the API, the proxy and drops the scratch database; every step
+        runs even if an earlier one fails, and failures are reported together."""
+        errors: list[str] = []
+        if self.process is not None:
+            try:
+                self.process.terminate()
+                try:
+                    self.process.wait(10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(10)
+            except Exception as exc:
+                errors.append(f"stop API: {exc!r}")
+            self.process = None
+        if self.log is not None:
+            self.log.close()
+            self.log = None
+        if self.proxy is not None:
+            try:
+                self.proxy.close()
+            except Exception as exc:
+                errors.append(f"stop proxy: {exc!r}")
+            self.proxy = None
+        if self.db_name is not None:
+            try:
+                with self.psycopg.connect(DB_URL, autocommit=True) as admin:
+                    admin.execute(f"DROP DATABASE IF EXISTS {self.db_name} WITH (FORCE)")
+            except Exception as exc:
+                errors.append(f"drop database {self.db_name}: {exc!r}")
+            self.db_name = None
+        if errors:
+            raise RuntimeError("recovery stack cleanup failed: " + "; ".join(errors))
 
 
 @pytest.fixture(scope="module")
@@ -216,8 +259,37 @@ def stack(tmp_path_factory):
     for tool in ("ffmpeg", "ffprobe"):
         assert shutil.which(tool), f"{tool} is required"
     s = Stack(tmp_path_factory.mktemp("recovery"))
-    yield s
-    s.close()
+    try:
+        yield s
+    finally:
+        s.close()
+
+
+def test_failed_startup_cleans_up_database_and_proxy(tmp_path, monkeypatch):
+    """A stack whose API cannot start leaves no scratch database or proxy behind."""
+    if not (DB_URL and S3_URL):
+        pytest.skip("KARAOKE_RECOVERY_DATABASE_URL and KARAOKE_RECOVERY_S3_ENDPOINT not set")
+    import psycopg
+
+    monkeypatch.setenv("KARAOKE_RECOVERY_API_BIN", str(tmp_path / "missing-api-binary"))
+    created: list[Stack] = []
+    real_start = Stack._start
+
+    def tracking_start(self, tmp):
+        created.append(self)
+        return real_start(self, tmp)
+
+    monkeypatch.setattr(Stack, "_start", tracking_start)
+    query = "SELECT datname FROM pg_database WHERE datname LIKE 'karaoke_recovery_%'"
+    with psycopg.connect(DB_URL, autocommit=True) as admin:
+        before = {r[0] for r in admin.execute(query).fetchall()}
+    with pytest.raises(OSError):
+        Stack(tmp_path)
+    (stack,) = created
+    assert stack.db_name is None and stack.proxy is None and stack.process is None
+    with psycopg.connect(DB_URL, autocommit=True) as admin:
+        after = {r[0] for r in admin.execute(query).fetchall()}
+    assert after <= before, after - before
 
 
 def tone_wav(seconds: float = 2.0, rate: int = 44100) -> bytes:

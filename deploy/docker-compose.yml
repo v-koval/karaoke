@@ -11,8 +11,6 @@
 # Images are pinned by digest (docker buildx imagetools inspect, 2026-11-26).
 name: karaoke
 
-x-db-url: &db-url postgres://${KARAOKE_DB_USER:-karaoke}:${KARAOKE_DB_PASSWORD:-karaoke}@postgres:5432/${KARAOKE_DB_NAME:-karaoke}?sslmode=disable
-
 services:
   postgres:
     image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
@@ -76,7 +74,14 @@ services:
       postgres: {condition: service_healthy}
       minio-init: {condition: service_completed_successfully}
     environment:
-      DATABASE_URL: *db-url
+      # Raw credentials; the API builds the DSN with net/url, so passwords may
+      # contain URL-significant characters (@ : / # ? % ...). In an env file
+      # quote such values with single quotes so Compose does not interpolate $.
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${KARAOKE_DB_USER:-karaoke}
+      DB_PASSWORD: ${KARAOKE_DB_PASSWORD:-karaoke}
+      DB_NAME: ${KARAOKE_DB_NAME:-karaoke}
       # Server-side traffic and worker URLs use the internal endpoint; browser
       # URLs (uploads, previews, package media) are signed for the public one.
       S3_ENDPOINT: http://minio:9000

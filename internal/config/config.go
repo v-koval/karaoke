@@ -3,6 +3,8 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -78,6 +80,37 @@ func positiveInt(name string, def int64) (int64, error) {
 	return n, nil
 }
 
+// databaseURL is DATABASE_URL when set; otherwise it is built from DB_HOST,
+// DB_PORT (5432), DB_USER, DB_PASSWORD, DB_NAME and DB_SSLMODE (disable) with
+// net/url, so credentials containing URL-significant characters (@ : / # ? %
+// and so on) are percent-encoded and PostgreSQL receives them unchanged.
+func databaseURL() (string, error) {
+	if v := os.Getenv("DATABASE_URL"); v != "" {
+		return v, nil
+	}
+	host, user, name := os.Getenv("DB_HOST"), os.Getenv("DB_USER"), os.Getenv("DB_NAME")
+	if host == "" && user == "" && name == "" {
+		return "", fmt.Errorf("DATABASE_URL is required (or DB_HOST, DB_USER, DB_PASSWORD and DB_NAME)")
+	}
+	for _, f := range []struct{ name, value string }{{"DB_HOST", host}, {"DB_USER", user}, {"DB_NAME", name}} {
+		if f.value == "" {
+			return "", fmt.Errorf("%s is required when DATABASE_URL is not set", f.name)
+		}
+	}
+	port := withDefault("DB_PORT", "5432")
+	if n, err := strconv.Atoi(port); err != nil || n < 1 || n > 65535 {
+		return "", fmt.Errorf("DB_PORT must be a TCP port number")
+	}
+	u := url.URL{Scheme: "postgres", Host: net.JoinHostPort(host, port), Path: "/" + name}
+	if pw, ok := os.LookupEnv("DB_PASSWORD"); ok && pw != "" {
+		u.User = url.UserPassword(user, pw)
+	} else {
+		u.User = url.User(user)
+	}
+	u.RawQuery = url.Values{"sslmode": {withDefault("DB_SSLMODE", "disable")}}.Encode()
+	return u.String(), nil
+}
+
 // Load reads and validates configuration. Errors never include secret values.
 func Load() (Config, error) {
 	var c Config
@@ -86,7 +119,6 @@ func Load() (Config, error) {
 		dst  *string
 		name string
 	}{
-		{&c.DatabaseURL, "DATABASE_URL"},
 		{&c.WorkerToken, "WORKER_TOKEN"},
 		{&c.S3Endpoint, "S3_ENDPOINT"},
 		{&c.S3Region, "S3_REGION"},
@@ -97,6 +129,9 @@ func Load() (Config, error) {
 		if *f.dst, err = required(f.name); err != nil {
 			return Config{}, err
 		}
+	}
+	if c.DatabaseURL, err = databaseURL(); err != nil {
+		return Config{}, err
 	}
 	if len(c.WorkerToken) < 32 {
 		return Config{}, fmt.Errorf("WORKER_TOKEN must be at least 32 characters")

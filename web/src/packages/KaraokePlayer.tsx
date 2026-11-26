@@ -96,6 +96,19 @@ function fullscreenSupported(): boolean {
  * video.currentTime is the only clock: it is read on animation frames while
  * playing and on seek/time/pause events, never advanced by a timer.
  */
+/** A media error this close to (or after) the URL expiry triggers one automatic re-resolve. */
+const EXPIRY_MARGIN_MS = 5_000
+
+/**
+ * When to re-resolve a signed URL that is valid for `remainingMs`: one minute
+ * before expiry for normal ten-minute URLs, halfway for short ones, never
+ * sooner than five seconds (no tight loop on a skewed clock).
+ */
+export function refreshDelay(remainingMs: number): number {
+  if (remainingMs > 120_000) return remainingMs - 60_000
+  return Math.max(5_000, remainingMs / 2)
+}
+
 export function KaraokePlayer({ packageId }: { packageId: string }) {
   const ids = useId()
   const auth = useOptionalAuth()
@@ -118,19 +131,63 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
   const [canFullscreen] = useState(fullscreenSupported)
 
   // The video element only ever gets a short-lived signed storage URL,
-  // resolved through the authenticated JSON route (and re-resolved on reload).
+  // resolved through the authenticated JSON route. It is re-resolved before it
+  // expires (refreshDelay), once after a media error past its expiry, and on
+  // "Перезагрузить видео"; position and play/pause state survive the swap.
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [videoLoad, setVideoLoad] = useState(0)
+  const expiresRef = useRef<number | null>(null)
+  const resumePlayRef = useRef(false)
+  const restoreRef = useRef<number | null>(null)
+  const autoRetriedRef = useRef(false)
+  // A proactive refresh of a paused video only stores the new URL; it is
+  // swapped in when playback resumes (no reload or seek while paused).
+  const pendingUrlRef = useRef<string | null>(null)
+  const proactiveRef = useRef(false)
+  const reloadRef = useRef<(proactive: boolean) => void>(() => {})
+  reloadRef.current = (proactive: boolean) => {
+    proactiveRef.current = proactive
+    setVideoLoad((n) => n + 1)
+  }
+
+  // A different package starts from a clean slate (no carried-over position).
+  useEffect(() => {
+    resumeRef.current = null
+    resumePlayRef.current = false
+    restoreRef.current = null
+    pendingUrlRef.current = null
+    autoRetriedRef.current = false
+    expiresRef.current = null
+    setVideoUrl(null)
+  }, [packageId])
 
   useEffect(() => {
     const ctrl = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    // Whether this load is the scheduled refresh (vs. first load, retry or reload).
+    const proactive = proactiveRef.current
+    proactiveRef.current = false
     getPackageFileSignedUrl(packageId, VIDEO_PATH, ctrl.signal).then(
       (signed) => {
+        if (ctrl.signal.aborted) return
         setMediaError(false)
         const el = videoRef.current
-        // An identical URL (same signing second) would not reload by itself.
-        if (el && el.getAttribute('src') === signed.url) el.load()
-        else setVideoUrl(signed.url)
+        const expires = Date.parse(signed.expires_at)
+        expiresRef.current = Number.isFinite(expires) ? expires : null
+        if (el && el.getAttribute('src') && proactive && el.paused) {
+          pendingUrlRef.current = signed.url
+        } else {
+          pendingUrlRef.current = null
+          if (el && el.getAttribute('src')) {
+            // Swapping the source of a loaded video: resume where it was.
+            if (resumeRef.current === null) resumeRef.current = el.currentTime
+            resumePlayRef.current = resumePlayRef.current || !el.paused
+          }
+          // An identical URL (same signing second) would not reload by itself.
+          if (el && el.getAttribute('src') === signed.url) el.load()
+          else setVideoUrl(signed.url)
+        }
+        if (expiresRef.current !== null) timer = setTimeout(() => reloadRef.current(true), refreshDelay(expiresRef.current - Date.now()))
       },
       (err: unknown) => {
         if (isAbort(err) || ctrl.signal.aborted) return
@@ -138,7 +195,10 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
         setMediaError(true)
       },
     )
-    return () => ctrl.abort()
+    return () => {
+      ctrl.abort()
+      clearTimeout(timer)
+    }
   }, [packageId, videoLoad])
 
   useEffect(() => {
@@ -178,6 +238,15 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
       rafRef.current = requestAnimationFrame(tick)
     }
     const onPlay = () => {
+      const pending = pendingUrlRef.current
+      if (pending !== null) {
+        // Resume on the URL refreshed while paused, at the same position.
+        pendingUrlRef.current = null
+        resumeRef.current = el.currentTime
+        resumePlayRef.current = true
+        setVideoUrl(pending)
+        return
+      }
       setPlaying(true)
       if (rafRef.current === null) rafRef.current = requestAnimationFrame(tick)
     }
@@ -188,15 +257,55 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
     }
     const onLoaded = () => {
       const resume = resumeRef.current
+      const resumePlay = resumePlayRef.current
       resumeRef.current = null
-      if (resume !== null) el.currentTime = resume
+      resumePlayRef.current = false
+      autoRetriedRef.current = false
+      if (resume !== null) {
+        restoreAttempts = 0
+        el.currentTime = resume
+        // Some engines (WebKit) drop a seek made this early; it is applied
+        // again once the new source can play.
+        restoreRef.current = resume
+      }
       setMediaError(false)
+      sample()
+      if (resumePlay) void el.play()?.catch(() => {})
+    }
+    // Right after a source swap some engines (WebKit) report the restored
+    // position and then land the seek elsewhere; re-apply it (at most three
+    // times) until a settled event confirms it.
+    let restoreAttempts = 0
+    const onSettled = (e: Event) => {
+      const restore = restoreRef.current
+      if (restore === null) return
+      if (Math.abs(el.currentTime - restore) <= 0.25) {
+        if (e.type === 'seeked' || e.type === 'playing') restoreRef.current = null
+        return
+      }
+      if (++restoreAttempts > 3) {
+        restoreRef.current = null
+        return
+      }
+      el.currentTime = restore
       sample()
     }
     const onError = () => {
       if (!el.getAttribute('src')) return
+      const expires = expiresRef.current
+      const wasPlaying = !el.paused
       stopLoop()
       setPlaying(false)
+      if (expires !== null && Date.now() >= expires - EXPIRY_MARGIN_MS && !autoRetriedRef.current) {
+        // The signed URL expired (e.g. the tab slept through the refresh):
+        // re-resolve it once, keeping the position and play state.
+        autoRetriedRef.current = true
+        resumeRef.current = el.currentTime
+        resumePlayRef.current = wasPlaying
+        pendingUrlRef.current = null
+        reloadRef.current(false)
+        return
+      }
       setMediaError(true)
     }
     el.addEventListener('play', onPlay)
@@ -206,6 +315,7 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
     el.addEventListener('seeking', sample)
     el.addEventListener('timeupdate', sample)
     el.addEventListener('loadedmetadata', onLoaded)
+    for (const type of ['canplay', 'seeked', 'playing']) el.addEventListener(type, onSettled)
     el.addEventListener('error', onError)
     return () => {
       stopLoop()
@@ -216,6 +326,7 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
       el.removeEventListener('seeking', sample)
       el.removeEventListener('timeupdate', sample)
       el.removeEventListener('loadedmetadata', onLoaded)
+      for (const type of ['canplay', 'seeked', 'playing']) el.removeEventListener(type, onSettled)
       el.removeEventListener('error', onError)
     }
   }, [sample])
@@ -258,7 +369,7 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
 
   const reloadVideo = () => {
     const el = videoRef.current
-    if (el && el.getAttribute('src')) resumeRef.current = el.currentTime
+    if (el && el.getAttribute('src') && resumeRef.current === null) resumeRef.current = el.currentTime
     setMediaError(false)
     setVideoLoad((n) => n + 1)
   }

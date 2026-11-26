@@ -28,6 +28,13 @@ const server = http.createServer((req, res) => {
     res.end()
     return
   }
+  // Like a presigned URL: refused once its expiry (ms since epoch) has passed.
+  const exp = Number(url.searchParams.get('exp') ?? Infinity)
+  if (url.pathname === '/storage/final.mp4' && Date.now() > exp) {
+    res.writeHead(403, { 'Content-Type': 'application/xml' })
+    res.end('<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>')
+    return
+  }
   if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/storage/final.mp4' && existsSync(VIDEO)) {
     const data = readFileSync(VIDEO)
     const headers = { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' }

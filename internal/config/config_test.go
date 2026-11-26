@@ -3,6 +3,8 @@ package config
 import (
 	"strings"
 	"testing"
+
+	"github.com/jackc/pgx/v5"
 )
 
 func setValidEnv(t *testing.T) {
@@ -24,6 +26,82 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("WEB_DIST", "")
 	t.Setenv("ASR_WHISPER_MODEL", "")
 	t.Setenv("DEMUCS_MODEL", "")
+	for _, k := range []string{"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME", "DB_SSLMODE"} {
+		t.Setenv(k, "")
+	}
+}
+
+// Compose passes the raw database credentials separately; the API builds the
+// DSN with net/url so URL-significant characters reach PostgreSQL unchanged.
+func TestLoadBuildsDatabaseURLFromSeparateVariables(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("DATABASE_URL", "")
+	password := `p@ss:w/rd#?%&=+ $'"x`
+	t.Setenv("DB_HOST", "postgres")
+	t.Setenv("DB_USER", "kara oke@venue")
+	t.Setenv("DB_PASSWORD", password)
+	t.Setenv("DB_NAME", "karaoke/prod")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pc, err := pgx.ParseConfig(cfg.DatabaseURL)
+	if err != nil {
+		t.Fatalf("DSN does not parse: %v", err)
+	}
+	if pc.Host != "postgres" || pc.Port != 5432 || pc.User != "kara oke@venue" || pc.Password != password || pc.Database != "karaoke/prod" {
+		t.Fatalf("parsed %s@%s:%d/%s password ok=%v", pc.User, pc.Host, pc.Port, pc.Database, pc.Password == password)
+	}
+	if !strings.Contains(cfg.DatabaseURL, "sslmode=disable") {
+		t.Fatal("sslmode default")
+	}
+	t.Setenv("DB_PORT", "6543")
+	t.Setenv("DB_SSLMODE", "require")
+	cfg, err = Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pc, err = pgx.ParseConfig(cfg.DatabaseURL); err != nil || pc.Port != 6543 || !strings.Contains(cfg.DatabaseURL, "sslmode=require") {
+		t.Fatalf("port/sslmode %v", err)
+	}
+}
+
+func TestLoadDatabaseConfigurationRules(t *testing.T) {
+	// An explicit DATABASE_URL wins (existing deployments keep working).
+	setValidEnv(t)
+	t.Setenv("DB_HOST", "ignored")
+	t.Setenv("DB_USER", "u")
+	t.Setenv("DB_PASSWORD", "p")
+	t.Setenv("DB_NAME", "d")
+	if cfg, err := Load(); err != nil || cfg.DatabaseURL != "postgres://test" {
+		t.Fatalf("explicit DATABASE_URL %q %v", cfg.DatabaseURL, err)
+	}
+	// Without DATABASE_URL, host, user and name are required; errors never contain the password.
+	for _, missing := range []string{"DB_HOST", "DB_USER", "DB_NAME"} {
+		setValidEnv(t)
+		t.Setenv("DATABASE_URL", "")
+		t.Setenv("DB_HOST", "postgres")
+		t.Setenv("DB_USER", "u")
+		t.Setenv("DB_PASSWORD", "very-secret-password")
+		t.Setenv("DB_NAME", "d")
+		t.Setenv(missing, "")
+		_, err := Load()
+		if err == nil || strings.Contains(err.Error(), "very-secret-password") {
+			t.Fatalf("missing %s: %v", missing, err)
+		}
+	}
+	setValidEnv(t)
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("DB_HOST", "postgres")
+	t.Setenv("DB_USER", "u")
+	t.Setenv("DB_PASSWORD", "very-secret-password")
+	t.Setenv("DB_NAME", "d")
+	for _, bad := range []string{"0", "70000", "abc"} {
+		t.Setenv("DB_PORT", bad)
+		if _, err := Load(); err == nil || strings.Contains(err.Error(), "very-secret-password") {
+			t.Fatalf("DB_PORT %q: %v", bad, err)
+		}
+	}
 }
 
 // The pipeline model defaults are copied into every new ingest job's

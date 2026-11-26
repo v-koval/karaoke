@@ -14,7 +14,8 @@ Usage (Python 3.11+, standard library only):
 
 Tools: ``espeak-ng`` (``--espeak`` or PATH; otherwise it runs inside a
 throwaway container, ``--espeak-image``, default ``karaoke-worker:local``,
-which ships espeak-ng; nothing is installed on the host) and ``ffmpeg`` with
+which ships espeak-ng, or always with ``--container``; nothing is installed or
+mounted: text in on stdin, WAV out on stdout) and ``ffmpeg`` with
 libx264/AAC (``--ffmpeg``, PATH or ``FFMPEG``). The melody is pure Python
 (``wave``/``math``); FFmpeg resamples the speech, delays it by 1 s and mixes
 it into the melody (``amix`` without normalization, ``-bitexact`` 16-bit PCM),
@@ -87,15 +88,27 @@ def write_wav(path: Path, samples: list[float]) -> None:
         w.writeframes(pcm.tobytes())
 
 
+ESPEAK_ARGS = ["-s", "130", "-p", "55", "-a", "180"]
+
+
+def espeak_container_command(image: str, voice: str) -> list[str]:
+    """espeak-ng in a throwaway container with no host mount: the text comes in
+    on stdin and the WAV goes out on stdout (written first to the container's
+    own /tmp, so the RIFF sizes are final). Works for the image's non-root
+    user and for private (0700) host temp directories."""
+    script = 'espeak-ng "$@" --stdin -w /tmp/speech.wav >/dev/null && cat /tmp/speech.wav'
+    return ["docker", "run", "--rm", "-i", "--network", "none", "--entrypoint", "sh", image, "-c", script, "espeak",
+            "-v", voice, *ESPEAK_ARGS]
+
+
 def speak(text: str, voice: str, work: Path, espeak: str | None, image: str) -> Path:
-    (work / "text.txt").write_text(text, encoding="utf-8")
     out = work / f"speech-{voice}.wav"
-    args = ["-v", voice, "-s", "130", "-p", "55", "-a", "180", "-w"]
+    data = text.encode("utf-8")
     if espeak:
-        subprocess.run([espeak, *args, str(out), "-f", str(work / "text.txt")], check=True)
+        subprocess.run([espeak, "-v", voice, *ESPEAK_ARGS, "--stdin", "-w", str(out)], input=data, check=True)
     else:
-        subprocess.run(["docker", "run", "--rm", "--network", "none", "--entrypoint", "espeak-ng", "-v", f"{work.resolve()}:/out",
-                        image, *args, f"/out/{out.name}", "-f", "/out/text.txt"], check=True)
+        done = subprocess.run(espeak_container_command(image, voice), input=data, check=True, capture_output=True)
+        out.write_bytes(done.stdout)
     return out
 
 
@@ -128,10 +141,13 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--out", type=Path, default=root / "web" / "e2e" / "fixtures")
     ap.add_argument("--espeak", default=shutil.which("espeak-ng"), help="espeak-ng binary (default: PATH)")
+    ap.add_argument("--container", action="store_true", help="always run espeak-ng in --espeak-image, even if installed locally")
     ap.add_argument("--espeak-image", default=os.environ.get("KARAOKE_ESPEAK_IMAGE", "karaoke-worker:local"),
                     help="container image with espeak-ng used when no local binary exists")
     ap.add_argument("--ffmpeg", default=os.environ.get("FFMPEG") or shutil.which("ffmpeg") or "ffmpeg")
     args = ap.parse_args(argv)
+    if args.container:
+        args.espeak = None
     args.out.mkdir(parents=True, exist_ok=True)
     report = {}
     with tempfile.TemporaryDirectory(prefix="karaoke-fixtures-", dir=args.out) as tmp:

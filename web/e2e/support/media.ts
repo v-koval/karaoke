@@ -11,7 +11,7 @@ export const FIXTURE_SECONDS = 5
 
 /**
  * Generates a five-second 320x180 H.264 (yuv420p, baseline) + AAC MP4 with
- * FFmpeg: a test pattern and a sine tone, with the moov atom first so the
+ * FFmpeg: a test pattern and a sine tone, a keyframe every second, with the moov atom first so the
  * browser can start playback before the whole file is read. Set FFMPEG to use
  * a specific binary.
  */
@@ -23,7 +23,8 @@ export function ensureVideoFixture(): string {
     '-hide_banner', '-loglevel', 'error', '-y',
     '-f', 'lavfi', '-i', `testsrc2=size=320x180:rate=25:duration=${FIXTURE_SECONDS}`,
     '-f', 'lavfi', '-i', `sine=frequency=440:sample_rate=44100:duration=${FIXTURE_SECONDS}`,
-    '-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p',
+    // A keyframe every second: WebKit on Windows otherwise lands paused seeks on the first frame.
+    '-c:v', 'libx264', '-profile:v', 'baseline', '-pix_fmt', 'yuv420p', '-g', '25', '-keyint_min', '25',
     '-c:a', 'aac', '-b:a', '96k', '-ac', '2',
     '-shortest', '-movflags', '+faststart',
     VIDEO_FIXTURE,

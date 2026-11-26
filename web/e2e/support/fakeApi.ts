@@ -70,6 +70,9 @@ interface Revision {
 
 export class FakeApi {
   readonly requests: string[] = []
+  /** Lifetime of the signed video URLs this fake hands out (the storage stand-in enforces it). */
+  signedTtlMs = 10 * 60_000
+  readonly signedUrls: string[] = []
   readonly unexpected: string[] = []
   readonly renderBodies: unknown[] = []
   readonly children: Array<{ parent: string; body: Record<string, unknown> }> = []
@@ -202,7 +205,10 @@ export class FakeApi {
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}`) return json(200, this.packageBody(true))
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/files/lyrics/words.json`) return json(200, this.published.revision.lyrics)
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/file-url/video/final.mp4`) {
-      return json(200, { url: SIGNED_VIDEO_URL, expires_at: '2026-11-26T10:10:00Z' })
+      const expires = Date.now() + this.signedTtlMs
+      const url = `${SIGNED_VIDEO_URL}&exp=${expires}&n=${this.signedUrls.length + 1}`
+      this.signedUrls.push(url)
+      return json(200, { url, expires_at: new Date(expires).toISOString() })
     }
 
     this.unexpected.push(`${method} ${p}`)

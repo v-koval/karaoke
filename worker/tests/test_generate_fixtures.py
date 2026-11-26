@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import importlib.util
 import math
+import os
 import shutil
+import subprocess
 import wave
 from pathlib import Path
 
@@ -53,3 +55,60 @@ def test_ffmpeg_mix_is_deterministic_and_covers_the_speech(tmp_path):
             assert abs(w.getnframes() / 44100 - seconds) < 0.01
     assert seconds >= 1.0 + 2.3 and seconds == 4.0 + 1.0  # whole 2 s melody bars + 1 s tail
     assert outs[0] == outs[1]
+
+
+def test_container_espeak_needs_no_writable_host_mount(tmp_path, monkeypatch):
+    """The fallback must work for a non-root container user and a private
+    (0700) host temp dir on Linux: text goes in on stdin, WAV comes back on
+    stdout, and nothing on the host is mounted."""
+    g = load()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+
+        class Done:
+            stdout = (tmp_path / "x.wav").read_bytes()
+        return Done()
+
+    sine_wav(tmp_path / "x.wav", 0.5)
+    monkeypatch.setattr(g.subprocess, "run", fake_run)
+    out = g.speak("Привет, мир", "ru", tmp_path, None, "some-image:tag")
+    (cmd, kwargs), = calls
+    assert cmd[:2] == ["docker", "run"] and "--rm" in cmd and "-i" in cmd and cmd[cmd.index("--network") + 1] == "none"
+    assert "-v" not in cmd[:cmd.index("some-image:tag")] and "--volume" not in cmd and "--mount" not in cmd
+    assert kwargs["input"] == "Привет, мир".encode("utf-8") and kwargs["check"] is True and kwargs["capture_output"] is True
+    assert out.read_bytes() == (tmp_path / "x.wav").read_bytes()
+
+
+def test_local_espeak_reads_text_from_stdin(tmp_path, monkeypatch):
+    g = load()
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append((cmd, kwargs))
+        Path(cmd[cmd.index("-w") + 1]).write_bytes((tmp_path / "x.wav").read_bytes())
+
+    sine_wav(tmp_path / "x.wav", 0.5)
+    monkeypatch.setattr(g.subprocess, "run", fake_run)
+    out = g.speak("Hello", "en-us", tmp_path, "/usr/bin/espeak-ng", "unused")
+    (cmd, kwargs), = calls
+    assert cmd[0] == "/usr/bin/espeak-ng" and "--stdin" in cmd and kwargs["input"] == b"Hello"
+    assert out.read_bytes() == (tmp_path / "x.wav").read_bytes()
+
+
+@pytest.mark.slow
+def test_container_espeak_smoke(tmp_path):
+    """Real container run (Linux container engine) of the fallback."""
+    image = os.environ.get("KARAOKE_ESPEAK_IMAGE", "karaoke-worker:local")
+    if not shutil.which("docker"):
+        pytest.skip("docker not on PATH")
+    probe = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+    if probe.returncode != 0:
+        pytest.skip(f"image {image} not built (set KARAOKE_ESPEAK_IMAGE)")
+    g = load()
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    out = g.speak("We sing together.", "en-us", private, None, image)
+    with wave.open(str(out), "rb") as w:
+        assert w.getnchannels() == 1 and w.getsampwidth() == 2 and w.getnframes() / w.getframerate() > 0.5

@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { routes } from '../App'
 import { stubCanvas } from '../editor/testCanvas'
 import { makeRevision, PRODUCTION } from '../editor/testFixtures'
-import { stubFetch } from '../test/fetchRoutes'
+import { json, stubFetch } from '../test/fetchRoutes'
 
 const production = (status: string) => ({
   id: PRODUCTION, title: 'Калинка', artist: 'Народная', language: 'ru', status, created_by: 'u1', source_id: null,
@@ -51,6 +51,29 @@ describe('ProductionPage', () => {
     expect(await screen.findByRole('heading', { name: 'Калинка' })).toBeInTheDocument()
     const link = await screen.findByRole('link', { name: 'Открыть редактор' }, { timeout: 5000 })
     expect(link).toHaveAttribute('href', `/productions/${PRODUCTION}/editor`)
+  })
+
+  it('keeps the newest status when the initial production response arrives after the terminal progress', async () => {
+    let releaseInitial: (r: Response) => void = () => {}
+    const initial = new Promise<Response>((resolve) => (releaseInitial = resolve))
+    let calls = 0
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+      // JobProgress (a child, so its effect runs first) gets needs_editing at
+      // once and stops polling; the page's own request is answered later with
+      // the stale processing snapshot.
+      [`GET /v1/productions/${PRODUCTION}`]: () => {
+        calls += 1
+        return calls === 1 ? json(200, production('needs_editing')) : initial
+      },
+      'GET /v1/jobs': { status: 200, body: { items: [] } },
+    })
+    render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}`] })} />)
+    expect(await screen.findByText('Требуется редактирование')).toBeInTheDocument()
+    releaseInitial(json(200, production('processing')))
+    expect(await screen.findByRole('heading', { name: 'Калинка' })).toBeInTheDocument()
+    expect(await screen.findByRole('link', { name: 'Открыть редактор' })).toHaveAttribute('href', `/productions/${PRODUCTION}/editor`)
+    expect(calls).toBe(2)
   })
 
   it('serves the editor route inside the staff shell', async () => {
