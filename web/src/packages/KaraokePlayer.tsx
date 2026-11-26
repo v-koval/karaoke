@@ -127,7 +127,21 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
   const [fullscreen, setFullscreen] = useState(false)
   const [fsError, setFsError] = useState(false)
   const [mediaError, setMediaError] = useState(false)
+  // What the viewer wants (play or pause), kept apart from the element's
+  // paused flag, which is unreliable while a source is swapped or after a
+  // fatal error. Drives the play button, automatic resumes and recovery.
   const [playing, setPlaying] = useState(false)
+  const wantPlayRef = useRef(false)
+  const setWantPlay = useCallback((want: boolean) => {
+    wantPlayRef.current = want
+    setPlaying(want)
+  }, [])
+  // True from a source change until the new load starts ('loadstart'): pause
+  // events in that window come from the load algorithm, not from the viewer.
+  const swappingRef = useRef(false)
+  // The current source has loaded metadata (it worked); a fatal error on it
+  // is re-resolved once automatically.
+  const loadedRef = useRef(false)
   const [canFullscreen] = useState(fullscreenSupported)
 
   // The video element only ever gets a short-lived signed storage URL,
@@ -137,7 +151,6 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
   const [videoUrl, setVideoUrl] = useState<string | null>(null)
   const [videoLoad, setVideoLoad] = useState(0)
   const expiresRef = useRef<number | null>(null)
-  const resumePlayRef = useRef(false)
   const restoreRef = useRef<number | null>(null)
   const autoRetriedRef = useRef(false)
   // A proactive refresh of a paused video only stores the new URL; it is
@@ -153,8 +166,9 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
   // A different package starts from a clean slate (no carried-over position).
   useEffect(() => {
     resumeRef.current = null
-    resumePlayRef.current = false
     restoreRef.current = null
+    swappingRef.current = false
+    loadedRef.current = false
     pendingUrlRef.current = null
     autoRetriedRef.current = false
     expiresRef.current = null
@@ -179,9 +193,11 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
         } else {
           pendingUrlRef.current = null
           if (el && el.getAttribute('src')) {
-            // Swapping the source of a loaded video: resume where it was.
+            // Swapping the source of a loaded video: resume where it was
+            // (playback resumes only if the viewer still wants it).
             if (resumeRef.current === null) resumeRef.current = el.currentTime
-            resumePlayRef.current = resumePlayRef.current || !el.paused
+            swappingRef.current = true
+            loadedRef.current = false
           }
           // An identical URL (same signing second) would not reload by itself.
           if (el && el.getAttribute('src') === signed.url) el.load()
@@ -238,28 +254,40 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
       rafRef.current = requestAnimationFrame(tick)
     }
     const onPlay = () => {
+      setWantPlay(true)
       const pending = pendingUrlRef.current
       if (pending !== null) {
         // Resume on the URL refreshed while paused, at the same position.
         pendingUrlRef.current = null
         resumeRef.current = el.currentTime
-        resumePlayRef.current = true
+        swappingRef.current = true
+        loadedRef.current = false
         setVideoUrl(pending)
         return
       }
-      setPlaying(true)
       if (rafRef.current === null) rafRef.current = requestAnimationFrame(tick)
     }
-    const onStop = () => {
-      setPlaying(false)
+    const onPause = () => {
       stopLoop()
       sample()
+      // Pauses caused by a source swap (before 'loadstart') or by a fatal
+      // error are not the viewer's choice and keep the intent.
+      if (swappingRef.current || el.error) return
+      setWantPlay(false)
+    }
+    const onEnded = () => {
+      stopLoop()
+      sample()
+      setWantPlay(false)
+    }
+    const onLoadStart = () => {
+      swappingRef.current = false
     }
     const onLoaded = () => {
       const resume = resumeRef.current
-      const resumePlay = resumePlayRef.current
       resumeRef.current = null
-      resumePlayRef.current = false
+      swappingRef.current = false
+      loadedRef.current = true
       autoRetriedRef.current = false
       if (resume !== null) {
         restoreAttempts = 0
@@ -270,7 +298,9 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
       }
       setMediaError(false)
       sample()
-      if (resumePlay) void el.play()?.catch(() => {})
+      // Re-check intent and visibility now: a pause or a hidden tab while the
+      // new source was loading wins over the earlier automatic resume.
+      if (resume !== null && wantPlayRef.current && !document.hidden) void el.play()?.catch(() => {})
     }
     // Right after a source swap some engines (WebKit) report the restored
     // position and then land the seek elsewhere; re-apply it (at most three
@@ -293,24 +323,25 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
     const onError = () => {
       if (!el.getAttribute('src')) return
       const expires = expiresRef.current
-      const wasPlaying = !el.paused
       stopLoop()
-      setPlaying(false)
-      if (expires !== null && Date.now() >= expires - EXPIRY_MARGIN_MS && !autoRetriedRef.current) {
-        // The signed URL expired (e.g. the tab slept through the refresh):
-        // re-resolve it once, keeping the position and play state.
+      const expired = expires !== null && Date.now() >= expires - EXPIRY_MARGIN_MS
+      if ((expired || loadedRef.current) && !autoRetriedRef.current) {
+        // The signed URL expired, was refused (403) or the connection broke on
+        // a source that worked: re-resolve it once, keeping the position. The
+        // viewer's intent (not the error-paused element) decides resuming.
         autoRetriedRef.current = true
         resumeRef.current = el.currentTime
-        resumePlayRef.current = wasPlaying
         pendingUrlRef.current = null
         reloadRef.current(false)
         return
       }
+      setWantPlay(false)
       setMediaError(true)
     }
     el.addEventListener('play', onPlay)
-    el.addEventListener('pause', onStop)
-    el.addEventListener('ended', onStop)
+    el.addEventListener('pause', onPause)
+    el.addEventListener('ended', onEnded)
+    el.addEventListener('loadstart', onLoadStart)
     el.addEventListener('seeked', sample)
     el.addEventListener('seeking', sample)
     el.addEventListener('timeupdate', sample)
@@ -320,8 +351,9 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
     return () => {
       stopLoop()
       el.removeEventListener('play', onPlay)
-      el.removeEventListener('pause', onStop)
-      el.removeEventListener('ended', onStop)
+      el.removeEventListener('pause', onPause)
+      el.removeEventListener('ended', onEnded)
+      el.removeEventListener('loadstart', onLoadStart)
       el.removeEventListener('seeked', sample)
       el.removeEventListener('seeking', sample)
       el.removeEventListener('timeupdate', sample)
@@ -329,20 +361,23 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
       for (const type of ['canplay', 'seeked', 'playing']) el.removeEventListener(type, onSettled)
       el.removeEventListener('error', onError)
     }
-  }, [sample])
+  }, [sample, setWantPlay])
 
-  // Never keep playing in a background tab; pause on unmount.
+  // Never keep playing in a background tab (that also cancels a pending
+  // automatic resume); pause on unmount.
   useEffect(() => {
     const el = videoRef.current
     const onVisibility = () => {
-      if (document.hidden && el && !el.paused) el.pause()
+      if (!document.hidden) return
+      setWantPlay(false)
+      if (el && !el.paused) el.pause()
     }
     document.addEventListener('visibilitychange', onVisibility)
     return () => {
       document.removeEventListener('visibilitychange', onVisibility)
       if (el && !el.paused) el.pause()
     }
-  }, [])
+  }, [setWantPlay])
 
   useEffect(() => {
     const onChange = () => setFullscreen(document.fullscreenElement === playerRef.current && playerRef.current !== null)
@@ -360,11 +395,18 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
     }
   }
 
+  // Acts on intent: during a swap the element may be paused although the
+  // viewer is still "playing", and the button then pauses.
   const togglePlay = () => {
     const el = videoRef.current
     if (!el) return
-    if (el.paused) void el.play()?.catch(() => {})
-    else el.pause()
+    if (wantPlayRef.current) {
+      setWantPlay(false)
+      if (!el.paused) el.pause()
+    } else {
+      setWantPlay(true)
+      void el.play()?.catch(() => {})
+    }
   }
 
   const reloadVideo = () => {

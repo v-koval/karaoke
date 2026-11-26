@@ -73,6 +73,8 @@ export class FakeApi {
   /** Lifetime of the signed video URLs this fake hands out (the storage stand-in enforces it). */
   signedTtlMs = 10 * 60_000
   readonly signedUrls: string[] = []
+  /** Identifies this test's URLs to the storage stand-in's /control endpoint. */
+  readonly storageToken = Math.random().toString(36).slice(2)
   readonly unexpected: string[] = []
   readonly renderBodies: unknown[] = []
   readonly children: Array<{ parent: string; body: Record<string, unknown> }> = []
@@ -206,7 +208,7 @@ export class FakeApi {
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/files/lyrics/words.json`) return json(200, this.published.revision.lyrics)
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/file-url/video/final.mp4`) {
       const expires = Date.now() + this.signedTtlMs
-      const url = `${SIGNED_VIDEO_URL}&exp=${expires}&n=${this.signedUrls.length + 1}`
+      const url = `${SIGNED_VIDEO_URL}&exp=${expires}&n=${this.signedUrls.length + 1}&t=${this.storageToken}`
       this.signedUrls.push(url)
       return json(200, { url, expires_at: new Date(expires).toISOString() })
     }

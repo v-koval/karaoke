@@ -12,12 +12,33 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
-const VIDEO = path.resolve(here, '..', '.output', 'final-5s.mp4')
+// Versioned name: the fixture's encoding (keyframe every second) is part of it.
+const VIDEO = path.resolve(here, '..', '.output', 'final-5s-k1.mp4')
 const PORT = Number(process.env.E2E_STORAGE_PORT ?? 4180)
 const VIDEO_ROUTE = /^\/v1\/packages\/[0-9a-f-]{36}\/files\/video\/final\.mp4$/
 
+// Per-test behaviour keyed by the URL's `t` token (tests run in parallel):
+// `chunk`/`delay` serve ranges in small slow pieces so the browser keeps
+// requesting during playback, `revoke` refuses URLs whose `n` <= the value.
+const controls = new Map()
+
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? '/', `http://127.0.0.1:${PORT}`)
+  if (req.method === 'POST' && url.pathname === '/control') {
+    const token = url.searchParams.get('t') ?? ''
+    const c = controls.get(token) ?? { chunk: 0, delay: 0, revoked: 0 }
+    for (const k of ['chunk', 'delay', 'revoked']) if (url.searchParams.has(k)) c[k] = Number(url.searchParams.get(k))
+    controls.set(token, c)
+    res.writeHead(204)
+    res.end()
+    return
+  }
+  const control = controls.get(url.searchParams.get('t') ?? '')
+  if (url.pathname === '/storage/final.mp4' && control && Number(url.searchParams.get('n') ?? 0) <= control.revoked) {
+    res.writeHead(403, { 'Content-Type': 'application/xml' })
+    res.end('<Error><Code>AccessDenied</Code><Message>Request has been revoked</Message></Error>')
+    return
+  }
   if (req.method === 'GET' && url.pathname === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'text/plain' })
     res.end('ok')
@@ -45,14 +66,19 @@ const server = http.createServer((req, res) => {
       return
     }
     const start = m[1] ? Number(m[1]) : Math.max(0, data.length - Number(m[2]))
-    const end = m[1] && m[2] ? Math.min(Number(m[2]), data.length - 1) : data.length - 1
+    let end = m[1] && m[2] ? Math.min(Number(m[2]), data.length - 1) : data.length - 1
+    if (control && control.chunk > 0) end = Math.min(end, start + control.chunk - 1)
     if (start >= data.length || start > end) {
       res.writeHead(416, { 'Content-Range': `bytes */${data.length}` })
       res.end()
       return
     }
-    res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${data.length}`, 'Content-Length': end - start + 1 })
-    res.end(req.method === 'HEAD' ? undefined : data.subarray(start, end + 1))
+    const send = () => {
+      res.writeHead(206, { ...headers, 'Content-Range': `bytes ${start}-${end}/${data.length}`, 'Content-Length': end - start + 1 })
+      res.end(req.method === 'HEAD' ? undefined : data.subarray(start, end + 1))
+    }
+    if (control && control.delay > 0) setTimeout(send, control.delay)
+    else send()
     return
   }
   res.writeHead(404, { 'Content-Type': 'application/json' })

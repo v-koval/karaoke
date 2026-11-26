@@ -18,7 +18,7 @@ interface Props {
   /** Called on 401; defaults to the AuthProvider's session expiry. */
   onUnauthorized?: () => void
   /** Called with every polled production status (e.g. to offer the editor once processing ends). */
-  onStatus?: (status: string) => void
+  onStatus?: (status: string, updatedAt?: string) => void
 }
 
 type Problem = 'offline' | 'server' | 'forbidden' | 'not_found' | null
@@ -70,7 +70,7 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
         if (stopped) return
         setSnap(next)
         setProblem(null)
-        statusCallback.current?.(next.status)
+        statusCallback.current?.(next.status, next.updatedAt)
         if (isPolling(next)) timer = setTimeout(poll, POLL_INTERVAL_MS)
       } catch (err) {
         if (stopped || isAbort(err)) return

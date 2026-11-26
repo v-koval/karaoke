@@ -233,7 +233,10 @@ class Stack:
                 errors.append(f"stop API: {exc!r}")
             self.process = None
         if self.log is not None:
-            self.log.close()
+            try:
+                self.log.close()
+            except Exception as exc:
+                errors.append(f"close API log: {exc!r}")
             self.log = None
         if self.proxy is not None:
             try:
@@ -421,3 +424,22 @@ def test_invalid_media_fails_once_with_a_structured_nonretryable_error(stack, tm
     assert other.claim(["ingest"]) is None
     other.close()
     assert stack.sql("SELECT attempts FROM jobs WHERE id = %s::uuid", job_id)[0][0] == 1
+
+
+def test_cleanup_continues_after_a_failing_step_and_reports_it():
+    """A failing log close must not skip stopping the proxy; errors are aggregated."""
+    class BrokenLog:
+        def close(self):
+            raise OSError("disk gone")
+
+    class Proxy:
+        closed = False
+
+        def close(self):
+            Proxy.closed = True
+
+    stack = Stack.__new__(Stack)
+    stack.process, stack.log, stack.proxy, stack.db_name = None, BrokenLog(), Proxy(), None
+    with pytest.raises(RuntimeError, match="close API log"):
+        stack.close()
+    assert Proxy.closed and stack.proxy is None and stack.log is None

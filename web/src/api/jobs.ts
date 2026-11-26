@@ -46,6 +46,8 @@ export interface ProgressSnapshot {
   canCancel?: boolean
   /** Every pipeline and render_package job, oldest first (stage history). */
   jobs?: Job[]
+  /** The polled production's updated_at, to order it against other reads. */
+  updatedAt?: string
 }
 
 export const PIPELINE_KINDS = ['ingest', 'separate', 'transcribe_lyrics', 'transcribe_score']
@@ -85,5 +87,8 @@ export async function loadProgress(productionId: string, signal?: AbortSignal): 
     (job.kind === 'render_package' || (production.status === 'failed' && latestPipeline?.id === job.id))
   const finished = production.status === 'needs_editing' || production.status === 'published'
   const progress = job && isActiveJob(job) ? job.progress : finished ? 100 : job?.progress ?? 0
-  return { status: production.status, progress, job, canRetry, canCancel: !!job && isActiveJob(job), jobs: tracked }
+  return {
+    status: production.status, progress, job, canRetry, canCancel: !!job && isActiveJob(job), jobs: tracked,
+    updatedAt: production.updated_at,
+  }
 }

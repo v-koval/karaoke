@@ -42,9 +42,15 @@ Package media: the player gets each video URL from the authenticated
 `GET /v1/packages/{id}/file-url/video/final.mp4` (a ten-minute signed URL)
 and re-resolves it one minute before it expires. A playing video switches to
 the new URL at the same position and keeps playing; a paused video keeps its
-source and position and switches when playback resumes; a media error after
-expiry re-resolves once automatically. Packages longer than ten minutes
-therefore play through without user action.
+source and position and switches when playback resumes. A fatal media error
+on a source that had loaded (an expired, revoked or refused 403 URL, or a
+broken connection) re-resolves the URL once automatically; a second error
+before the new source loads is shown with "Перезагрузить видео". Resuming
+follows the viewer's intent, not the element's paused flag (which engines set
+on fatal errors and source swaps): a pause from the player button or the
+native controls, or hiding the tab, while a new source is loading cancels the
+automatic resume. Packages longer than ten minutes therefore play through
+without user action.
 
 Endpoints: the API and worker reach MinIO as `http://minio:9000`
 (`S3_ENDPOINT`; worker URLs are signed for it). Browsers load signed URLs from
@@ -263,6 +269,18 @@ removes the stack. Fast push/PR CI does not run it. The workflow was
 validated with actionlint 1.7.7 but has not run on GitHub from this host.
 
 ### Results
+
+Latest run (player playback-intent remediation, rebuilt images, new model
+cache, same URL-significant database password): fixture smoke plus
+`test_recovery_real.py` **6 passed** (37 s), `test_real_pipeline.py`
+**2 passed** (232 s; pipelines 63.7 s ru with a cold cache, 39.3 s en;
+package render 9.7 / 7.7 s), `npm run test:e2e:real` **7 passed, 0 skipped**
+(2.3 min, WebKit included). The fake-API browser suite's 403-during-playback
+test passed 45/45 (15 per engine) and, together with the expiry test, 48/48
+(8 per test and engine) at two workers; with six or more parallel workers on
+this host WebKit runs crashed for lack of memory ("Target crashed", Node heap
+out of memory), which is host exhaustion, not a player failure. The details
+below are from the previous full run.
 
 Final images (code-review remediation, stack started with the
 URL-significant database password `p@ss:w/rd#?%&=+$x "…` passed raw through

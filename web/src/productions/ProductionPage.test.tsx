@@ -76,6 +76,26 @@ describe('ProductionPage', () => {
     expect(calls).toBe(2)
   })
 
+  it('a late initial response that is genuinely newer (e.g. failed in another tab) wins over an older progress snapshot', async () => {
+    let releaseInitial: (r: Response) => void = () => {}
+    const initial = new Promise<Response>((resolve) => (releaseInitial = resolve))
+    let calls = 0
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+      [`GET /v1/productions/${PRODUCTION}`]: () => {
+        calls += 1
+        return calls === 1 ? json(200, production('needs_editing')) : initial
+      },
+      'GET /v1/jobs': { status: 200, body: { items: [] } },
+    })
+    render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}`] })} />)
+    expect(await screen.findByText('Требуется редактирование')).toBeInTheDocument()
+    // Reprocessing started elsewhere after that snapshot: newer updated_at.
+    releaseInitial(json(200, { ...production('processing'), updated_at: '2026-11-25T10:05:00Z' }))
+    expect(await screen.findByRole('heading', { name: 'Калинка' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Открыть редактор' })).toBeNull()
+  })
+
   it('serves the editor route inside the staff shell', async () => {
     stubCanvas()
     vi.stubGlobal('matchMedia', undefined)

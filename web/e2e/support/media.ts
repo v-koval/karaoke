@@ -6,7 +6,9 @@ import { fileURLToPath } from 'node:url'
 // Generated media lives in an ignored directory and is never committed.
 const here = path.dirname(fileURLToPath(import.meta.url))
 export const OUTPUT_DIR = path.resolve(here, '..', '.output')
-export const VIDEO_FIXTURE = path.join(OUTPUT_DIR, 'final-5s.mp4')
+// The name is versioned with the encoding settings below (k1: a keyframe every
+// second), so an older ignored file is never reused.
+export const VIDEO_FIXTURE = path.join(OUTPUT_DIR, 'final-5s-k1.mp4')
 export const FIXTURE_SECONDS = 5
 
 /**

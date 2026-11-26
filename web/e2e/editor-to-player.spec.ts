@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { FakeApi, PACKAGE, PRODUCTION, SOUNDFONT } from './support/fakeApi'
+import { FakeApi, PACKAGE, PRODUCTION, SIGNED_VIDEO_URL, SOUNDFONT } from './support/fakeApi'
 
 function watchErrors(page: Page) {
   const errors: string[] = []
@@ -65,7 +65,7 @@ test('edit a note and a cue, review and publish, then play the package in sync',
   const video = page.locator('video')
   await expect(video).toHaveCount(1)
   // Only the signed storage URL reaches the media element (no cookie needed).
-  await expect(video).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/storage\/final\.mp4\?X-Amz-Signature=e2e&exp=\d+&n=1$/)
+  await expect(video).toHaveAttribute('src', /^http:\/\/127\.0\.0\.1:\d+\/storage\/final\.mp4\?X-Amz-Signature=e2e&exp=\d+&n=1&t=\w+$/)
   await expect(page.getByRole('region', { name: 'Субтитры' })).toContainText('Раз')
 
   // Playback advances the media clock and the highlight follows it.
@@ -159,6 +159,40 @@ test('an expiring signed video URL is re-resolved in time, keeping position and 
   await expect(page.getByRole('alert')).toHaveCount(0)
   expect(api.signedUrls.length).toBeGreaterThanOrEqual(3)
   expect(errors).toEqual([])
+})
+
+test('a signed URL refused (403) during active playback is recovered on a fresh URL and playback continues', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
+  const api = new FakeApi() // ten-minute URLs: no proactive refresh happens in this test
+  await api.install(page)
+  const errors = watchErrors(page)
+  await api.publishInitial()
+  // Serve the video in small, slow ranges so the browser keeps requesting while playing.
+  const control = (query: string) => fetch(`${new URL(SIGNED_VIDEO_URL).origin}/control?t=${api.storageToken}&${query}`, { method: 'POST' })
+  await control('chunk=8192&delay=300')
+  await page.goto(`/packages/${PACKAGE}`)
+  const video = page.locator('video')
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState)).toBeGreaterThanOrEqual(1)
+  const src = () => video.evaluate((v: HTMLVideoElement) => v.currentSrc || v.src)
+  const first = await src()
+  await page.getByRole('button', { name: 'Воспроизвести' }).click()
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => !v.paused && v.currentTime > 0.3), { timeout: 15_000 }).toBe(true)
+  const unbuffered = await video.evaluate((v: HTMLVideoElement) => v.buffered.length === 0 || v.buffered.end(v.buffered.length - 1) < v.duration * 0.6)
+  expect(unbuffered, 'the browser still has to request much more of the video').toBe(true)
+  // The storage stand-in now refuses every URL issued so far (n <= 1): the next range request gets 403.
+  const playingAt = await video.evaluate((v: HTMLVideoElement) => v.currentTime)
+  // Keep the slow small ranges: several more requests are needed, so one of
+  // them is certain to hit the revocation during playback.
+  await control('revoked=1')
+  await expect.poll(() => api.signedUrls.length, { timeout: 20_000, message: 'a fresh signed URL was resolved' }).toBe(2)
+  await expect.poll(src, { timeout: 10_000 }).toBe(api.signedUrls[1])
+  expect(api.signedUrls[1]).not.toBe(first)
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement, from: number) => !v.paused && v.currentTime > from + 0.5, playingAt), {
+    timeout: 15_000, message: 'playback continues on the fresh URL without user action',
+  }).toBe(true)
+  await expect(page.getByRole('button', { name: 'Пауза' })).toBeVisible()
+  await expect(page.getByRole('alert')).toHaveCount(0)
+  expect(errors.filter((e) => !e.includes('403'))).toEqual([])
 })
 
 for (const width of [360, 768, 1440]) {

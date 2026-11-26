@@ -16,15 +16,15 @@ export function ProductionPage() {
   const expire = auth?.expire
   const [production, setProduction] = useState<Production | null>(null)
   const [error, setError] = useState<string | null>(null)
-  // The newest status reported by progress polling. It is kept apart from the
-  // initially loaded production, whose (possibly slower) response must never
-  // overwrite a newer, terminal status.
-  const [liveStatus, setLiveStatus] = useState<string | null>(null)
+  // The newest state reported by progress polling. It is kept apart from the
+  // initially loaded production; a slower initial response never overwrites
+  // a newer polled status (see newestStatus).
+  const [live, setLive] = useState<{ status: string; updatedAt?: string } | null>(null)
 
   useEffect(() => {
     const ctrl = new AbortController()
     setProduction(null)
-    setLiveStatus(null)
+    setLive(null)
     setError(null)
     getProduction(id, ctrl.signal)
       .then(setProduction)
@@ -36,6 +36,10 @@ export function ProductionPage() {
       })
     return () => ctrl.abort()
   }, [id, expire])
+
+  // The initial read and progress polling race; the newer production state
+  // (by updated_at) wins, and polling wins ties and unknown timestamps.
+  const status = newestStatus(production, live)
 
   return (
     <div className="page">
@@ -51,9 +55,9 @@ export function ProductionPage() {
             {production.artist || 'Исполнитель не указан'} · {LANGUAGE_LABELS[production.language] ?? production.language} ·
             создано {formatDateTime(production.created_at)}
           </p>
-          {EDITABLE.has(liveStatus ?? production.status) && (
+          {EDITABLE.has(status) && (
             <p className="card notice" role="note">
-              {(liveStatus ?? production.status) === 'needs_editing' ? 'Черновик готов к редактированию. ' : ''}
+              {status === 'needs_editing' ? 'Черновик готов к редактированию. ' : ''}
               <Link to={`/productions/${encodeURIComponent(production.id)}/editor`}>Открыть редактор</Link>
             </p>
           )}
@@ -62,9 +66,20 @@ export function ProductionPage() {
       {!error && (
         <JobProgress
           productionId={id}
-          onStatus={setLiveStatus}
+          onStatus={(s, updatedAt) => setLive({ status: s, updatedAt })}
         />
       )}
     </div>
   )
+}
+
+function newestStatus(
+  production: Production | null,
+  live: { status: string; updatedAt?: string } | null,
+): string {
+  if (!production) return live?.status ?? ''
+  if (!live) return production.status
+  const initial = Date.parse(production.updated_at)
+  const polled = live.updatedAt ? Date.parse(live.updatedAt) : NaN
+  return Number.isFinite(initial) && Number.isFinite(polled) && initial > polled ? production.status : live.status
 }
