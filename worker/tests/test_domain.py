@@ -338,3 +338,36 @@ def test_schema_errors_sort_array_indexes_numerically():
 def test_cross_language_fixture_size():
     # Keep in step with internal/contracts/validate_test.go.
     assert len(CROSS["cases"]) == 30
+
+
+def test_contracts_dir_env_overrides_repository_layout(tmp_path, monkeypatch):
+    """Installed workers (the container) read schemas from KARAOKE_CONTRACTS_DIR."""
+    from karaoke_worker import contracts
+
+    (tmp_path / "lyrics.schema.json").write_text(
+        json.dumps({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object", "required": ["only_here"]}),
+        encoding="utf-8")
+    monkeypatch.setenv("KARAOKE_CONTRACTS_DIR", str(tmp_path))
+    contracts.validator.cache_clear()
+    try:
+        assert contracts.contracts_root() == tmp_path
+        with pytest.raises(contracts.ContractError):
+            contracts.validate_contract("lyrics", {"schema_version": 1})
+        contracts.validate_contract("lyrics", {"only_here": True})
+    finally:
+        monkeypatch.delenv("KARAOKE_CONTRACTS_DIR")
+        contracts.validator.cache_clear()
+    assert contracts.contracts_root() == ROOT
+
+
+def test_missing_contracts_dir_fails_clearly(tmp_path, monkeypatch):
+    from karaoke_worker import contracts
+
+    monkeypatch.setenv("KARAOKE_CONTRACTS_DIR", str(tmp_path / "absent"))
+    contracts.validator.cache_clear()
+    try:
+        with pytest.raises(FileNotFoundError, match="KARAOKE_CONTRACTS_DIR"):
+            contracts.validator("score")
+    finally:
+        monkeypatch.delenv("KARAOKE_CONTRACTS_DIR")
+        contracts.validator.cache_clear()

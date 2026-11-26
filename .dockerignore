@@ -1,0 +1,24 @@
+# Build context hygiene: no secrets, local environments, build outputs or media.
+.git
+.github
+.env
+.env.*
+!.env.example
+.data
+.dist
+.worktrees
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+**/.venv
+web/dist
+web/e2e/.output
+web/test-results
+web/playwright-report
+*.tsbuildinfo
+*.wav
+*.flac
+*.mp4
+*.m4a
+*.sf2
+docs

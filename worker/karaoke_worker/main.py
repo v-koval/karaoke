@@ -5,8 +5,9 @@ tasks). A handler receives a :class:`JobContext` and returns a
 :class:`HandlerResult`; the dispatcher heartbeats in the background every 30
 seconds and publishes the result only while the lease is still held.
 
-Logs carry only job id, kind, attempt and elapsed time, never tokens, presigned
-URLs or job payloads.
+Logs carry only job id, kind, attempt and elapsed time (plus, for an
+unexpected ``internal_error``, the traceback's file/line/function frames
+without the exception message), never tokens, presigned URLs or job payloads.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ import signal
 import socket
 import threading
 import time
+import traceback
 from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
@@ -140,6 +142,13 @@ def classify_error(exc: BaseException) -> WorkerError:
     return WorkerError("internal_error", f"Unexpected worker error ({type(exc).__name__})", False)
 
 
+def code_location(exc: BaseException) -> str:
+    """The traceback frames (file, line, function) of ``exc`` without its
+    message or source lines, which may contain tokens or signed URLs."""
+    frames = traceback.extract_tb(exc.__traceback__)
+    return "\n".join(f'  File "{f.filename}", line {f.lineno}, in {f.name}' for f in frames)
+
+
 def run_forever(config: ClientConfig, client: Any, dispatcher: Any) -> None:
     """Claim and dispatch one job at a time until the client is stopped.
 
@@ -168,6 +177,8 @@ def run_forever(config: ClientConfig, client: Any, dispatcher: Any) -> None:
             error = classify_error(exc)
             log.warning("job %s kind=%s attempt=%d failed code=%s retryable=%s elapsed=%.1fs",
                         job.id, job.kind, job.attempt, error.code, error.retryable, time.monotonic() - started)
+            if error.code == "internal_error":
+                log.warning("job %s %s at:\n%s", job.id, type(exc).__name__, code_location(exc))
             try:
                 client.fail(job, error)
             except LeaseLost:
@@ -202,8 +213,17 @@ def default_handlers(env: Mapping[str, str] = os.environ) -> dict[str, Handler]:
     return make_handlers(Settings.from_env(env))
 
 
-def main() -> None:
+def configure_logging() -> None:
+    """INFO for the worker; HTTP client libraries only from WARNING, because
+    httpx logs every request URL (presigned query strings included) at INFO."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("karaoke_worker").setLevel(logging.INFO)
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(logging.WARNING)
+
+
+def main() -> None:
+    configure_logging()
     config = load_config()
     client = ApiClient(config)
 
@@ -222,4 +242,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Under ``python -m`` this file runs as ``__main__``, a second copy of the
+    # module; the stages import karaoke_worker.main, so run that copy's main()
+    # or HandlerResult/LeaseLost checks would compare different classes.
+    from karaoke_worker.main import main as _package_main
+
+    _package_main()

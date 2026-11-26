@@ -1,27 +1,141 @@
+# Karaoke single-venue stack: PostgreSQL, MinIO, a one-time bucket job, the
+# Go API (which also serves the web UI) and one CPU media worker.
+#
+#   docker compose -f deploy/docker-compose.yml up -d --build      # everything
+#   docker compose -f deploy/docker-compose.yml up -d postgres minio   # dev infra only (make up)
+#
+# Every default credential below is LOCAL TEST ONLY. For a real deployment put
+# the secrets in an uncommitted env file and pass it with
+# `docker compose --env-file /secure/karaoke.env ...` (see docs/operations.md).
+# All host ports are configurable and bound to 127.0.0.1 except where noted.
+# Images are pinned by digest (docker buildx imagetools inspect, 2026-11-26).
 name: karaoke
+
+x-db-url: &db-url postgres://${KARAOKE_DB_USER:-karaoke}:${KARAOKE_DB_PASSWORD:-karaoke}@postgres:5432/${KARAOKE_DB_NAME:-karaoke}?sslmode=disable
+
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    restart: unless-stopped
     environment:
-      POSTGRES_USER: karaoke
-      POSTGRES_PASSWORD: karaoke
-      POSTGRES_DB: karaoke
+      POSTGRES_USER: ${KARAOKE_DB_USER:-karaoke}
+      POSTGRES_PASSWORD: ${KARAOKE_DB_PASSWORD:-karaoke}
+      POSTGRES_DB: ${KARAOKE_DB_NAME:-karaoke}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U karaoke"]
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
       interval: 2s
       timeout: 2s
       retries: 30
     ports: ["127.0.0.1:${KARAOKE_POSTGRES_PORT:-15433}:5432"]
     volumes: ["postgres-data:/var/lib/postgresql/data"]
+
   minio:
-    image: minio/minio:latest
+    # minio/minio (Docker Hub) and quay.io/minio/minio refused anonymous pulls
+    # on 2026-11-26; this is the Pigsty community build of the AGPLv3 server.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: karaoke
-      MINIO_ROOT_PASSWORD: karaoke-local-only
-      MINIO_API_CORS_ALLOW_ORIGIN: http://localhost:8080,http://localhost:5173
-    ports: ["${KARAOKE_MINIO_API_PORT:-9100}:9000", "${KARAOKE_MINIO_CONSOLE_PORT:-9101}:9001"]
+      MINIO_ROOT_USER: ${KARAOKE_S3_ACCESS_KEY:-karaoke}
+      MINIO_ROOT_PASSWORD: ${KARAOKE_S3_SECRET_KEY:-karaoke-local-only}
+      # Browser origins allowed to PUT sources and GET media/lyrics directly:
+      # the API (which serves the UI) and the Vite dev server.
+      MINIO_API_CORS_ALLOW_ORIGIN: ${KARAOKE_CORS_ORIGINS:-http://localhost:8080,http://localhost:5173}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    # The API port is published on all interfaces by default because browsers
+    # (S3_PUBLIC_ENDPOINT) load signed URLs from it; restrict with
+    # KARAOKE_MINIO_BIND=127.0.0.1 on a single machine.
+    ports:
+      - "${KARAOKE_MINIO_BIND:-0.0.0.0}:${KARAOKE_MINIO_API_PORT:-9100}:9000"
+      - "127.0.0.1:${KARAOKE_MINIO_CONSOLE_PORT:-9101}:9001"
     volumes: ["minio-data:/data"]
+
+  minio-init:
+    # One-time private bucket creation (idempotent); exits 0.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    depends_on:
+      minio: {condition: service_healthy}
+    restart: "no"
+    environment:
+      S3_ACCESS_KEY: ${KARAOKE_S3_ACCESS_KEY:-karaoke}
+      S3_SECRET_KEY: ${KARAOKE_S3_SECRET_KEY:-karaoke-local-only}
+      S3_BUCKET: ${KARAOKE_S3_BUCKET:-karaoke}
+    entrypoint: ["sh", "-c", "mc alias set local http://minio:9000 \"$$S3_ACCESS_KEY\" \"$$S3_SECRET_KEY\" >/dev/null && mc mb --ignore-existing \"local/$$S3_BUCKET\" && mc anonymous set none \"local/$$S3_BUCKET\""]
+
+  api:
+    build:
+      context: ..
+      dockerfile: deploy/api.Dockerfile
+    image: ${KARAOKE_API_IMAGE:-karaoke-api:local}
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio-init: {condition: service_completed_successfully}
+    environment:
+      DATABASE_URL: *db-url
+      # Server-side traffic and worker URLs use the internal endpoint; browser
+      # URLs (uploads, previews, package media) are signed for the public one.
+      S3_ENDPOINT: http://minio:9000
+      S3_PUBLIC_ENDPOINT: ${KARAOKE_S3_PUBLIC_ENDPOINT:-http://localhost:9100}
+      S3_REGION: us-east-1
+      S3_BUCKET: ${KARAOKE_S3_BUCKET:-karaoke}
+      S3_ACCESS_KEY: ${KARAOKE_S3_ACCESS_KEY:-karaoke}
+      S3_SECRET_KEY: ${KARAOKE_S3_SECRET_KEY:-karaoke-local-only}
+      WORKER_TOKEN: ${KARAOKE_WORKER_TOKEN:-local-only-worker-token-0123456789abcdef}
+      SESSION_TTL: ${KARAOKE_SESSION_TTL:-24h}
+      MAX_SOURCE_BYTES: ${KARAOKE_MAX_SOURCE_BYTES:-1073741824}
+      MAX_DURATION_MS: ${KARAOKE_MAX_DURATION_MS:-1200000}
+      MAX_SOUNDFONT_BYTES: ${KARAOKE_MAX_SOUNDFONT_BYTES:-2147483648}
+      RENDERER_VERSION: ${KARAOKE_RENDERER_VERSION:-karaoke-render-1}
+      # Copied into the parameters of every new pipeline (visible on its jobs).
+      ASR_WHISPER_MODEL: ${KARAOKE_ASR_WHISPER_MODEL:-small}
+      DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
+      # First admin: set both (password >= 12 chars) for the first start only.
+      ADMIN_EMAIL: ${KARAOKE_ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${KARAOKE_ADMIN_PASSWORD:-}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 5s
+      timeout: 3s
+      start_period: 20s
+      retries: 12
+    ports: ["${KARAOKE_API_BIND:-0.0.0.0}:${KARAOKE_API_PORT:-8080}:8080"]
+
+  worker:
+    build:
+      context: ..
+      dockerfile: deploy/worker.Dockerfile
+    image: ${KARAOKE_WORKER_IMAGE:-karaoke-worker:local}
+    restart: unless-stopped
+    depends_on:
+      api: {condition: service_healthy}
+    # One worker process handles one job at a time (concurrency 1). Do not
+    # scale this service on one CPU host. SIGTERM finishes the current job's
+    # step; an unfinished job is reclaimed after its lease expires.
+    deploy:
+      replicas: 1
+    stop_grace_period: 60s
+    environment:
+      KARAOKE_API_URL: http://api:8080
+      WORKER_TOKEN: ${KARAOKE_WORKER_TOKEN:-local-only-worker-token-0123456789abcdef}
+      WORKER_ID: ${KARAOKE_WORKER_ID:-worker-1}
+      MAX_SOURCE_BYTES: ${KARAOKE_MAX_SOURCE_BYTES:-1073741824}
+      MAX_DURATION_MS: ${KARAOKE_MAX_DURATION_MS:-1200000}
+      KARAOKE_WHISPER_CPU_THREADS: ${KARAOKE_WHISPER_CPU_THREADS:-4}
+    healthcheck:
+      # The worker has no listener: healthy means it can reach the API.
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://api:8080/healthz', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    volumes: ["model-cache:/models"]
+
 volumes:
   postgres-data:
   minio-data:
+  model-cache:

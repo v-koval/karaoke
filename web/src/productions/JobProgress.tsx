@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, isAbort } from '../api/client'
-import { cancelJob, isActiveJob, loadProgress, retryJob, type Job, type ProgressSnapshot } from '../api/jobs'
+import { cancelJob, isActiveJob, loadProgress, retryJob, TRACKED_KINDS, type Job, type ProgressSnapshot } from '../api/jobs'
 import { useOptionalAuth } from '../auth/AuthProvider'
-import { formatElapsed, STAGE_LABELS, statusLabel } from './labels'
+import { formatElapsed, JOB_STATUS_LABELS, STAGE_LABELS, statusLabel } from './labels'
 
 export const POLL_INTERVAL_MS = 2000
 
@@ -17,6 +17,8 @@ interface Props {
   actions?: JobActions
   /** Called on 401; defaults to the AuthProvider's session expiry. */
   onUnauthorized?: () => void
+  /** Called with every polled production status (e.g. to offer the editor once processing ends). */
+  onStatus?: (status: string) => void
 }
 
 type Problem = 'offline' | 'server' | 'forbidden' | 'not_found' | null
@@ -44,10 +46,12 @@ function actionErrorText(err: unknown): string {
   return 'Не удалось выполнить действие. Повторите попытку.'
 }
 
-export function JobProgress({ productionId, load = loadProgress, actions = defaultActions, onUnauthorized }: Props) {
+export function JobProgress({ productionId, load = loadProgress, actions = defaultActions, onUnauthorized, onStatus }: Props) {
   const auth = useOptionalAuth()
   const unauthorized = useRef<() => void>(() => {})
   unauthorized.current = onUnauthorized ?? auth?.expire ?? (() => {})
+  const statusCallback = useRef(onStatus)
+  statusCallback.current = onStatus
 
   const [snap, setSnap] = useState<ProgressSnapshot | null>(null)
   const [problem, setProblem] = useState<Problem>(null)
@@ -66,6 +70,7 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
         if (stopped) return
         setSnap(next)
         setProblem(null)
+        statusCallback.current?.(next.status)
         if (isPolling(next)) timer = setTimeout(poll, POLL_INTERVAL_MS)
       } catch (err) {
         if (stopped || isAbort(err)) return
@@ -113,6 +118,7 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
   const canCancel = snap ? (snap.canCancel ?? (!!job && isActiveJob(job))) : false
   const elapsed = job ? formatElapsed(job.created_at, job.completed_at ?? job.updated_at) : null
   const warnings = Array.isArray(job?.warnings) ? job!.warnings : []
+  const stages = (snap?.jobs ?? []).filter((j) => TRACKED_KINDS.has(j.kind))
 
   return (
     <section className="job-progress" aria-labelledby="job-progress-title">
@@ -160,6 +166,34 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
                   <li key={`${w.code}-${i}`}>{w.message}</li>
                 ))}
               </ul>
+            </div>
+          )}
+          {stages.length > 0 && (
+            <div className="table-scroll">
+              <table className="job-stages" aria-label="Этапы обработки">
+                <thead>
+                  <tr>
+                    <th scope="col">Этап</th>
+                    <th scope="col">Состояние</th>
+                    <th scope="col">Время</th>
+                    <th scope="col">Попытки</th>
+                    <th scope="col">Предупреждения</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {stages.map((s) => (
+                    <tr key={s.id}>
+                      <td>{STAGE_LABELS[s.kind] ?? s.kind}</td>
+                      <td>{JOB_STATUS_LABELS[s.status] ?? s.status}</td>
+                      <td>{formatElapsed(s.created_at, s.completed_at ?? s.updated_at) ?? '—'}</td>
+                      <td>
+                        {s.attempts} из {s.max_attempts}
+                      </td>
+                      <td>{Array.isArray(s.warnings) && s.warnings.length > 0 ? s.warnings.map((w) => w.message).join('; ') : '—'}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
           )}
           <div className="actions">

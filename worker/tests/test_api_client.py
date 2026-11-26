@@ -295,6 +295,27 @@ def test_run_forever_polls_dispatches_and_fails_on_exception():
     assert TOKEN not in err.message
 
 
+def test_unexpected_error_logs_its_code_location_but_never_its_message(caplog):
+    """Operators can find an internal_error in the worker log (file, line,
+    function of every frame) without the exception text, which may carry a
+    token or a signed URL."""
+    j = job()
+    c = FakeClient([j])
+
+    class D:
+        supported_kinds = ["ingest"]
+
+        def dispatch(self, job):
+            raise TypeError(f"secret {TOKEN} https://minio/x?X-Amz-Signature=abc")
+
+    with caplog.at_level("WARNING", logger="karaoke_worker"):
+        run_forever(config(), c, D())
+    text = caplog.text
+    assert "internal_error" in text and "TypeError" in text
+    assert "test_api_client.py" in text and "in dispatch" in text
+    assert TOKEN not in text and "X-Amz-Signature" not in text
+
+
 def test_run_forever_does_not_fail_a_lost_lease():
     c = FakeClient([job()])
 
@@ -437,3 +458,28 @@ def test_revision_lease_lost():
     client = ApiClient(config(), transport=httpx.MockTransport(rec))
     with pytest.raises(LeaseLost):
         client.revision(Job.from_claim(CLAIM_BODY))
+
+
+def test_logging_setup_never_logs_request_urls():
+    """httpx logs every request URL at INFO, including presigned query strings."""
+    import logging
+    from karaoke_worker.main import configure_logging
+
+    configure_logging()
+    for name in ("httpx", "httpcore"):
+        assert logging.getLogger(name).getEffectiveLevel() >= logging.WARNING
+    assert logging.getLogger("karaoke_worker").getEffectiveLevel() <= logging.INFO
+
+
+@pytest.mark.filterwarnings("ignore:'karaoke_worker.main' found in sys.modules:RuntimeWarning")
+def test_module_entry_point_runs_the_package_module(monkeypatch):
+    """``python -m karaoke_worker.main`` must dispatch with the classes the
+    stages import (karaoke_worker.main), not a second ``__main__`` copy whose
+    HandlerResult isinstance checks fail (TypeError in dispatch)."""
+    import runpy
+    import karaoke_worker.main as package_main
+
+    calls = []
+    monkeypatch.setattr(package_main, "main", lambda: calls.append("package"))
+    runpy.run_module("karaoke_worker.main", run_name="__main__")
+    assert calls == ["package"]

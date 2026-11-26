@@ -41,6 +41,10 @@ type ObjectStore interface {
 
 type Options struct {
 	MaxSourceBytes int64
+	// WhisperModel and DemucsModel become the whisper_model/demucs_model
+	// parameters of new ingest jobs (defaults small and htdemucs).
+	WhisperModel string
+	DemucsModel  string
 }
 
 type Service struct {
@@ -53,6 +57,12 @@ type Service struct {
 var _ API = (*Service)(nil)
 
 func NewService(repo *Repository, store ObjectStore, opts Options) *Service {
+	if opts.WhisperModel == "" {
+		opts.WhisperModel = "small"
+	}
+	if opts.DemucsModel == "" {
+		opts.DemucsModel = "htdemucs"
+	}
 	return &Service{repo: repo, store: store, opts: opts, now: time.Now}
 }
 
@@ -309,6 +319,7 @@ func (s *Service) CompleteUpload(ctx context.Context, actor auth.User, id, key s
 	finalKey := storage.SourceFinalKey(p.ID, d.SHA256)
 	res, task, err := s.repo.CompleteSource(ctx, attachment{
 		Upload: up, FinalKey: finalKey, SHA256: d.SHA256, Size: d.Size, RequestedBy: actor.ID,
+		WhisperModel: s.opts.WhisperModel, DemucsModel: s.opts.DemucsModel,
 		Copy: func(ctx context.Context) error { return s.store.Copy(ctx, key, finalKey, info.ETag) },
 	})
 	if errors.Is(err, errNoRows) {

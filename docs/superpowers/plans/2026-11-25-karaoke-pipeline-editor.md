@@ -2006,7 +2006,7 @@ Expected: all pass in Chromium, Firefox and WebKit projects. Commit with `feat: 
 - Modify: `deploy/docker-compose.yml`, `README.md`, `.github/workflows/ci.yml`
 - Create: `docs/operations.md`, `docs/package-format.md`, `docs/model-licenses.md`
 
-- [ ] **Step 1: Write recovery and idempotency integration tests**
+- [x] **Step 1: Write recovery and idempotency integration tests**
 
 Automate these scenarios against real PostgreSQL/MinIO:
 
@@ -2020,11 +2020,11 @@ Automate these scenarios against real PostgreSQL/MinIO:
 Run: `go test ./internal/jobs ./internal/packages -tags=integration -v`
 Expected before fixes: any discovered race fails; fix the implementation rather than weakening assertions.
 
-- [ ] **Step 2: Generate legal acceptance fixtures**
+- [x] **Step 2: Generate legal acceptance fixtures**
 
 `scripts/generate_fixtures.py` uses Python `wave`/math for a short harmonic melody and locally installed `espeak-ng` for Russian and English speech. Mix speech with melody using FFmpeg. Create `ru-audio.wav` and `en-video.mp4` with a simple generated color video. Record generation commands, fixture duration and license (project-generated, CC0) in `web/e2e/fixtures/README.md`. Keep large generated media out of git and regenerate them in the slow-test job.
 
-- [ ] **Step 3: Run both real CPU pipelines**
+- [x] **Step 3: Run both real CPU pipelines**
 
 Configure tests with `whisper_model=tiny`, CPU Demucs and Basic Pitch. For each fixture assert:
 
@@ -2046,7 +2046,7 @@ cd web && npm run test:e2e -- --grep real-pipeline
 
 Expected: both fixtures reach published packages on CPU and the harmonic fixture produces at least one real detected note. If the lyrics model produces an empty draft, expose the warning and use the editor to complete the package; do not fabricate recognition output. The separately tested empty-score path still requires intentional-silence confirmation.
 
-- [ ] **Step 4: Finish production containers and operations**
+- [x] **Step 4: Finish production containers and operations**
 
 Create `deploy/api.Dockerfile` (the Compose build context is the repository root):
 
@@ -2111,7 +2111,7 @@ Record each returned `sha256:` digest in the corresponding Docker `FROM` or Comp
 
 Document first admin creation, SoundFont import, upload limits, job retry/cancel, backup/restore, model cache, log access and source deletion. `docs/package-format.md` describes every manifest/file invariant and the version-1 extension rule: additive optional fields require a schema update; breaking changes require a new `schema_version`.
 
-- [ ] **Step 5: Run the complete verification matrix**
+- [x] **Step 5: Run the complete verification matrix**
 
 Run:
 
@@ -2125,7 +2125,7 @@ docker compose -f deploy/docker-compose.yml config
 
 Expected: every fast and integration check passes; Compose config is valid. Then run the two slow acceptance pipelines once on the target CPU and record actual stage timings in `docs/operations.md`.
 
-- [ ] **Step 6: Final audit and commit**
+- [x] **Step 6: Final audit and commit**
 
 Verify against the spec:
 
@@ -2145,6 +2145,13 @@ git add . && git commit -m "test: verify cpu pipeline recovery and package accep
 ```
 
 Expected: clean working tree and all acceptance criteria documented with actual test output.
+
+- Verified (2026-11-26, Windows 11 host, 12 logical CPUs, Docker Desktop 16 GB):
+  - `go test ./...` passes; `go test ./... -tags=integration -count=1` against real PostgreSQL 16 and MinIO passes in every package, including the new `TestRecoveryAcceptance*` (expired lease reclaimed by another worker, every stale-worker call 409 `lease_lost` over the real handler; restart after a checkpoint reuses the deterministic keys with 4 stem rows and one next stage; `storage_unavailable` twice with `available_at` ≈ 2 s/4 s then success on attempt 3; `unsupported_media` not retried; cancellation and a late stale completion keep both revisions) and `TestPublicationAcceptance*` (concurrent identical render requests share one job, concurrent identical completions give one 200 and one 409 and exactly one version-1 package with 10 asset rows; a child of the published revision publishes version 2 while the old package row, API manifest and all final object hashes stay identical; cancelled, expired and stale render workers publish nothing and lose no revision). The recovery tests confirmed existing behaviour; none required an implementation fix. The race detector was not run (no C compiler for cgo on this host).
+  - `uv run --locked --directory worker pytest -m "not slow" --strict-markers`: 719 passed, 1 skipped (symlink privilege on Windows), 11 slow deselected. `cd web && npm ci && npm test && npm run build && npm run test:e2e`: 313 unit tests and 12 Playwright tests (Chromium, Firefox, WebKit) pass. `docker compose -f deploy/docker-compose.yml config` is valid; `docker compose build` builds both images.
+  - Images pinned by digest; MinIO uses the Pigsty community build because `minio/minio` (Docker Hub: pull access denied) and `quay.io/minio/minio` (401) refused anonymous pulls on 2026-11-26. The worker image installs Demucs 4.1.0, faster-whisper 1.2.1, Basic Pitch 0.4.0/TensorFlow 2.14.0 and CPU-only `torch 2.15.0+cpu` together from `worker/uv.lock` and its build imports every adapter and runs librosa as the runtime user.
+  - Real CPU acceptance on the isolated `karaoke-accept` stack (tiny Whisper via `ASR_WHISPER_MODEL`): `test_real_pipeline.py` 2 passed (pipelines 30–36 s, package render 6–10 s; final audio correlates ≥ 0.999 with the synthesized accompaniment and |r| ≤ 0.10 with the source); `npm run test:e2e:real` 5 passed (Chromium full UI pipeline for both fixtures, Firefox playback of both packages) and 2 skipped (WebKit on Windows sends media requests without cookies; see docs/operations.md). Timings and details: docs/operations.md "Real acceptance".
+  - Real-stack defects found and fixed with tests first: `python -m karaoke_worker.main` ran a second copy of the module, so every job failed with `TypeError` in dispatch; librosa failed in the container because numba could not cache into read-only site-packages (`NUMBA_CACHE_DIR`); `uv sync --no-editable` reused a stale cached wheel of the worker (`--reinstall-package`); the production page did not offer the editor until reload after processing; worker logs printed presigned URLs (httpx INFO) and hid internal error locations.
 
 ---
 

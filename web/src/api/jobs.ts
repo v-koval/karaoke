@@ -44,10 +44,12 @@ export interface ProgressSnapshot {
   job?: Job | null
   canRetry?: boolean
   canCancel?: boolean
+  /** Every pipeline and render_package job, oldest first (stage history). */
+  jobs?: Job[]
 }
 
 export const PIPELINE_KINDS = ['ingest', 'separate', 'transcribe_lyrics', 'transcribe_score']
-const TRACKED_KINDS = new Set([...PIPELINE_KINDS, 'render_package'])
+export const TRACKED_KINDS = new Set([...PIPELINE_KINDS, 'render_package'])
 
 export const isActiveJob = (j: Job) => j.status === 'queued' || j.status === 'leased'
 
@@ -83,5 +85,5 @@ export async function loadProgress(productionId: string, signal?: AbortSignal): 
     (job.kind === 'render_package' || (production.status === 'failed' && latestPipeline?.id === job.id))
   const finished = production.status === 'needs_editing' || production.status === 'published'
   const progress = job && isActiveJob(job) ? job.progress : finished ? 100 : job?.progress ?? 0
-  return { status: production.status, progress, job, canRetry, canCancel: !!job && isActiveJob(job) }
+  return { status: production.status, progress, job, canRetry, canCancel: !!job && isActiveJob(job), jobs: tracked }
 }

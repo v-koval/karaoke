@@ -17,6 +17,8 @@ const launch = (env: string) => (process.env[env] ? { launchOptions: { executabl
 export default defineConfig({
   testDir: './e2e',
   testMatch: '**/*.spec.ts',
+  // Real-stack acceptance specs run only with playwright.real.config.ts.
+  testIgnore: '**/real-*.spec.ts',
   globalSetup: './e2e/global-setup.ts',
   outputDir: `${OUT}/test-results`,
   fullyParallel: true,

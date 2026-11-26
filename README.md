@@ -2,7 +2,19 @@
 
 CPU-only, single-venue karaoke system (Go API, Python ML worker, PostgreSQL, MinIO, React).
 
-## Prerequisites
+Documentation: [operations](docs/operations.md) (deployment, first admin, SoundFonts, limits, retry/cancel, backup/restore, model cache, logs, source deletion, real acceptance timings, troubleshooting), [package format](docs/package-format.md), [model and library licenses](docs/model-licenses.md).
+
+## Quick start (production stack)
+
+```sh
+# secrets in an uncommitted env file (see docs/operations.md, "Deploy")
+docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env up -d --build
+# open http://<host>:8080, sign in as KARAOKE_ADMIN_EMAIL, import a SoundFont, upload a song
+```
+
+`deploy/docker-compose.yml` runs PostgreSQL, MinIO (+ one-time bucket creation), the API (`deploy/api.Dockerfile`: Node 22 web build, Go 1.26 binary, Alpine runtime serving the UI) and one CPU worker (`deploy/worker.Dockerfile`: Python 3.11, FFmpeg, FluidSynth, espeak-ng, CPU-only PyTorch, Demucs, faster-whisper and Basic Pitch from `worker/uv.lock`). Images are pinned by digest; every default credential is local-test-only.
+
+## Prerequisites (development)
 
 - Docker
 - Go 1.26
@@ -12,11 +24,11 @@ CPU-only, single-venue karaoke system (Go API, Python ML worker, PostgreSQL, Min
 - FFmpeg
 - FluidSynth
 
-## Getting started
+## Getting started (development)
 
 ```sh
 cp .env.example .env
-make up      # starts PostgreSQL (127.0.0.1:15433) and MinIO (API 9100, console 9101)
+make up      # starts only PostgreSQL (127.0.0.1:15433) and MinIO (API 9100, console 9101)
 make test    # runs Go, worker and web tests
 make down    # stops local services
 ```
@@ -37,6 +49,7 @@ npm run test:e2e   # Playwright: Chromium, Firefox and WebKit against a `vite pr
 
 - Browser E2E (`web/e2e`, `web/playwright.config.ts`): `npm run test:e2e` builds the UI into `web/e2e/.output/dist`, serves it with `vite preview` and runs `editor-to-player.spec.ts` in the `chromium`, `firefox` and `webkit` projects (`npx playwright test --project=chromium` for one). It edits one note and one word timing, reviews, renders and publishes, opens the package, clicks play and asserts that `video.currentTime` advances, the active word follows seeks, hiding the page pauses, no request contains `/source-url` and there are no console/page errors; it also checks the package page at 360, 768 and 1440 px for horizontal overflow and the video's aspect ratio. The API is a stateful in-test fake (`e2e/support/fakeApi.ts`); the video takes the real network path — the preview proxy (`KARAOKE_API_PROXY`) sends `/v1/packages/{id}/files/video/final.mp4` to `e2e/support/storage-server.mjs`, which answers 302 to a storage URL on another origin serving byte ranges (browsers, WebKit in particular, do not play intercepted media). The five-second 320x180 H.264/AAC fixture is generated at runtime by FFmpeg (`FFMPEG` selects the binary; libx264 and AAC required) into the ignored `web/e2e/.output`; no media is committed. To use an already installed browser set `PW_CHROMIUM_EXECUTABLE`, `PW_FIREFOX_EXECUTABLE` or `PW_WEBKIT_EXECUTABLE`; `E2E_PORT` (4173) and `E2E_STORAGE_PORT` (4180) move the servers.
 
+- Production page: the current stage with attempts, elapsed time and warnings, plus an "Этапы обработки" table listing every pipeline and package job with its state, wall time, attempts and warnings; the editor link appears as soon as polling sees `needs_editing`.
 - Development: run the Go API (`go run ./cmd/api` with `.env` loaded) and `npm run dev`; open http://localhost:5173.
 - Production: `npm run build`, then the API serves `web/dist` itself on `LISTEN_ADDRESS` (`WEB_DIST`, default `./web/dist` relative to the API's working directory). Client routes fall back to `index.html`; `/v1`, `/internal` and `/healthz` never do (unknown API paths answer JSON 404). If `WEB_DIST` is set explicitly the API refuses to start without `index.html`; with the default it serves the API only and logs that the UI is not built. `WEB_DIST=off` disables the UI.
 - Sources are uploaded by the browser straight to MinIO with a presigned PUT, so the MinIO API must allow the UI origin via CORS (`MINIO_API_CORS_ALLOW_ORIGIN` in `deploy/docker-compose.yml` allows `http://localhost:8080` and `http://localhost:5173`; recreate the `minio` container after changing it) and `S3_PUBLIC_ENDPOINT` must be reachable from the browser.
@@ -53,7 +66,7 @@ npm run test:e2e   # Playwright: Chromium, Firefox and WebKit against a `vite pr
 ## Warnings
 
 - Real models (Demucs, Whisper, Basic Pitch) are CPU-intensive and slow. Tests marked `slow` run them; the default `make test-worker` skips them.
-- `deploy/docker-compose.yml` is for local development only. Its credentials (`karaoke`, `karaoke-local-only`) and the sample `WORKER_TOKEN` in `.env.example` are not production secrets.
+- The default credentials in `deploy/docker-compose.yml` (`karaoke`, `karaoke-local-only`, the sample worker token) and in `.env.example` are local test values, never production secrets: pass real ones with `--env-file` from outside git.
 
 MinIO host ports default to 9100 (API) and 9101 (console) to avoid clashing with other local MinIO instances. Override with `KARAOKE_MINIO_API_PORT` and `KARAOKE_MINIO_CONSOLE_PORT`; if you change the API port, update `S3_ENDPOINT` and `S3_PUBLIC_ENDPOINT` in `.env`.
 
@@ -71,6 +84,14 @@ export KARAOKE_TEST_S3_ENDPOINT=http://localhost:9100
 export KARAOKE_TEST_S3_PUBLIC_ENDPOINT=http://127.0.0.1:9100   # optional; defaults to the endpoint
 go test ./... -count=1
 ```
+
+Failure-recovery and publication acceptance tests carry the build tag `integration` (`internal/jobs/recovery_integration_test.go`: lease expiry and 409 for the stale worker, restart after a checkpoint without duplicates, two retryable storage failures then success on attempt 3 with the backoff visible, deterministic invalid media not retried, cancellation keeping revisions; `internal/packages/publication_integration_test.go`: concurrent identical render requests and completions publish exactly one package, a child of the published revision leaves the old package byte-identical, cancelled/expired/stale renders never publish partial packages):
+
+```sh
+go test ./... -tags=integration -count=1   # same environment as above
+```
+
+`go test -race` needs cgo and a C compiler; it is not part of these results on the Windows development host.
 
 The `internal/jobs` queue tests create their own scratch database next to `KARAOKE_TEST_DATABASE_URL` (the role needs `CREATEDB`; the compose superuser has it), migrate it to the latest version and drop it afterwards, so claims never pick up jobs from other packages' tests. They need only `KARAOKE_TEST_DATABASE_URL`; the MinIO signing round-trip additionally uses `KARAOKE_TEST_S3_ENDPOINT`.
 
@@ -121,7 +142,22 @@ docker run --rm -v "$PWD:/src:ro" python:3.11-slim-bookworm sh -c '
 
 On a generated C-major sine scale (8 notes of 0.5 s) Basic Pitch 0.4.0 found all 8 pitches with onsets within 20 ms; the Basic Pitch call took 31–47 s on 12 CPUs (mostly TensorFlow start-up) and the whole command above about 200 s from a cold start (image pull plus a 2-minute locked install). The test asserts only structure and timing bounds (and at least one note), never an exact transcription. On Linux the lock pins NumPy 1.26 and setuptools < 81 for Basic Pitch's TensorFlow 2.14 and resampy; other platforms are unaffected.
 
+Pipeline model choice is an API setting: `ASR_WHISPER_MODEL` (default `small`) and `DEMUCS_MODEL` (default `htdemucs`) are validated at startup and copied into the `whisper_model`/`demucs_model` job parameters of every new pipeline (stored with each job and taking precedence in the worker; the separation and lyrics job outputs record the `model` used, visible in `GET /v1/jobs`); existing jobs keep theirs. In the container the worker reads the contracts from `KARAOKE_CONTRACTS_DIR` (`/app/contracts`), since an installed package has no repository-relative `contracts/`.
+
 Worker settings (environment): `MAX_DURATION_MS`, `MAX_SOURCE_BYTES`, `DEMUCS_MODEL` (default `htdemucs`), `WHISPER_MODEL` (default `small`; the job parameter `whisper_model` takes precedence), `KARAOKE_WHISPER_CPU_THREADS` (default the CPU count, at most 8), `KARAOKE_FFMPEG_TIMEOUT_S` (900), `KARAOKE_DEMUCS_TIMEOUT_S` (3600), `KARAOKE_WHISPER_TIMEOUT_S` (3600), `KARAOKE_BASIC_PITCH_TIMEOUT_S` (1800, per stem), `KARAOKE_OTHER_PROGRAM` (General MIDI program 0–127 of the "Other" score track, default 0), `KARAOKE_FLUIDSYNTH_TIMEOUT_S` (1800, per render), `KARAOKE_PACKAGE_COMPLETE_TIMEOUT_S` (1800: read/write timeout of the `render_package` completion call only, during which the API verifies, copies and re-hashes the package; every other API call keeps 30 s, and a timeout is reported as a retryable connection failure), `KARAOKE_WORKSPACE_DIR` (per-job temporary workspaces; default the system temp directory). Audio is transcribed in-process; only the first load of a model reaches the network (the Hugging Face hub).
+
+## Real CPU acceptance
+
+Two generated, legal fixtures (`scripts/generate_fixtures.py`: Russian speech + melody WAV, English speech + melody over a colour video MP4; CC0, see `web/e2e/fixtures/README.md`) run through the real stack with tiny Whisper (`KARAOKE_ASR_WHISPER_MODEL=tiny`), Demucs htdemucs and Basic Pitch on CPU:
+
+```sh
+python scripts/generate_fixtures.py
+docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-compose.yml up -d --build
+KARAOKE_ACCEPT_URL=http://localhost:18180 KARAOKE_ACCEPT_ADMIN_EMAIL=… KARAOKE_ACCEPT_ADMIN_PASSWORD=… KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2   uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
+cd web && KARAOKE_REAL_URL=http://localhost:18180 KARAOKE_REAL_ADMIN_EMAIL=… KARAOKE_REAL_ADMIN_PASSWORD=… KARAOKE_REAL_SOUNDFONT=/path/FluidR3_GM.sf2   npm run test:e2e:real
+```
+
+The API-level test uploads, waits for `needs_editing`, checks the lyrics/score contracts and at least one Basic Pitch note, saves note/program/word-boundary edits, renders a preview and the package and validates the manifest, hashes, durations and streams, and that `final.mp4` carries only the synthesized accompaniment. The browser suite (`playwright.real.config.ts`) does the same through the UI in Chromium, then plays both published packages in Firefox and WebKit with real signed media and `words.json`. Measured stage timings and results are in [docs/operations.md](docs/operations.md#real-acceptance). The slow suites are manual/nightly; CI runs the fast Go/worker/web tests, the integration tests against PostgreSQL/MinIO services, the fake-API Playwright suite and `docker compose config`.
 
 ## Production covers
 

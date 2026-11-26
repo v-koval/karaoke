@@ -28,7 +28,19 @@ media = [
   "setuptools>=70,<81; sys_platform == 'linux'",
   "librosa>=0.11,<1",
   "pretty-midi>=0.2,<1",
+  # Demucs needs PyTorch. On Linux (the worker image) it comes from the
+  # official CPU-only index, so no CUDA libraries are installed; other
+  # platforms keep the PyPI wheel (CPU-only on Windows).
+  "torch>=2.15,<3; sys_platform == 'linux'",
 ]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

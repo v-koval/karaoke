@@ -90,3 +90,21 @@ def test_unreadable_audio_is_a_structured_error(tmp_path):
     with pytest.raises(StageError) as e:
         rhythm.estimate_tempo(path)
     assert e.value.code == "invalid_input" and not e.value.retryable
+
+
+def test_decode_failure_logs_the_underlying_exception(tmp_path, monkeypatch, caplog):
+    """The structured error stays generic, but the worker log names the real
+    cause (e.g. a numba cache problem) so operators can fix it."""
+    import librosa
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("cannot cache function '__o_fold': no locator available")
+
+    monkeypatch.setattr(librosa, "load", boom)
+    path = tmp_path / "x.wav"
+    path.write_bytes(b"RIFF")
+    with caplog.at_level("WARNING", logger="karaoke_worker"):
+        with pytest.raises(StageError) as err:
+            rhythm.estimate_tempo(path)
+    assert err.value.code == "invalid_input"
+    assert "RuntimeError" in caplog.text and "no locator available" in caplog.text

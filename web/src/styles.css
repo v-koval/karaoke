@@ -331,6 +331,32 @@ fieldset {
   margin: 1rem 0 0.25rem;
 }
 
+/* Stage history: scrolls inside its box on phones, never the page. */
+.table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+  margin-top: 1rem;
+}
+
+.job-stages {
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  min-width: 100%;
+}
+
+.job-stages th,
+.job-stages td {
+  text-align: left;
+  padding: 0.25rem 0.5rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.job-stages td:last-child {
+  overflow-wrap: anywhere;
+  min-width: 12rem;
+}
+
 .confirm {
   margin-top: 1rem;
   display: flex;

@@ -42,3 +42,11 @@ export function formatElapsed(fromIso: string, toIso: string): string | null {
   const s = String(total % 60).padStart(2, '0')
   return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`
 }
+
+export const JOB_STATUS_LABELS: Record<string, string> = {
+  queued: 'В очереди',
+  leased: 'Выполняется',
+  succeeded: 'Готово',
+  failed: 'Ошибка',
+  cancelled: 'Отменено',
+}

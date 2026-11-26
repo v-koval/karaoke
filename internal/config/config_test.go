@@ -22,6 +22,44 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("MAX_SOUNDFONT_BYTES", "")
 	t.Setenv("RENDERER_VERSION", "")
 	t.Setenv("WEB_DIST", "")
+	t.Setenv("ASR_WHISPER_MODEL", "")
+	t.Setenv("DEMUCS_MODEL", "")
+}
+
+// The pipeline model defaults are copied into every new ingest job's
+// parameters; production uses small/htdemucs, acceptance overrides to tiny.
+func TestLoadPipelineModelDefaultsAndOverrides(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.WhisperModel != "small" || cfg.DemucsModel != "htdemucs" {
+		t.Fatalf("model defaults whisper=%q demucs=%q", cfg.WhisperModel, cfg.DemucsModel)
+	}
+	t.Setenv("ASR_WHISPER_MODEL", "tiny")
+	t.Setenv("DEMUCS_MODEL", "htdemucs_ft")
+	if cfg, err = Load(); err != nil || cfg.WhisperModel != "tiny" || cfg.DemucsModel != "htdemucs_ft" {
+		t.Fatalf("model overrides %q %q %v", cfg.WhisperModel, cfg.DemucsModel, err)
+	}
+	t.Setenv("ASR_WHISPER_MODEL", "large-v3")
+	if cfg, err = Load(); err != nil || cfg.WhisperModel != "large-v3" {
+		t.Fatalf("large-v3 %q %v", cfg.WhisperModel, err)
+	}
+	// Same grammar as the worker: model size names, never paths or repo ids.
+	for _, bad := range []string{"../tiny", "Systran/faster-whisper-tiny", "Tiny", "a..b", "-tiny", strings.Repeat("t", 49)} {
+		t.Setenv("ASR_WHISPER_MODEL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("ASR_WHISPER_MODEL %q accepted", bad)
+		}
+	}
+	t.Setenv("ASR_WHISPER_MODEL", "")
+	for _, bad := range []string{"HTDemucs", "ht-demucs", "/models/x", strings.Repeat("d", 33)} {
+		t.Setenv("DEMUCS_MODEL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("DEMUCS_MODEL %q accepted", bad)
+		}
+	}
 }
 
 func TestLoadWebDist(t *testing.T) {

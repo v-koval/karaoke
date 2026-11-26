@@ -6,10 +6,16 @@ import (
 	"os"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
-var rendererVersionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var (
+	rendererVersionRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	// Same grammar the worker enforces for the job parameters.
+	whisperModelRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,47}$`)
+	demucsModelRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
+)
 
 type Config struct {
 	DatabaseURL      string
@@ -35,6 +41,11 @@ type Config struct {
 	// default directory is served only if it has been built.
 	WebDist         string
 	WebDistRequired bool
+	// WhisperModel and DemucsModel are copied into every new ingest job's
+	// parameters (ASR_WHISPER_MODEL, default small; DEMUCS_MODEL, default
+	// htdemucs). Existing jobs keep the values they were created with.
+	WhisperModel string
+	DemucsModel  string
 }
 
 func required(name string) (string, error) {
@@ -116,6 +127,14 @@ func Load() (Config, error) {
 	c.RendererVersion = withDefault("RENDERER_VERSION", "karaoke-render-1")
 	if !rendererVersionRe.MatchString(c.RendererVersion) {
 		return Config{}, fmt.Errorf("RENDERER_VERSION must be 1-64 letters, digits, dots, underscores or hyphens")
+	}
+	c.WhisperModel = withDefault("ASR_WHISPER_MODEL", "small")
+	if !whisperModelRe.MatchString(c.WhisperModel) || strings.Contains(c.WhisperModel, "..") {
+		return Config{}, fmt.Errorf("ASR_WHISPER_MODEL must be a faster-whisper model size name such as small or tiny")
+	}
+	c.DemucsModel = withDefault("DEMUCS_MODEL", "htdemucs")
+	if !demucsModelRe.MatchString(c.DemucsModel) {
+		return Config{}, fmt.Errorf("DEMUCS_MODEL must be a short lowercase model name such as htdemucs")
 	}
 	switch v := os.Getenv("WEB_DIST"); v {
 	case "":

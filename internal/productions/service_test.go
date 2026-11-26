@@ -346,6 +346,30 @@ func TestCompleteUploadUsesProductionLanguageAsJobParameter(t *testing.T) {
 	}
 }
 
+// The API's configured model defaults (ASR_WHISPER_MODEL/DEMUCS_MODEL) are
+// the visible job parameters of new pipelines; acceptance uses tiny Whisper
+// this way instead of editing job JSON.
+func TestCompleteUploadUsesConfiguredModelDefaults(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	svc := NewService(e.repo, e.store, Options{MaxSourceBytes: 10 << 20, WhisperModel: "tiny", DemucsModel: "htdemucs_ft"})
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	tk := e.upload(t, ed, p, bytes.Repeat([]byte{0x49, 0x44, 0x33, 0x06}, 300_000))
+	res, err := svc.CompleteUpload(ctx, ed, p.ID, tk.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Job.Parameters["whisper_model"] != "tiny" || res.Job.Parameters["demucs_model"] != "htdemucs_ft" ||
+		res.Job.Parameters["language"] != "en" || len(res.Job.Parameters) != 3 {
+		t.Fatalf("params %v", res.Job.Parameters)
+	}
+	var stored map[string]string
+	if err := e.pool.QueryRow(ctx, `SELECT parameters FROM jobs WHERE id = $1::uuid`, res.Job.ID).Scan(&stored); err != nil || stored["whisper_model"] != "tiny" {
+		t.Fatalf("stored parameters %v %v", stored, err)
+	}
+}
+
 // 4, 5. complete + idempotency
 func TestCompleteUploadCreatesIngestJobOnce(t *testing.T) {
 	e := newEnv(t)

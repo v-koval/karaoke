@@ -1,9 +1,19 @@
 import json
+import os
 from functools import lru_cache
 from pathlib import Path
 from jsonschema import Draft202012Validator, FormatChecker
 
 ROOT = Path(__file__).resolve().parents[2] / "contracts"
+CONTRACTS_DIR_ENV = "KARAOKE_CONTRACTS_DIR"
+
+
+def contracts_root() -> Path:
+    """The shared JSON Schema directory: ``KARAOKE_CONTRACTS_DIR`` when set
+    (installed workers, e.g. the container), else the repository's
+    ``contracts/`` next to ``worker/``."""
+    configured = os.environ.get(CONTRACTS_DIR_ENV)
+    return Path(configured) if configured else ROOT
 CONTRACT_NAMES = frozenset({"score", "lyrics", "visualizer", "manifest"})
 
 
@@ -33,7 +43,10 @@ class ContractError(ValueError):
 def validator(name: str) -> Draft202012Validator:
     if name not in CONTRACT_NAMES:
         raise ValueError(f"unknown contract: {name!r}")
-    schema = json.loads((ROOT / f"{name}.schema.json").read_text(encoding="utf-8"))
+    path = contracts_root() / f"{name}.schema.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"contract schema {path} not found (set {CONTRACTS_DIR_ENV} to the contracts directory)")
+    schema = json.loads(path.read_text(encoding="utf-8"))
     return Draft202012Validator(schema, format_checker=FormatChecker())
 
 

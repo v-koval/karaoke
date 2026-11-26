@@ -164,8 +164,8 @@ ORDER BY created_at DESC, id DESC LIMIT 1`, productionID, inputHash))
 // ingestParameters are the pipeline job parameters; every later stage copies
 // them. language is the production's operator-set language (ru/en), used by
 // the worker as the speech-recognition language instead of auto-detection.
-func ingestParameters(language string) map[string]string {
-	return map[string]string{"whisper_model": "small", "demucs_model": "htdemucs", "language": language}
+func ingestParameters(a attachment, language string) map[string]string {
+	return map[string]string{"whisper_model": a.WhisperModel, "demucs_model": a.DemucsModel, "language": language}
 }
 
 var (
@@ -210,6 +210,9 @@ type attachment struct {
 	SHA256      string
 	Size        int64
 	RequestedBy string
+	// WhisperModel/DemucsModel are the configured pipeline model defaults.
+	WhisperModel string
+	DemucsModel  string
 	// Copy writes the verified bytes to FinalKey (conditional on the verified
 	// ETag). It runs inside the transaction, after the ticket is consumed and
 	// any stale deletion task for FinalKey is removed under its row lock.
@@ -298,7 +301,7 @@ RETURNING `+sourceCols, u.ProductionID, a.FinalKey, a.SHA256, a.Size, u.MIME))
 	job, err := scanJob(tx.QueryRow(ctx, `
 INSERT INTO jobs (production_id, kind, input_hash, input, parameters) VALUES ($1::uuid, 'ingest', $2, $3, $4)
 ON CONFLICT DO NOTHING
-RETURNING `+jobCols, u.ProductionID, a.SHA256, map[string]string{"source_key": a.FinalKey}, ingestParameters(language)))
+RETURNING `+jobCols, u.ProductionID, a.SHA256, map[string]string{"source_key": a.FinalKey}, ingestParameters(a, language)))
 	if errors.Is(err, errNoRows) {
 		created = false
 		job, err = scanJob(tx.QueryRow(ctx, `

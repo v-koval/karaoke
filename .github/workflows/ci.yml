@@ -1,5 +1,10 @@
 name: ci
 on: [push, pull_request]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   go:
     runs-on: ubuntu-latest
@@ -8,6 +13,39 @@ jobs:
       - uses: actions/setup-go@v5
         with: {go-version: '1.26.x'}
       - run: go test ./...
+  go-integration:
+    # PostgreSQL/MinIO integration, including the recovery and publication
+    # acceptance tests (build tag "integration").
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+        env: {POSTGRES_USER: karaoke, POSTGRES_PASSWORD: karaoke, POSTGRES_DB: karaoke}
+        ports: ['15433:5432']
+        options: --health-cmd "pg_isready -U karaoke" --health-interval 2s --health-timeout 2s --health-retries 30
+    env:
+      KARAOKE_TEST_DATABASE_URL: postgres://karaoke:karaoke@127.0.0.1:15433/karaoke?sslmode=disable
+      KARAOKE_TEST_S3_ENDPOINT: http://127.0.0.1:9100
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: {go-version: '1.26.x'}
+      - name: MinIO
+        run: |
+          docker run -d --name minio -p 9100:9000 -e MINIO_ROOT_USER=karaoke -e MINIO_ROOT_PASSWORD=karaoke-local-only \
+            pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data
+          for i in $(seq 60); do curl -fsS http://127.0.0.1:9100/minio/health/live && exit 0; sleep 1; done; exit 1
+      - name: Migrate
+        env:
+          DATABASE_URL: ${{ env.KARAOKE_TEST_DATABASE_URL }}
+          S3_ENDPOINT: http://127.0.0.1:9100
+          S3_REGION: us-east-1
+          S3_BUCKET: karaoke
+          S3_ACCESS_KEY: karaoke
+          S3_SECRET_KEY: karaoke-local-only
+          WORKER_TOKEN: ci-only-worker-token-0123456789abcdef
+        run: go run ./cmd/api -migrate-only
+      - run: go test ./... -tags=integration -count=1
   python:
     runs-on: ubuntu-latest
     steps:
@@ -15,7 +53,7 @@ jobs:
       - uses: astral-sh/setup-uv@v5
         with: {python-version: '3.11'}
       - run: uv sync --locked --project worker --extra dev
-      - run: uv run --locked --directory worker pytest -m 'not slow'
+      - run: uv run --locked --directory worker pytest -m 'not slow' --strict-markers
   web:
     runs-on: ubuntu-latest
     steps:
@@ -26,3 +64,14 @@ jobs:
         working-directory: web
       - run: npm test && npm run build
         working-directory: web
+      - name: Playwright (Chromium, Firefox, WebKit; fake API, real media path)
+        working-directory: web
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ffmpeg
+          npx playwright install --with-deps chromium firefox webkit
+          npm run test:e2e
+  compose:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose -f deploy/docker-compose.yml config --quiet

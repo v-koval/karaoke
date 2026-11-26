@@ -36,6 +36,23 @@ describe('ProductionPage', () => {
     expect(screen.queryByRole('link', { name: 'Открыть редактор' })).toBeNull()
   })
 
+  it('offers the editor as soon as processing finishes, without a reload', async () => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+      // page load, then the progress polls: processing, processing, needs_editing (sticky)
+      [`GET /v1/productions/${PRODUCTION}`]: [
+        { status: 200, body: production('processing') },
+        { status: 200, body: production('processing') },
+        { status: 200, body: production('needs_editing') },
+      ],
+      'GET /v1/jobs': { status: 200, body: { items: [] } },
+    })
+    render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}`] })} />)
+    expect(await screen.findByRole('heading', { name: 'Калинка' })).toBeInTheDocument()
+    const link = await screen.findByRole('link', { name: 'Открыть редактор' }, { timeout: 5000 })
+    expect(link).toHaveAttribute('href', `/productions/${PRODUCTION}/editor`)
+  })
+
   it('serves the editor route inside the staff shell', async () => {
     stubCanvas()
     vi.stubGlobal('matchMedia', undefined)

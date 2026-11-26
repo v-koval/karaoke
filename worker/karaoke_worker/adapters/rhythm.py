@@ -19,6 +19,7 @@ Unreadable audio is ``invalid_input``; a missing librosa install is
 
 from __future__ import annotations
 
+import logging
 import math
 import warnings
 from decimal import ROUND_HALF_UP, Decimal
@@ -27,6 +28,8 @@ from typing import Any, Sequence
 
 from ..lyrics import seconds_to_ms
 from .base import StageError
+
+log = logging.getLogger("karaoke_worker.rhythm")
 
 SAMPLE_RATE = 22050
 DEFAULT_BPM = 120.0
@@ -49,7 +52,9 @@ def _load(path: Path):
         with warnings.catch_warnings():  # librosa's audioread fallback chatter
             warnings.simplefilter("ignore")
             y, sr = librosa.load(str(path), sr=SAMPLE_RATE, mono=True)
-    except Exception:
+    except Exception as exc:
+        # Local file only (no URLs or tokens): the log keeps the real cause.
+        log.warning("rhythm analysis could not decode %s: %s: %s", Path(path).name, type(exc).__name__, exc)
         raise StageError("invalid_input", "The audio could not be decoded for rhythm analysis", False) from None
     return librosa, y, sr
 

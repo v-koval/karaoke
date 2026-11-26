@@ -54,7 +54,12 @@ export function ProductionPage() {
           )}
         </>
       )}
-      {!error && <JobProgress productionId={id} />}
+      {!error && (
+        <JobProgress
+          productionId={id}
+          onStatus={(status) => setProduction((p) => (p && p.status !== status ? { ...p, status: status as Production['status'] } : p))}
+        />
+      )}
     </div>
   )
 }
