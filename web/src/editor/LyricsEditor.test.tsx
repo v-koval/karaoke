@@ -130,6 +130,17 @@ describe('LyricsEditor keyboard-only editing', () => {
     expect(doc().lines[0].words).toEqual(lyrics().lines[0].words)
   })
 
+  it('explains instead of silently dropping edited line text on split', async () => {
+    const initial = lyrics()
+    initial.lines[0].text = 'Раз-два-три'
+    const user = userEvent.setup()
+    render(<Harness initial={initial} />)
+    await press(user, 'Слова строки 1')
+    await press(user, 'Разделить строку перед словом 3')
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent(/Текст строки не совпадает с её словами/)
+    expect(doc().lines.map((l) => l.text)).toEqual(['Раз-два-три', 'четыре пять'])
+  })
+
   it('shows the warning when untimed words stay on the left line', async () => {
     const initial = lyrics()
     initial.lines[0].words[1] = { text: 'два', start_ms: 2000, end_ms: 2000, confidence: 0.5 }

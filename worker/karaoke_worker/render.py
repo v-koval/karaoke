@@ -241,10 +241,12 @@ def _final_video(r: _Render, source: Mapping[str, Any], wav: Path, cover: Path, 
         commands = [video.visualizer_command(wav, cover, out, visualizer, duration_ms=duration_ms)]
     elif video.can_copy(stream):
         # A copied stream that fails the output check is re-encoded once.
-        commands = [video.source_video_command(local, wav, out, copy=True, duration_ms=duration_ms),
-                    video.source_video_command(local, wav, out, copy=False, duration_ms=duration_ms)]
+        index = video.stream_index(stream)
+        commands = [video.source_video_command(local, wav, out, copy=True, duration_ms=duration_ms, stream_index=index),
+                    video.source_video_command(local, wav, out, copy=False, duration_ms=duration_ms, stream_index=index)]
     else:
-        commands = [video.source_video_command(local, wav, out, copy=False, duration_ms=duration_ms)]
+        commands = [video.source_video_command(local, wav, out, copy=False, duration_ms=duration_ms,
+                                               stream_index=video.stream_index(stream))]
     for i, command in enumerate(commands):
         r.check()
         run_bounded(command, timeout, r.cancel, failure_code="encode_failed")

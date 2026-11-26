@@ -161,6 +161,24 @@ test('an expiring signed video URL is re-resolved in time, keeping position and 
   expect(errors).toEqual([])
 })
 
+test('Play pressed before the signed video URL arrives starts playback once it is ready', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 })
+  const api = new FakeApi()
+  api.fileUrlDelayMs = 2_000
+  await api.install(page)
+  const errors = watchErrors(page)
+  await api.publishInitial()
+  await page.goto(`/packages/${PACKAGE}`)
+  const video = page.locator('video')
+  await page.getByRole('button', { name: 'Воспроизвести' }).click()
+  expect(await video.getAttribute('src')).toBeNull() // still waiting for the URL
+  await expect(page.getByRole('button', { name: 'Пауза' })).toBeVisible()
+  await expect.poll(() => video.evaluate((v: HTMLVideoElement) => !v.paused && v.currentTime > 0.3), {
+    timeout: 15_000, message: 'playback starts by the earlier intent',
+  }).toBe(true)
+  expect(errors).toEqual([])
+})
+
 test('a signed URL refused (403) during active playback is recovered on a fresh URL and playback continues', async ({ page }) => {
   await page.setViewportSize({ width: 1280, height: 900 })
   const api = new FakeApi() // ten-minute URLs: no proactive refresh happens in this test

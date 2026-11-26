@@ -110,12 +110,13 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	productionSvc := productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes,
+		WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel})
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
-		Auth: authSvc,
-		Productions: productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes,
-			WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel}),
+		Auth: authSvc, SecureCookies: cfg.SecureCookies,
+		Productions: productionSvc,
 		Jobs:        jobSvc,
 		WorkerToken: cfg.WorkerToken,
 		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
@@ -124,14 +125,20 @@ func run() error {
 		WebDist: webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
-	// The lease reaper requeues expired leases every 30s (claims also reap).
-	// It stops with the server and is awaited before run returns.
+	// The lease reaper requeues expired leases every 30s (claims also reap);
+	// the deletion janitor retries outstanding storage deletion tasks of
+	// every kind every DELETION_JANITOR_INTERVAL. Both stop with the server
+	// and are awaited before run returns.
 	reaperCtx, stopReaper := context.WithCancel(ctx)
 	var background sync.WaitGroup
-	background.Add(1)
+	background.Add(2)
 	go func() {
 		defer background.Done()
 		jobSvc.RunReaper(reaperCtx, jobs.ReaperInterval)
+	}()
+	go func() {
+		defer background.Done()
+		productionSvc.RunDeletionJanitor(reaperCtx, productions.JanitorOptions{Interval: cfg.DeletionJanitorInterval})
 	}()
 	defer func() {
 		stopReaper()

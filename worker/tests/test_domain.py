@@ -371,3 +371,19 @@ def test_missing_contracts_dir_fails_clearly(tmp_path, monkeypatch):
     finally:
         monkeypatch.delenv("KARAOKE_CONTRACTS_DIR")
         contracts.validator.cache_clear()
+
+
+def test_worker_number_literals_stay_within_the_api_exponent_bound():
+    """Parity with the Go API (contracts.MaxNumberExponent = 400): every float
+    the worker can write through contract_json_dumps has an explicit exponent
+    within ±400, so the API never rejects worker output as out of range, while
+    it does reject zero-mantissa literals such as 0e9999999."""
+    import re
+    from karaoke_worker.contracts import contract_json_dumps
+
+    extremes = [5e-324, 2.2250738585072014e-308, 1.7976931348623157e308, -0.0, 0.0, 1e-300, 1e300, 123456.789]
+    text = contract_json_dumps({"values": extremes})
+    exponents = [int(e) for e in re.findall(r"[eE]([+-]?\d+)", text)]
+    assert exponents and all(-400 <= e <= 400 for e in exponents), exponents
+    with pytest.raises(ValueError):
+        contract_json_dumps({"x": float("inf")})

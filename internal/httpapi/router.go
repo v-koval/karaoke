@@ -16,6 +16,8 @@ import (
 type Dependencies struct {
 	// Auth, when set, mounts /v1/auth routes and session/CSRF middleware.
 	Auth *auth.Service
+	// SecureCookies forces Secure session/CSRF cookies (see config.SecureCookies).
+	SecureCookies bool
 	// Productions, when set together with Auth, mounts /v1/productions routes.
 	Productions productions.API
 	// Jobs, when set together with Auth, mounts the staff /v1/jobs routes and
@@ -44,7 +46,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	if deps.Auth == nil {
 		return withSPA(jsonNotFound(mux), deps.WebDist)
 	}
-	auth.NewHandler(deps.Auth).Register(mux)
+	auth.NewHandler(deps.Auth, auth.HandlerOptions{SecureCookies: deps.SecureCookies}).Register(mux)
 	if deps.Productions != nil {
 		productions.NewHandler(deps.Productions).Register(mux)
 	}

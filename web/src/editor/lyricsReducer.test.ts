@@ -171,6 +171,25 @@ describe('split and merge', () => {
     expect(res.warnings[0]).toMatch(/без корректного времени/)
   })
 
+  it('keeps independently edited line text (punctuation, case) when it maps one part per word', () => {
+    const l = lyrics()
+    l.lines[0].text = 'Раз, ДВА три!'
+    const res = applyLyricsAction(createLyricsHistory(l), { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    const [a, b] = res.history.present.lines
+    expect(a.text).toBe('Раз, ДВА')
+    expect(b.text).toBe('три!')
+    expect(a.words.map((w) => w.text)).toEqual(['Раз', 'два'])
+  })
+
+  it('refuses to split a line whose edited text does not map onto its words, so nothing is lost', () => {
+    const l = lyrics()
+    l.lines[0].text = 'Раз-два-три, огонь!' // two parts for three words: ambiguous
+    const s = createLyricsHistory(l)
+    const res = applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    expect(res.history).toBe(s)
+    expect(res.error).toMatch(/Текст строки не совпадает с её словами/)
+  })
+
   it('refuses a split outside the line, of a line without words, or with a bad or duplicate id', () => {
     const s = h0()
     expect(applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 1000, newId: NEW }).history).toBe(s)

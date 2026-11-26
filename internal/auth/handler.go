@@ -10,9 +10,28 @@ import (
 )
 
 // Handler serves the /v1/auth endpoints.
-type Handler struct{ svc *Service }
+type Handler struct {
+	svc  *Service
+	opts HandlerOptions
+}
 
-func NewHandler(svc *Service) *Handler { return &Handler{svc: svc} }
+// HandlerOptions configures cookie issuing.
+type HandlerOptions struct {
+	// SecureCookies marks the session and CSRF cookies Secure on every
+	// response (SECURE_COOKIES=true), for deployments where TLS ends at a
+	// proxy and the API itself sees plain HTTP. Without it cookies are Secure
+	// only on direct TLS connections; forwarded-protocol headers are never
+	// trusted because clients can send them.
+	SecureCookies bool
+}
+
+func NewHandler(svc *Service, opts ...HandlerOptions) *Handler {
+	h := &Handler{svc: svc}
+	if len(opts) > 0 {
+		h.opts = opts[0]
+	}
+	return h
+}
 
 // Register adds the auth routes to mux.
 func (h *Handler) Register(mux *http.ServeMux) {
@@ -35,8 +54,8 @@ func clientIP(r *http.Request) string {
 	return host
 }
 
-func setCookies(w http.ResponseWriter, r *http.Request, session, csrf string, expires time.Time, maxAge int) {
-	secure := r.TLS != nil
+func (h *Handler) setCookies(w http.ResponseWriter, r *http.Request, session, csrf string, expires time.Time, maxAge int) {
+	secure := h.opts.SecureCookies || r.TLS != nil
 	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: session, Path: "/", HttpOnly: true,
 		SameSite: http.SameSiteLaxMode, Secure: secure, Expires: expires, MaxAge: maxAge})
 	http.SetCookie(w, &http.Cookie{Name: CSRFCookie, Value: csrf, Path: "/", HttpOnly: false,
@@ -70,7 +89,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Internal error")
 		return
 	}
-	setCookies(w, r, res.SessionToken, res.CSRFToken, res.ExpiresAt, int(h.svc.TTL().Seconds()))
+	h.setCookies(w, r, res.SessionToken, res.CSRFToken, res.ExpiresAt, int(h.svc.TTL().Seconds()))
 	writeJSON(w, http.StatusOK, res.User)
 }
 
@@ -81,7 +100,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Internal error")
 		return
 	}
-	setCookies(w, r, "", "", time.Unix(0, 0), -1)
+	h.setCookies(w, r, "", "", time.Unix(0, 0), -1)
 	w.WriteHeader(http.StatusNoContent)
 }
 

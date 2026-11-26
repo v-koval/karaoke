@@ -588,6 +588,70 @@ describe('playback intent across source swaps', () => {
   })
 })
 
+describe('play requested before the video is ready', () => {
+  const URL1 = 'http://storage.example/final.mp4?X-Amz-Signature=one'
+  const play = () => vi.mocked(HTMLMediaElement.prototype.play)
+  // The default play() mock follows the HTML spec: on an element without a
+  // source (networkState NETWORK_EMPTY) play() leaves it unpaused, and the
+  // source set later starts playing by itself. The real-browser proof is the
+  // e2e test "Play pressed before the signed video URL arrives".
+  const pause = () => vi.mocked(HTMLMediaElement.prototype.pause)
+
+  it('hands a Play clicked before the signed URL arrives to the element and never undoes it', async () => {
+    let release: (r: Response) => void = () => {}
+    const pending = new Promise<Response>((r) => (release = r))
+    stubFetch({ [WORDS]: { status: 200, body: LYRICS }, [VIDEO_URL]: () => pending })
+    render(<KaraokePlayer packageId={PKG} />)
+    await settle()
+    expect(video().getAttribute('src')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    await act(async () => {})
+    expect(screen.getByRole('button', { name: 'Пауза' })).toBeInTheDocument() // intent is "play"
+    expect(play()).toHaveBeenCalledTimes(1)
+    expect(video().paused).toBe(false)
+    pause().mockClear()
+    release(new Response(JSON.stringify({ url: URL1, expires_at: new Date(BASE + 600_000).toISOString() }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }))
+    await settle()
+    expect(video().getAttribute('src')).toBe(URL1)
+    act(() => {
+      video().dispatchEvent(new Event('loadstart'))
+      video().dispatchEvent(new Event('loadedmetadata'))
+    })
+    expect(pause()).not.toHaveBeenCalled()
+    expect(video().paused).toBe(false)
+    expect(screen.getByRole('button', { name: 'Пауза' })).toBeInTheDocument()
+  })
+
+  it('a pause or hidden tab before the first metadata still wins', async () => {
+    let release: (r: Response) => void = () => {}
+    const pending = new Promise<Response>((r) => (release = r))
+    stubFetch({ [WORDS]: { status: 200, body: LYRICS }, [VIDEO_URL]: () => pending })
+    render(<KaraokePlayer packageId={PKG} />)
+    await settle()
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Пауза' }))
+    release(new Response(JSON.stringify({ url: URL1, expires_at: new Date(BASE + 600_000).toISOString() }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }))
+    await settle()
+    play().mockClear()
+    act(() => video().dispatchEvent(new Event('loadedmetadata')))
+    expect(play()).not.toHaveBeenCalled()
+  })
+
+  it('Play during delayed metadata keeps playing when the metadata arrives', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    await act(async () => {})
+    play().mockClear()
+    act(() => video().dispatchEvent(new Event('loadedmetadata')))
+    expect(video().paused).toBe(false)
+    expect(screen.getByRole('button', { name: 'Пауза' })).toBeInTheDocument()
+  })
+})
+
 describe('package player page', () => {
   const PACKAGE = {
     id: PKG, production_id: PRODUCTION, revision_id: REV, version: 2, render_config_hash: 'h'.repeat(64),

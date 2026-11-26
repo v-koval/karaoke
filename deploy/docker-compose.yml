@@ -99,6 +99,11 @@ services:
       # Copied into the parameters of every new pipeline (visible on its jobs).
       ASR_WHISPER_MODEL: ${KARAOKE_ASR_WHISPER_MODEL:-small}
       DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
+      # true when TLS ends at a reverse proxy: session and CSRF cookies are then
+      # always Secure (the API never trusts X-Forwarded-Proto).
+      SECURE_COOKIES: ${KARAOKE_SECURE_COOKIES:-false}
+      # Background retry of storage deletion tasks (1s..24h).
+      DELETION_JANITOR_INTERVAL: ${KARAOKE_DELETION_JANITOR_INTERVAL:-5m}
       # First admin: set both (password >= 12 chars) for the first start only.
       ADMIN_EMAIL: ${KARAOKE_ADMIN_EMAIL:-}
       ADMIN_PASSWORD: ${KARAOKE_ADMIN_PASSWORD:-}

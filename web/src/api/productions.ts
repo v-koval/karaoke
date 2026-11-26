@@ -26,6 +26,8 @@ export interface Production {
 }
 
 export interface CreateProductionInput {
+  /** Client-generated UUID: a retried create returns the same production. */
+  id?: string
   title: string
   artist: string
   language: Language

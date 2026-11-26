@@ -147,6 +147,12 @@ func (s *Service) Create(ctx context.Context, actor auth.User, in CreateInput) (
 	if err := checkLanguage(in.Language); err != nil {
 		return Production{}, err
 	}
+	if in.ID != "" {
+		if !uuidRe.MatchString(in.ID) {
+			return Production{}, invalid("invalid_id", "id must be a UUID")
+		}
+		in.ID = strings.ToLower(in.ID)
+	}
 	return s.repo.Create(ctx, actor.ID, in)
 }
 

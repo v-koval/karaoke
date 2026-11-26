@@ -48,6 +48,13 @@ type Config struct {
 	// htdemucs). Existing jobs keep the values they were created with.
 	WhisperModel string
 	DemucsModel  string
+	// SecureCookies forces Secure session/CSRF cookies (SECURE_COOKIES=true)
+	// when TLS terminates at a proxy in front of the API.
+	SecureCookies bool
+	// DeletionJanitorInterval is how often the API retries outstanding
+	// storage deletion tasks in the background (DELETION_JANITOR_INTERVAL,
+	// default 5m, between 1s and 24h).
+	DeletionJanitorInterval time.Duration
 }
 
 func required(name string) (string, error) {
@@ -170,6 +177,21 @@ func Load() (Config, error) {
 	c.DemucsModel = withDefault("DEMUCS_MODEL", "htdemucs")
 	if !demucsModelRe.MatchString(c.DemucsModel) {
 		return Config{}, fmt.Errorf("DEMUCS_MODEL must be a short lowercase model name such as htdemucs")
+	}
+	switch os.Getenv("SECURE_COOKIES") {
+	case "", "false":
+	case "true":
+		c.SecureCookies = true
+	default:
+		return Config{}, fmt.Errorf("SECURE_COOKIES must be true or false")
+	}
+	c.DeletionJanitorInterval = 5 * time.Minute
+	if v := os.Getenv("DELETION_JANITOR_INTERVAL"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < time.Second || d > 24*time.Hour {
+			return Config{}, fmt.Errorf("DELETION_JANITOR_INTERVAL must be a duration between 1s and 24h")
+		}
+		c.DeletionJanitorInterval = d
 	}
 	switch v := os.Getenv("WEB_DIST"); v {
 	case "":

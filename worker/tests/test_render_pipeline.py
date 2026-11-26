@@ -112,8 +112,9 @@ class Media:
 
     def __init__(self):
         self.renders, self.commands = [], []
-        self.source_video = {"codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
+        self.source_video = {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
                              "height": 720, "avg_frame_rate": "30/1"}
+        self.source_streams = None
 
     def render(self, score, soundfont, workdir, *, duration_ms, timeout, cancel_event):
         assert Path(soundfont).read_bytes() == SF_BYTES
@@ -146,7 +147,8 @@ class Media:
             return {"streams": [{"codec_type": "audio", "codec_name": "flac", "duration": dur}], "format": {}}
         if name.endswith(".m4a"):
             return {"streams": [{"codec_type": "audio", "codec_name": "aac", "duration": dur}], "format": {}}
-        return {"streams": [self.source_video, {"codec_type": "audio", "codec_name": "mp3"}], "format": {}}
+        return {"streams": self.source_streams or [self.source_video, {"index": 1, "codec_type": "audio", "codec_name": "mp3"}],
+                "format": {}}
 
 
 @pytest.fixture
@@ -209,8 +211,20 @@ def test_video_source_copies_compatible_video_with_new_audio_only(api, client, s
     run("render_package", job, client, settings)
     assert SRC_KEY in api.gets
     cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
-    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"] == ["0:v:0", "1:a:0"]
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"] == ["0:0", "1:a:0"]
     assert cmd[cmd.index("-c:v") + 1] == "copy"
+
+
+def test_video_source_with_cover_art_first_maps_the_real_picture(api, client, settings, media):
+    media.source_streams = [
+        {"index": 0, "codec_type": "video", "codec_name": "png", "width": 48, "height": 48, "disposition": {"attached_pic": 1}},
+        {"index": 1, "codec_type": "audio", "codec_name": "aac"},
+        dict(media.source_video, index=2),
+    ]
+    job = package_job(source={"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000})
+    run("render_package", job, client, settings)
+    cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"] == ["0:2", "1:a:0"]
 
 
 def test_video_source_incompatible_codec_is_transcoded(api, client, settings, media, monkeypatch):

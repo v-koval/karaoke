@@ -2,7 +2,9 @@
 
 Every command maps exactly two streams: the picture and the newly synthesized
 accompaniment (``1:a:0`` / ``2:a:0``). The source's own audio is never mapped,
-so no published medium can contain it.
+so no published medium can contain it. A source picture is mapped by the
+absolute FFprobe index of the stream :func:`video_stream` selected (``0:N``),
+never by ``0:v:0``, which would be cover art when that comes first.
 
 * Video sources: a compatible H.264 stream (``yuv420p``, at most 1920x1080) is
   copied; anything else is re-encoded with libx264 (scaled down to fit
@@ -71,6 +73,14 @@ def video_stream(body: Mapping[str, Any]) -> dict | None:
     return None
 
 
+def stream_index(stream: Mapping[str, Any]) -> int:
+    """The absolute FFprobe ``index`` of a probed stream."""
+    index = stream.get("index")
+    if isinstance(index, bool) or not isinstance(index, int) or index < 0:
+        raise StageError("invalid_probe", "FFprobe did not report the video stream index", False)
+    return index
+
+
 def _int(v: Any) -> int:
     try:
         return int(v)
@@ -88,9 +98,11 @@ def _output_args(out: Path, duration_ms: int) -> list[str]:
             "-map_metadata", "-1", "-map_chapters", "-1", "-dn", "-sn", str(out)]
 
 
-def source_video_command(source: Path, audio: Path, out: Path, *, copy: bool, duration_ms: int) -> list[str]:
-    """Original picture plus the synthesized accompaniment; the source audio is never mapped."""
-    cmd = ["ffmpeg", "-nostdin", "-y", "-i", str(source), "-i", str(audio), "-map", "0:v:0", "-map", "1:a:0"]
+def source_video_command(source: Path, audio: Path, out: Path, *, copy: bool, duration_ms: int,
+                         stream_index: int) -> list[str]:
+    """The selected source picture (absolute stream ``stream_index``) plus the
+    synthesized accompaniment; the source audio is never mapped."""
+    cmd = ["ffmpeg", "-nostdin", "-y", "-i", str(source), "-i", str(audio), "-map", f"0:{int(stream_index)}", "-map", "1:a:0"]
     if copy:
         cmd += ["-c:v", "copy"]
     else:

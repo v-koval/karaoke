@@ -31,10 +31,37 @@ func scanProduction(r rowScanner) (Production, error) {
 	return p, err
 }
 
+var errProductionIDInUse = conflict("production_id_in_use", "This production id is already used by another production")
+
+// Create inserts a production. With a client id it is idempotent: a
+// concurrent or repeated insert of the same id finds the committed row
+// (ON CONFLICT DO NOTHING waits for it) and returns it only if the same user
+// created it with the same metadata; anything else is production_id_in_use,
+// which reveals nothing about the existing row.
 func (r *Repository) Create(ctx context.Context, createdBy string, in CreateInput) (Production, error) {
-	return scanProduction(r.pool.QueryRow(ctx, `
+	if in.ID == "" {
+		return scanProduction(r.pool.QueryRow(ctx, `
 INSERT INTO productions (title, artist, language, created_by) VALUES ($1, $2, $3, $4::uuid)
 RETURNING `+productionCols, in.Title, in.Artist, in.Language, createdBy))
+	}
+	p, err := scanProduction(r.pool.QueryRow(ctx, `
+INSERT INTO productions (id, title, artist, language, created_by) VALUES ($1::uuid, $2, $3, $4, $5::uuid)
+ON CONFLICT (id) DO NOTHING
+RETURNING `+productionCols, in.ID, in.Title, in.Artist, in.Language, createdBy))
+	if !errors.Is(err, errNoRows) {
+		return p, err
+	}
+	p, err = scanProduction(r.pool.QueryRow(ctx, `SELECT `+productionCols+` FROM productions WHERE id = $1::uuid`, in.ID))
+	if errors.Is(err, errNoRows) {
+		return Production{}, errProductionIDInUse
+	}
+	if err != nil {
+		return Production{}, err
+	}
+	if p.CreatedBy != createdBy || p.Title != in.Title || p.Artist != in.Artist || p.Language != in.Language {
+		return Production{}, errProductionIDInUse
+	}
+	return p, nil
 }
 
 // List returns productions newest first; a non-empty createdBy filters to that creator.
@@ -409,42 +436,116 @@ const maxDeleteErrLen = 1000
 
 // ProcessDeletion runs one deletion task while holding its row lock, so it is
 // serialized with CompleteSource (which removes a task for a key it is about
-// to re-create). A task whose key is a live source is obsolete and dropped
+// to re-create). A task whose key is live again is obsolete and dropped
 // without touching storage. On delete failure the attempt and error are kept.
 // It reports whether the task is still pending.
 func (r *Repository) ProcessDeletion(ctx context.Context, id string, del func(context.Context, string) error) (bool, error) {
+	outcome, err := r.processDeletion(ctx, id, del, false)
+	return outcome == deletionFailed || outcome == deletionRefused, err
+}
+
+type deletionOutcome int
+
+const (
+	deletionGone deletionOutcome = iota // no such task (already processed)
+	deletionDone
+	deletionFailed
+	deletionDropped
+	deletionRefused
+	deletionSkipped
+)
+
+const refusedDeletion = "refused: the key is not in a deletable prefix (sources/, cover-uploads/, soundfonts/uploads/)"
+
+// processDeletion is ProcessDeletion's body. With skipLocked a task locked by
+// a concurrent request is skipped instead of awaited (background janitor).
+// The liveness guard covers every table that names a storage object: a live
+// source, any asset (covers, package files) and any stored SoundFont. A key
+// outside deletablePrefixes is never deleted: the task keeps an error for an
+// operator.
+func (r *Repository) processDeletion(ctx context.Context, id string, del func(context.Context, string) error, skipLocked bool) (deletionOutcome, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return false, err
+		return deletionGone, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	lock := "FOR UPDATE OF t"
+	if skipLocked {
+		lock += " SKIP LOCKED"
+	}
 	var key string
 	var live bool
 	err = tx.QueryRow(ctx, `
-SELECT t.storage_key, EXISTS (SELECT 1 FROM sources s WHERE s.storage_key = t.storage_key AND s.deleted_at IS NULL)
-FROM deletion_tasks t WHERE t.id = $1::uuid FOR UPDATE OF t`, id).Scan(&key, &live)
+SELECT t.storage_key,
+  EXISTS (SELECT 1 FROM sources s WHERE s.storage_key = t.storage_key AND s.deleted_at IS NULL)
+  OR EXISTS (SELECT 1 FROM assets a WHERE a.storage_key = t.storage_key)
+  OR EXISTS (SELECT 1 FROM soundfonts f WHERE f.storage_key = t.storage_key)
+FROM deletion_tasks t WHERE t.id = $1::uuid `+lock, id).Scan(&key, &live)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-	pending := false
-	if live {
-		_, err = tx.Exec(ctx, `DELETE FROM deletion_tasks WHERE id = $1::uuid`, id)
-	} else if derr := del(ctx, key); derr != nil {
-		pending = true
-		msg := derr.Error()
-		if len(msg) > maxDeleteErrLen {
-			msg = msg[:maxDeleteErrLen]
+		if skipLocked {
+			// Either processed meanwhile or locked by a request: both are left alone.
+			return deletionSkipped, nil
 		}
-		log.Printf("productions: delete object failed (task %s): %v", id, derr)
-		_, err = tx.Exec(ctx, `UPDATE deletion_tasks SET attempts = attempts + 1, last_error = $2 WHERE id = $1::uuid`, id, msg)
-	} else {
-		_, err = tx.Exec(ctx, `DELETE FROM deletion_tasks WHERE id = $1::uuid`, id)
+		return deletionGone, nil
 	}
 	if err != nil {
-		return false, err
+		return deletionGone, err
 	}
-	return pending, tx.Commit(ctx)
+	var outcome deletionOutcome
+	switch {
+	case live:
+		outcome = deletionDropped
+		_, err = tx.Exec(ctx, `DELETE FROM deletion_tasks WHERE id = $1::uuid`, id)
+	case !deletableKey(key):
+		outcome = deletionRefused
+		log.Printf("productions: deletion task %s refused for key %q", id, key)
+		_, err = tx.Exec(ctx, `UPDATE deletion_tasks SET last_error = $2 WHERE id = $1::uuid`, id, refusedDeletion)
+	default:
+		if derr := del(ctx, key); derr != nil {
+			outcome = deletionFailed
+			msg := derr.Error()
+			if len(msg) > maxDeleteErrLen {
+				msg = msg[:maxDeleteErrLen]
+			}
+			log.Printf("productions: delete object failed (task %s): %v", id, derr)
+			_, err = tx.Exec(ctx, `UPDATE deletion_tasks SET attempts = attempts + 1, last_error = $2 WHERE id = $1::uuid`, id, msg)
+		} else {
+			outcome = deletionDone
+			_, err = tx.Exec(ctx, `DELETE FROM deletion_tasks WHERE id = $1::uuid`, id)
+		}
+	}
+	if err != nil {
+		return deletionGone, err
+	}
+	return outcome, tx.Commit(ctx)
+}
+
+// deletionCandidates lists up to limit task ids for the janitor: tasks in a
+// deletable prefix, least attempted and oldest first, plus tasks outside it
+// that have not been refused yet (so they are refused once, not every sweep).
+// scope, when non-empty, restricts the keys to those prefixes.
+func (r *Repository) deletionCandidates(ctx context.Context, limit int, scope []string) ([]string, error) {
+	if scope == nil {
+		scope = []string{}
+	}
+	rows, err := r.pool.Query(ctx, `
+SELECT id::text FROM deletion_tasks t
+WHERE (cardinality($2::text[]) = 0 OR EXISTS (SELECT 1 FROM unnest($2::text[]) p WHERE starts_with(t.storage_key, p)))
+  AND (EXISTS (SELECT 1 FROM unnest($3::text[]) p WHERE starts_with(t.storage_key, p))
+       OR t.last_error IS DISTINCT FROM $4)
+ORDER BY attempts, created_at, id
+LIMIT $1`, limit, scope, deletablePrefixes, refusedDeletion)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }

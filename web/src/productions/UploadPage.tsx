@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { newId } from '../editor/scoreReducer'
 import { Link, useNavigate } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import {
@@ -49,6 +50,9 @@ function uploadErrorText(err: unknown): string {
       case 0:
         return 'Нет связи с сервером. Проверьте подключение и повторите.'
       case 409:
+        if (err.code === 'production_id_in_use') {
+          return 'Постановка из этой попытки уже создана с другими данными (предыдущий запрос дошёл до сервера). Откройте список постановок или перезагрузите страницу.'
+        }
         return 'У этой постановки уже есть исходник или загрузка устарела. Начните заново.'
       case 413:
         return 'Файл слишком большой для загрузки.'
@@ -79,6 +83,9 @@ export function UploadPage() {
   const [notice, setNotice] = useState<string | null>(null)
   // A production created by an earlier, interrupted attempt is reused.
   const createdId = useRef<string | null>(null)
+  // One client-generated production id per form attempt: if the create
+  // response is lost, the retry gets the same production, not a duplicate.
+  const attemptId = useRef<string>(newId())
   const ctrl = useRef<AbortController | null>(null)
 
   useEffect(() => () => ctrl.current?.abort(), [])
@@ -102,7 +109,7 @@ export function UploadPage() {
       let id = createdId.current
       if (!id) {
         setStage('creating')
-        const production = await createProduction({ title: title.trim(), artist: artist.trim(), language }, signal)
+        const production = await createProduction({ id: attemptId.current, title: title.trim(), artist: artist.trim(), language }, signal)
         id = production.id
         createdId.current = id
       }

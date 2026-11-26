@@ -70,7 +70,7 @@ describe('UploadPage', () => {
 
     expect(await screen.findByText('Страница постановки')).toBeInTheDocument()
     const create = callsTo(fetchMock, 'POST', '/v1/productions')[0][1]!
-    expect(JSON.parse(String(create.body))).toEqual({ title: 'Песня', artist: 'Группа', language: 'ru' })
+    expect(JSON.parse(String(create.body))).toEqual({ id: expect.stringMatching(/^[0-9a-f-]{36}$/), title: 'Песня', artist: 'Группа', language: 'ru' })
     expect(new Headers(create.headers).get('X-CSRF-Token')).toBe('c1')
     const req = callsTo(fetchMock, 'POST', '/v1/productions/p1/source-upload')[0][1]!
     expect(JSON.parse(String(req.body))).toEqual({ filename: 'song.mp3', content_type: 'audio/mpeg', size: 4 })
@@ -148,5 +148,42 @@ describe('UploadPage', () => {
     await user.click(screen.getByRole('button', { name: 'Загрузить' }))
     await waitFor(() => expect(FakeXHR.instances).toHaveLength(2))
     expect(callsTo(fetchMock, 'POST', '/v1/productions')).toHaveLength(1)
+  })
+
+  it('retries a create whose response was lost with the same production id (no duplicate)', async () => {
+    const fetchMock = routes({
+      'POST /v1/productions': [
+        () => Promise.reject(new TypeError('Failed to fetch')), // the server may have created it
+        { status: 201, body: production },
+      ] as unknown as RouteReply,
+    })
+    const user = userEvent.setup()
+    renderUpload()
+    await fill(user)
+    await user.click(screen.getByRole('button', { name: 'Загрузить' }))
+    expect(await screen.findByRole('alert')).toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: 'Загрузить' }))
+    await waitFor(() => expect(FakeXHR.instances).toHaveLength(1))
+    const creates = callsTo(fetchMock, 'POST', '/v1/productions').map(([, init]) => JSON.parse(String(init?.body)))
+    expect(creates).toHaveLength(2)
+    expect(creates[0].id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+    expect(creates[1]).toEqual(creates[0])
+  })
+
+  it('explains when the attempt id is already used with other metadata', async () => {
+    routes({
+      'POST /v1/productions': [
+        () => Promise.reject(new TypeError('Failed to fetch')),
+        { status: 409, body: { code: 'production_id_in_use', message: 'x' } },
+      ] as unknown as RouteReply,
+    })
+    const user = userEvent.setup()
+    renderUpload()
+    await fill(user)
+    await user.click(screen.getByRole('button', { name: 'Загрузить' }))
+    await screen.findByRole('alert')
+    await user.type(screen.getByLabelText('Название'), ' 2')
+    await user.click(screen.getByRole('button', { name: 'Загрузить' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Постановка из этой попытки уже создана с другими данными')
   })
 })

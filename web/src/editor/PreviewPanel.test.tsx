@@ -268,6 +268,49 @@ describe('PreviewPanel synchronized playback', () => {
     expect(el.paused).toBe(false)
   })
 
+  it('a slower Original URL that resolves after a newer Synth choice is ignored', async () => {
+    let release: (r: Response) => void = () => {}
+    const slow = new Promise<Response>((r) => (release = r))
+    const { fetchMock } = await rendered({ [SOURCE_URL]: () => slow })
+    const el = audio()
+    loaded(el)
+    el.currentTime = 4
+    await act(async () => {
+      await el.play()
+    })
+    fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' })) // waits for the source URL
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Синтез' })) // newer choice, URL already known
+    await settle()
+    expect(screen.getByRole('radio', { name: 'Синтез' })).toBeChecked()
+    // The old request now answers (even with a 401): it must change nothing.
+    release(new Response(JSON.stringify({ code: 'unauthenticated', message: 'x' }), { status: 401, headers: { 'Content-Type': 'application/json' } }))
+    await settle()
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/source-url`)).toHaveLength(1)
+    expect(el.getAttribute('src')).toBe('http://s3/preview.wav?sig=1')
+    expect(screen.getByRole('radio', { name: 'Синтез' })).toBeChecked()
+    expect(screen.queryByRole('alert')).toBeNull()
+    loaded(el)
+    expect(el.currentTime).toBe(4) // position kept across the abandoned switch
+    expect(el.paused).toBe(false) // and the play state
+  })
+
+  it('a slower Original URL that resolves successfully after a newer Synth choice does not switch back', async () => {
+    let release: (r: Response) => void = () => {}
+    const slow = new Promise<Response>((r) => (release = r))
+    await rendered({ [SOURCE_URL]: () => slow })
+    const el = audio()
+    loaded(el)
+    fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Синтез' }))
+    await settle()
+    release(new Response(JSON.stringify({ url: 'http://s3/source.mp3?sig=1', expires_at: '' }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    await settle()
+    expect(el.getAttribute('src')).toBe('http://s3/preview.wav?sig=1')
+    expect(screen.getByRole('radio', { name: 'Синтез' })).toBeChecked()
+  })
+
   it('seeks within the range through the position slider in both modes', async () => {
     await rendered()
     const el = audio()

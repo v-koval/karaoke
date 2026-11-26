@@ -75,6 +75,8 @@ export class FakeApi {
   readonly signedUrls: string[] = []
   /** Identifies this test's URLs to the storage stand-in's /control endpoint. */
   readonly storageToken = Math.random().toString(36).slice(2)
+  /** Delay before the signed video URL is answered (a slow API). */
+  fileUrlDelayMs = 0
   readonly unexpected: string[] = []
   readonly renderBodies: unknown[] = []
   readonly children: Array<{ parent: string; body: Record<string, unknown> }> = []
@@ -207,6 +209,7 @@ export class FakeApi {
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}`) return json(200, this.packageBody(true))
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/files/lyrics/words.json`) return json(200, this.published.revision.lyrics)
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/file-url/video/final.mp4`) {
+      if (this.fileUrlDelayMs > 0) await new Promise((r) => setTimeout(r, this.fileUrlDelayMs))
       const expires = Date.now() + this.signedTtlMs
       const url = `${SIGNED_VIDEO_URL}&exp=${expires}&n=${this.signedUrls.length + 1}&t=${this.storageToken}`
       this.signedUrls.push(url)

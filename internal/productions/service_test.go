@@ -909,3 +909,80 @@ func TestHTTPWorkflow(t *testing.T) {
 		t.Fatalf("list %d %v", code, list)
 	}
 }
+
+// A client-chosen production id makes creation idempotent: a retried request
+// (e.g. after a lost response) returns the same production instead of a
+// duplicate, concurrent identical requests create one row, and an id cannot
+// be reused with other metadata or by another user (nothing is leaked).
+func TestCreateWithClientIDIsIdempotent(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	ed, other := e.user(t, "editor"), e.user(t, "editor")
+	id := newUUIDForTest(t)
+	in := CreateInput{ID: id, Title: "Калинка", Artist: "Народная", Language: "ru"}
+	first, err := e.svc.Create(ctx, ed, in)
+	if err != nil || first.ID != id || first.Title != "Калинка" {
+		t.Fatalf("create %+v %v", first, err)
+	}
+	again, err := e.svc.Create(ctx, ed, in)
+	if err != nil || again.ID != id || !again.CreatedAt.Equal(first.CreatedAt) {
+		t.Fatalf("repeat %+v %v", again, err)
+	}
+	// Concurrent identical creates with a fresh id: exactly one row.
+	id2 := newUUIDForTest(t)
+	var wg sync.WaitGroup
+	errs := make([]error, 6)
+	ids := make([]string, 6)
+	for i := range errs {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			p, err := e.svc.Create(ctx, ed, CreateInput{ID: id2, Title: "Song", Artist: "", Language: "en"})
+			ids[i], errs[i] = p.ID, err
+		}(i)
+	}
+	wg.Wait()
+	for i := range errs {
+		if errs[i] != nil || ids[i] != id2 {
+			t.Fatalf("concurrent %d: %v %s", i, errs[i], ids[i])
+		}
+	}
+	if n := e.count(t, `SELECT count(*) FROM productions WHERE id = $1::uuid`, id2); n != 1 {
+		t.Fatalf("rows %d", n)
+	}
+	// Same id, different metadata: conflict, the stored production is unchanged.
+	_, err = e.svc.Create(ctx, ed, CreateInput{ID: id, Title: "Другая", Artist: "Народная", Language: "ru"})
+	var pe *Error
+	if !errors.As(err, &pe) || pe.Kind != KindConflict || pe.Code != "production_id_in_use" {
+		t.Fatalf("altered metadata: %v", err)
+	}
+	// Another user cannot claim or read it through the id.
+	_, err = e.svc.Create(ctx, other, in)
+	if !errors.As(err, &pe) || pe.Code != "production_id_in_use" || strings.Contains(pe.Message, "Калинка") {
+		t.Fatalf("other user: %v", err)
+	}
+	if got, err := e.svc.Get(ctx, ed, id); err != nil || got.Title != "Калинка" {
+		t.Fatalf("stored %+v %v", got, err)
+	}
+	// Without an id the old behaviour stays: every call creates a production.
+	a, err1 := e.svc.Create(ctx, ed, CreateInput{Title: "Plain", Language: "en"})
+	b, err2 := e.svc.Create(ctx, ed, CreateInput{Title: "Plain", Language: "en"})
+	if err1 != nil || err2 != nil || a.ID == b.ID {
+		t.Fatalf("plain creates %v %v", err1, err2)
+	}
+	if _, err := e.svc.Create(ctx, ed, CreateInput{ID: "not-a-uuid", Title: "x", Language: "en"}); !errors.As(err, &pe) || pe.Kind != KindInvalid {
+		t.Fatalf("bad id: %v", err)
+	}
+}
+
+func newUUIDForTest(t *testing.T) string {
+	t.Helper()
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		t.Fatal(err)
+	}
+	b[6] = b[6]&0x0f | 0x40
+	b[8] = b[8]&0x3f | 0x80
+	h := hex.EncodeToString(b)
+	return h[0:8] + "-" + h[8:12] + "-" + h[12:16] + "-" + h[16:20] + "-" + h[20:]
+}

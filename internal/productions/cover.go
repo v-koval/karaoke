@@ -350,6 +350,12 @@ func (r *Repository) completeCover(ctx context.Context, a coverAttachment) (Cove
 		}
 		return res, nil, tx.Commit(ctx)
 	}
+	// Completions of different tickets with identical bytes target the same
+	// final key: serialize them per key, so the later one finds and reuses the
+	// asset the earlier one committed (no second copy, no unique violation).
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, a.FinalKey); err != nil {
+		return CoverResult{}, nil, err
+	}
 	var c Cover
 	created := false
 	err = scanCover(tx.QueryRow(ctx, `SELECT `+coverCols+` FROM assets a

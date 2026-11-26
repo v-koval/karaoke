@@ -107,24 +107,43 @@ function split(lyrics: Lyrics, li: number, atMs: number, id: string): Outcome {
     return { error: `Точка разделения должна быть внутри строки (${line.start_ms}–${line.end_ms} мс)` }
   }
   if (line.words.length === 0) return { error: 'В строке нет слов — разделять нечего' }
+  // The line text may have been edited independently (punctuation, case). It
+  // is split losslessly when it has one whitespace-separated part per word;
+  // otherwise the split is refused rather than regenerating the text from the
+  // words and silently dropping the edit.
+  const parts = line.text.trim().split(/\s+/).filter(Boolean)
+  if (parts.length !== line.words.length) {
+    return {
+      error: `Текст строки не совпадает с её словами (${parts.length} част. текста, ${line.words.length} слов): ` +
+        'исправьте текст строки или слова так, чтобы каждому слову соответствовала одна часть, затем разделите строку',
+    }
+  }
   const left: Word[] = []
   const right: Word[] = []
+  const leftParts: string[] = []
+  const rightParts: string[] = []
   let untimed = 0
-  for (const w of line.words) {
+  line.words.forEach((w, i) => {
     const placeable = timed(w) && w.start_ms >= line.start_ms && w.end_ms <= line.end_ms
     if (!placeable) {
       untimed++
       left.push(w)
-    } else if ((w.start_ms + w.end_ms) / 2 < atMs) left.push(w)
-    else right.push(w)
-  }
+      leftParts.push(parts[i])
+    } else if ((w.start_ms + w.end_ms) / 2 < atMs) {
+      left.push(w)
+      leftParts.push(parts[i])
+    } else {
+      right.push(w)
+      rightParts.push(parts[i])
+    }
+  })
   // Keep both lines valid: the boundary may not cut a timed word.
   const lastLeftEnd = Math.max(line.start_ms, ...left.filter(timed).map((w) => w.end_ms))
   const firstRightStart = Math.min(line.end_ms, ...right.map((w) => w.start_ms))
   const boundary = Math.min(Math.max(atMs, lastLeftEnd), firstRightStart)
   if (boundary <= line.start_ms || boundary >= line.end_ms) return { error: 'Обе части строки должны иметь ненулевую длительность' }
-  const first: Line = { ...line, text: joinWords(left), end_ms: boundary, words: left }
-  const second: Line = { id, text: joinWords(right), start_ms: boundary, end_ms: line.end_ms, confidence: line.confidence, words: right }
+  const first: Line = { ...line, text: leftParts.join(' '), end_ms: boundary, words: left }
+  const second: Line = { id, text: rightParts.join(' '), start_ms: boundary, end_ms: line.end_ms, confidence: line.confidence, words: right }
   const lines = lyrics.lines.slice()
   lines.splice(li, 1, first, second)
   const warnings = untimed

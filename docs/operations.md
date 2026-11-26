@@ -51,6 +51,10 @@ on fatal errors and source swaps): a pause from the player button or the
 native controls, or hiding the tab, while a new source is loading cancels the
 automatic resume. Packages longer than ten minutes therefore play through
 without user action.
+The editor's cover preview uses the same ten-minute signed URLs: it re-lists
+the covers one minute before the selected cover's URL expires, and after an
+image load error re-lists once (a second error shows a message instead of
+retrying again); the cover selection itself is never changed by a refresh.
 
 Endpoints: the API and worker reach MinIO as `http://minio:9000`
 (`S3_ENDPOINT`; worker URLs are signed for it). Browsers load signed URLs from
@@ -226,11 +230,38 @@ WARNING) or job payloads. Docker's `json-file` driver keeps the logs; set
 
 An admin removes a production's source with `DELETE
 /v1/productions/{id}/source`: active jobs are cancelled, the source is
-detached and its object deleted (a failed object deletion is kept as a
-durable task and retried on the next call). It is refused (`409
-has_packages`) while published packages depend on the production. Working
-assets (stems, drafts) stay under `productions/{id}/working/` until the
-production is removed.
+detached and its object deleted. It is refused (`409 has_packages`) while
+published packages depend on the production. Working assets (stems, drafts)
+stay under `productions/{id}/working/` until the production is removed.
+
+Every storage deletion (a detached source, and the consumed upload targets
+of sources, covers and SoundFonts) is first recorded in `deletion_tasks`. A
+failed delete keeps the task with `attempts` and `last_error`, and the API's
+**deletion janitor** retries all tasks in the background: once at start and
+then every `DELETION_JANITOR_INTERVAL` (Compose `KARAOKE_DELETION_JANITOR_INTERVAL`,
+default `5m`, 1 s to 24 h), at most 100 tasks per sweep (least attempted and
+oldest first), 30 s per object. Each task is processed under its row lock
+(a task a request is processing is skipped until the next sweep) and
+re-checked first: a key that is live again (a live source, any asset
+including covers and package files, any stored SoundFont) only drops the
+task. Only keys under `sources/`, `cover-uploads/` and `soundfonts/uploads/`
+are ever deleted; any other task (e.g. a `packages/…` object) is never
+executed and keeps `last_error = refused: …` for an operator. Outstanding
+work: `SELECT storage_key, attempts, last_error FROM deletion_tasks;`
+(`internal/productions/janitor_test.go` covers fail-then-later-success
+without a request, live-source and package-object protection, and lock
+skipping).
+
+## Proxies, cookies and retries
+
+Behind a TLS-terminating reverse proxy set `KARAOKE_SECURE_COOKIES=true`
+(`SECURE_COOKIES`): the session and CSRF cookies are then always `Secure`.
+The API never trusts `X-Forwarded-Proto`; without the setting a cookie is
+`Secure` only on a direct TLS connection. Creating a production carries a
+client-generated id, so a create whose response was lost is retried with the
+same id and returns the same production instead of a duplicate (another
+owner or other details under that id answer `409 production_id_in_use`).
+Concurrent completions of the same cover bytes share one asset.
 
 ## Real acceptance
 
@@ -270,7 +301,14 @@ validated with actionlint 1.7.7 but has not run on GitHub from this host.
 
 ### Results
 
-Latest run (player playback-intent remediation, rebuilt images, new model
+Latest run (final whole-branch remediation, rebuilt images, fresh stack
+volumes, same URL-significant database password): fixture smoke plus
+`test_recovery_real.py` **6 passed** (53 s), `test_real_pipeline.py`
+**2 passed** (280 s; pipelines 114.6 s ru with a cold model cache, 33.5 s en;
+package render 7.1 / 12.2 s), `npm run test:e2e:real` **7 passed, 0 skipped**
+(2.2 min, WebKit included).
+
+Previous run (player playback-intent remediation, rebuilt images, new model
 cache, same URL-significant database password): fixture smoke plus
 `test_recovery_real.py` **6 passed** (37 s), `test_real_pipeline.py`
 **2 passed** (232 s; pipelines 63.7 s ru with a cold cache, 39.3 s en;

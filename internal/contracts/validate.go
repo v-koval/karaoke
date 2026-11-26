@@ -408,6 +408,13 @@ func findNUL(v any, path string) string {
 // writes at most about 25), and it keeps exact arithmetic cheap.
 const MaxNumberLiteral = 64
 
+// MaxNumberExponent bounds an explicit decimal exponent (e/E part) of a number
+// literal, whatever its mantissa: float64 needs at most about ±324 and
+// Python's json.dumps never writes more, so ±400 keeps every real value
+// while "0e9999999" (zero for ParseFloat, but an unbounded big.Rat for the
+// schema library) is out of range.
+const MaxNumberExponent = 400
+
 // findHugeNumber returns the path of the first number literal (in document
 // order, object members sorted by name) longer than MaxNumberLiteral
 // characters or outside the float64 range: one that
@@ -427,6 +434,9 @@ func findHugeNumber(v any, path string) string {
 	switch x := v.(type) {
 	case json.Number:
 		if len(x) > MaxNumberLiteral {
+			return path
+		}
+		if !exponentInRange(x.String()) {
 			return path
 		}
 		f, err := strconv.ParseFloat(x.String(), 64)
@@ -452,6 +462,17 @@ func findHugeNumber(v any, path string) string {
 		}
 	}
 	return ""
+}
+
+// exponentInRange reports whether a JSON number literal's explicit exponent
+// (if any) is within ±MaxNumberExponent.
+func exponentInRange(lit string) bool {
+	i := strings.IndexAny(lit, "eE")
+	if i < 0 {
+		return true
+	}
+	e, err := strconv.Atoi(strings.TrimPrefix(lit[i+1:], "+"))
+	return err == nil && e >= -MaxNumberExponent && e <= MaxNumberExponent
 }
 
 // nonzeroDigits reports whether the mantissa of a JSON number literal has a

@@ -276,3 +276,61 @@ func TestExpiredAndInactiveOverHTTP(t *testing.T) {
 		t.Fatal("inactive", w.Code)
 	}
 }
+
+// Behind a TLS-terminating proxy the API sees plain HTTP; SECURE_COOKIES
+// makes session and CSRF cookies Secure regardless (no header is trusted).
+func TestSecureCookiesSettingForProxiedHTTPS(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	st.addUser("editor@example.com", "editor", true)
+	mux := http.NewServeMux()
+	NewHandler(svc, HandlerOptions{SecureCookies: true}).Register(mux)
+	h := svc.Middleware(mux)
+	r := httptest.NewRequest("POST", "/v1/auth/login", strings.NewReader(`{"email":"editor@example.com","password":"secret-password-1"}`))
+	r.Header.Set("X-Forwarded-Proto", "http") // spoofable headers change nothing
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("login %d %s", w.Code, w.Body)
+	}
+	var session, csrf *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if !c.Secure {
+			t.Fatalf("cookie %s not Secure", c.Name)
+		}
+		switch c.Name {
+		case SessionCookie:
+			session = c
+		case CSRFCookie:
+			csrf = c
+		}
+	}
+	if session == nil || csrf == nil {
+		t.Fatal("missing cookies")
+	}
+	r = httptest.NewRequest("POST", "/v1/auth/logout", nil)
+	r.AddCookie(session)
+	r.AddCookie(csrf)
+	r.Header.Set(CSRFHeader, csrf.Value)
+	w = httptest.NewRecorder()
+	h.ServeHTTP(w, r)
+	if w.Code != http.StatusNoContent || len(w.Result().Cookies()) != 2 {
+		t.Fatalf("logout %d %v", w.Code, w.Result().Cookies())
+	}
+	for _, c := range w.Result().Cookies() {
+		if !c.Secure || c.MaxAge >= 0 {
+			t.Fatalf("logout cookie %s secure=%v maxAge=%d", c.Name, c.Secure, c.MaxAge)
+		}
+	}
+}
+
+// Without the setting, plain-HTTP local logins keep working (not Secure) and a
+// forwarded-proto header alone never makes them Secure.
+func TestCookiesFollowTheConnectionByDefault(t *testing.T) {
+	hs := newHarness(t)
+	w := hs.do("POST", "/v1/auth/login", `{"email":"editor@example.com","password":"secret-password-1"}`, map[string]string{"X-Forwarded-Proto": "https"})
+	for _, c := range w.Result().Cookies() {
+		if c.Secure {
+			t.Fatalf("cookie %s Secure over plain HTTP", c.Name)
+		}
+	}
+}

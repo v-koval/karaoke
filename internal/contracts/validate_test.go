@@ -334,6 +334,56 @@ func TestOutOfRangeNumbersAreRejectedQuicklyAtTheirPath(t *testing.T) {
 	}
 }
 
+// A zero mantissa does not make an extreme exponent harmless: ParseFloat
+// gives 0, but big.Rat.SetString in the schema library fails (nil, panic in
+// Cmp) beyond 1e6 and costs time and memory below it. Explicit exponents
+// beyond MaxNumberExponent are out of range whatever the mantissa.
+func TestZeroWithExtremeExponentIsRejectedQuicklyWithoutPanic(t *testing.T) {
+	v := validator(t)
+	lyrics := string(readFixture(t, "lyrics_valid.json"))
+	for _, lit := range []string{"0e9999999", "0e-999999", "-0.0E+9999999", "0.000e-99999999", "0e401", "0E-401"} {
+		t.Run(lit, func(t *testing.T) {
+			doc := strings.Replace(lyrics, `"confidence": 0.9,`, `"confidence": `+lit+`,`, 1)
+			start := time.Now()
+			var err error
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("panic: %v", r)
+					}
+				}()
+				_, err = v.Validate("lyrics", []byte(doc))
+			}()
+			if d := time.Since(start); d > 500*time.Millisecond {
+				t.Fatalf("took %v", d)
+			}
+			f := firstField(t, err)
+			if f.Path != "$.lines[0].confidence" || f.Message != "number is out of range" {
+				t.Fatalf("field %+v", f)
+			}
+		})
+	}
+}
+
+// Ordinary zero spellings and every exponent Python's json.dumps can emit for
+// a float (repr: at most e+308, at least e-324) stay valid numbers.
+func TestZeroFormsAndPythonFloatExponentsStayValid(t *testing.T) {
+	v := validator(t)
+	lyrics := string(readFixture(t, "lyrics_valid.json"))
+	for _, lit := range []string{"0", "-0", "0.0", "0e0", "0E+5", "-0.0e-5", "0e400", "0e-400", "5e-324", "2.2250738585072014e-308", "1e-300"} {
+		doc := strings.Replace(lyrics, `"confidence": 0.9,`, `"confidence": `+lit+`,`, 1)
+		if _, err := v.Validate("lyrics", []byte(doc)); err != nil {
+			t.Fatalf("%s: %v", lit, err)
+		}
+	}
+	// Largest float64 as Python writes it: a range check, not an out-of-range literal.
+	doc := strings.Replace(lyrics, `"confidence": 0.9,`, `"confidence": 1.7976931348623157e+308,`, 1)
+	_, err := v.Validate("lyrics", []byte(doc))
+	if f := firstField(t, err); f.Message == "number is out of range" {
+		t.Fatalf("max float64 treated as out of range: %+v", f)
+	}
+}
+
 func TestOrdinaryNumbersStayValid(t *testing.T) {
 	v := validator(t)
 	score := strings.Replace(string(readFixture(t, "score_valid.json")), `"bpm": 120.0`, `"bpm": 1.2e2`, 1)

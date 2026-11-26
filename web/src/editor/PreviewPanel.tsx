@@ -103,6 +103,19 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
   const ctrlRef = useRef<AbortController | null>(null)
   const sourceUrlRef = useRef<string | null>(null)
   const disposed = useRef(false)
+  // Every source change (switch, URL refresh, finished render) is a new
+  // generation; a slower request of an older one is aborted and ignored, so it
+  // can neither replace the newer source nor report its errors or a 401.
+  const switchGenRef = useRef(0)
+  const switchCtrlRef = useRef<AbortController | null>(null)
+  const beginSwitch = () => {
+    switchCtrlRef.current?.abort()
+    const ctrl = new AbortController()
+    switchCtrlRef.current = ctrl
+    switchGenRef.current += 1
+    return { gen: switchGenRef.current, signal: ctrl.signal }
+  }
+  const isCurrent = (gen: number) => !disposed.current && gen === switchGenRef.current
   const revisionRef = useRef(revisionId)
   revisionRef.current = revisionId
 
@@ -229,6 +242,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
       disposed.current = true
       ctrl.abort()
       ctrlRef.current?.abort()
+      switchCtrlRef.current?.abort()
       if (timerRef.current !== null) clearTimeout(timerRef.current)
       timerRef.current = null
       if (audio && !audio.paused) audio.pause()
@@ -287,6 +301,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
         if (disposed.current || ctrl.signal.aborted) return
         setRendered({ jobId, range, url })
         setPhase('ready')
+        beginSwitch() // a pending Original request must not replace this render
         load({ mode: 'synth', range }, url, 0, false)
       } catch (err) {
         if (isAbort(err) || disposed.current) return
@@ -348,13 +363,14 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
 
   const activeRange = rendered?.range ?? formRange
 
-  const fetchSourceUrl = async (): Promise<string | null> => {
+  const fetchSourceUrl = async (gen: number, signal: AbortSignal): Promise<string | null> => {
     try {
-      const url = (await getSourceUrl(productionId)).url
+      const url = (await getSourceUrl(productionId, signal)).url
+      if (!isCurrent(gen)) return null
       sourceUrlRef.current = url
       return url
     } catch (err) {
-      if (disposed.current) return null
+      if (isAbort(err) || !isCurrent(gen)) return null
       expireIf401(err)
       if (err instanceof ApiError && err.status === 404) setAlert('У постановки нет исходного файла — оригинал недоступен')
       else setAlert(requestMessage(err))
@@ -370,13 +386,14 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
     const rel = current ? Math.max(0, relOf(el, current)) : 0
     const play = !el.paused
     const previous = mode
+    const { gen, signal } = beginSwitch()
     // Reflect the choice at once; the media element keeps playing the old
     // source until the new URL is known.
     setMode(next)
     let url: string | null
     if (next === 'synth') url = rendered?.url ?? null
-    else url = sourceUrlRef.current ?? (await fetchSourceUrl())
-    if (disposed.current) return
+    else url = sourceUrlRef.current ?? (await fetchSourceUrl(gen, signal))
+    if (!isCurrent(gen)) return // a newer choice won meanwhile
     if (!url) {
       setMode(previous)
       return
@@ -388,13 +405,15 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
   const refreshUrl = async () => {
     const loaded = loadedRef.current
     if (!loaded) return
+    const { gen, signal } = beginSwitch()
     try {
-      const url = loaded.mode === 'synth' && rendered ? await fetchPreviewUrl(rendered.jobId) : (sourceUrlRef.current = (await getSourceUrl(productionId)).url)
-      if (disposed.current) return
+      const url = loaded.mode === 'synth' && rendered ? await fetchPreviewUrl(rendered.jobId, signal) : (await getSourceUrl(productionId, signal)).url
+      if (!isCurrent(gen)) return
+      if (loaded.mode === 'original') sourceUrlRef.current = url
       if (loaded.mode === 'synth' && rendered) setRendered({ ...rendered, url })
       load(loaded, url, errorRelRef.current, false)
     } catch (err) {
-      if (disposed.current) return
+      if (isAbort(err) || !isCurrent(gen)) return
       expireIf401(err)
       setAlert(requestMessage(err))
     }

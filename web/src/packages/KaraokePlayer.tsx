@@ -1,6 +1,7 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
+import { refreshDelay } from '../api/signedUrl'
 import { getPackage, getPackageFileSignedUrl, getPackageWords, packageDownloadUrl, VIDEO_PATH, type Package } from '../api/packages'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import type { Line, Lyrics } from '../editor/types'
@@ -98,16 +99,6 @@ function fullscreenSupported(): boolean {
  */
 /** A media error this close to (or after) the URL expiry triggers one automatic re-resolve. */
 const EXPIRY_MARGIN_MS = 5_000
-
-/**
- * When to re-resolve a signed URL that is valid for `remainingMs`: one minute
- * before expiry for normal ten-minute URLs, halfway for short ones, never
- * sooner than five seconds (no tight loop on a skewed clock).
- */
-export function refreshDelay(remainingMs: number): number {
-  if (remainingMs > 120_000) return remainingMs - 60_000
-  return Math.max(5_000, remainingMs / 2)
-}
 
 export function KaraokePlayer({ packageId }: { packageId: string }) {
   const ids = useId()
@@ -300,6 +291,10 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
       sample()
       // Re-check intent and visibility now: a pause or a hidden tab while the
       // new source was loading wins over the earlier automatic resume.
+      // (A Play pressed before the first source needs nothing here: per the
+      // HTML spec play() on an element without a source leaves it unpaused
+      // and the source starts playing once set; e2e "Play pressed before the
+      // signed video URL arrives" proves it in Chromium, Firefox and WebKit.)
       if (resume !== null && wantPlayRef.current && !document.hidden) void el.play()?.catch(() => {})
     }
     // Right after a source swap some engines (WebKit) report the restored

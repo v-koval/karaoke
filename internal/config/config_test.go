@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -26,6 +27,8 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("WEB_DIST", "")
 	t.Setenv("ASR_WHISPER_MODEL", "")
 	t.Setenv("DEMUCS_MODEL", "")
+	t.Setenv("SECURE_COOKIES", "")
+	t.Setenv("DELETION_JANITOR_INTERVAL", "")
 	for _, k := range []string{"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME", "DB_SSLMODE"} {
 		t.Setenv(k, "")
 	}
@@ -245,4 +248,40 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+func TestLoadDeletionJanitorInterval(t *testing.T) {
+	setValidEnv(t)
+	if cfg, err := Load(); err != nil || cfg.DeletionJanitorInterval != 5*time.Minute {
+		t.Fatalf("default %v %v", cfg.DeletionJanitorInterval, err)
+	}
+	t.Setenv("DELETION_JANITOR_INTERVAL", "90s")
+	if cfg, err := Load(); err != nil || cfg.DeletionJanitorInterval != 90*time.Second {
+		t.Fatalf("90s %v %v", cfg.DeletionJanitorInterval, err)
+	}
+	for _, bad := range []string{"soon", "0s", "-1m", "500ms", "25h"} {
+		t.Setenv("DELETION_JANITOR_INTERVAL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("DELETION_JANITOR_INTERVAL=%s accepted", bad)
+		}
+	}
+}
+
+func TestLoadSecureCookies(t *testing.T) {
+	setValidEnv(t)
+	if cfg, err := Load(); err != nil || cfg.SecureCookies {
+		t.Fatalf("default %v %v", cfg.SecureCookies, err)
+	}
+	t.Setenv("SECURE_COOKIES", "true")
+	if cfg, err := Load(); err != nil || !cfg.SecureCookies {
+		t.Fatalf("true %v %v", cfg.SecureCookies, err)
+	}
+	t.Setenv("SECURE_COOKIES", "false")
+	if cfg, err := Load(); err != nil || cfg.SecureCookies {
+		t.Fatalf("false %v %v", cfg.SecureCookies, err)
+	}
+	t.Setenv("SECURE_COOKIES", "sometimes")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid SECURE_COOKIES accepted")
+	}
 }

@@ -9,6 +9,7 @@ import {
   requestCoverUpload,
   type ListedCover,
 } from '../api/productions'
+import { refreshDelay } from '../api/signedUrl'
 import { TextField } from './fields'
 import { COLOR_RE, validateVisualizer } from './lyricsReducer'
 import type { Visualizer } from './types'
@@ -62,23 +63,44 @@ export function VisualizerSettings({ productionId, title, visualizer, onChange }
   const [listError, setListError] = useState(false)
   const [upload, setUpload] = useState<{ state: 'idle' | 'uploading'; percent: number; error: string | null }>({ state: 'idle', percent: 0, error: null })
   const uploadCtrl = useRef<AbortController | null>(null)
+  // Cover URLs are signed for a limited time. Every listing is a generation:
+  // only the newest one may replace the list, so a slow older re-list can
+  // never drop a cover that a newer listing (e.g. after an upload) added.
+  const listGen = useRef(0)
+  const refreshCtrl = useRef<AbortController | null>(null)
+  const disposed = useRef(false)
+  // One recovery re-list per broken preview; a successful load re-arms it.
+  const imageRetried = useRef(false)
+  const [imageBroken, setImageBroken] = useState(false)
 
   const loadCovers = useCallback(async (signal?: AbortSignal) => {
+    const gen = ++listGen.current
     try {
       const items = await listCovers(productionId, signal)
+      if (disposed.current || gen !== listGen.current) return
       setCovers(items)
       setListError(false)
     } catch (err) {
-      if (!isAbort(err)) setListError(true)
+      if (!isAbort(err) && !disposed.current && gen === listGen.current) setListError(true)
     }
   }, [productionId])
 
+  const refreshCovers = useCallback(() => {
+    refreshCtrl.current?.abort()
+    const ctrl = new AbortController()
+    refreshCtrl.current = ctrl
+    return loadCovers(ctrl.signal)
+  }, [loadCovers])
+
   useEffect(() => {
+    disposed.current = false
     const ctrl = new AbortController()
     void loadCovers(ctrl.signal)
     return () => {
+      disposed.current = true
       ctrl.abort()
       uploadCtrl.current?.abort()
+      refreshCtrl.current?.abort()
     }
   }, [loadCovers])
 
@@ -116,6 +138,34 @@ export function VisualizerSettings({ productionId, title, visualizer, onChange }
 
   const selected = visualizer.cover_asset
   const selectedCover = covers?.find((c) => c.id === selected)
+  const selectedUrl = selectedCover?.url
+  const selectedExpiry = selectedCover ? Date.parse(selectedCover.expires_at) : NaN
+
+  // Re-list shortly before the selected cover's URL expires.
+  useEffect(() => {
+    if (!Number.isFinite(selectedExpiry)) return
+    const timer = setTimeout(() => void refreshCovers(), refreshDelay(selectedExpiry - Date.now()))
+    return () => clearTimeout(timer)
+  }, [selectedUrl, selectedExpiry, refreshCovers])
+
+  // A different cover chosen: its preview starts with a fresh recovery budget.
+  useEffect(() => {
+    imageRetried.current = false
+    setImageBroken(false)
+  }, [selected])
+
+  const onImageError = () => {
+    if (imageRetried.current) {
+      setImageBroken(true)
+      return
+    }
+    imageRetried.current = true
+    void refreshCovers()
+  }
+  const onImageLoad = () => {
+    imageRetried.current = false
+    setImageBroken(false)
+  }
   return (
     <div className="visualizer-settings">
       <fieldset className="theme-choice">
@@ -152,6 +202,9 @@ export function VisualizerSettings({ productionId, title, visualizer, onChange }
           <p className="muted">Выбрана обложка {selected}, недоступная для предпросмотра.</p>
         )}
         {listError && <p className="field-error">Не удалось загрузить список обложек.</p>}
+        {selectedCover && imageBroken && (
+          <p className="field-error">Не удалось показать обложку для предпросмотра — выбор сохранён, обновите страницу позже.</p>
+        )}
         <div className="field">
           <label htmlFor={fileId}>Загрузить обложку (JPEG или PNG, до 10 МБ)</label>
           <input id={fileId} type="file" accept="image/jpeg,image/png" onChange={(e) => void onFile(e)} disabled={upload.state === 'uploading'} />
@@ -174,7 +227,11 @@ export function VisualizerSettings({ productionId, title, visualizer, onChange }
         aria-label={`Предпросмотр оформления: ${title}`}
         style={COLOR_RE.test(visualizer.background) && COLOR_RE.test(visualizer.foreground) ? { background: visualizer.background, color: visualizer.foreground } : undefined}
       >
-        {selectedCover ? <img src={selectedCover.url} alt="" /> : <span className="generated-cover" aria-hidden="true">♪</span>}
+        {selectedCover ? (
+          <img src={selectedCover.url} alt="" onError={onImageError} onLoad={onImageLoad} />
+        ) : (
+          <span className="generated-cover" aria-hidden="true">♪</span>
+        )}
         <span className="preview-title">{title}</span>
         {visualizer.show_wave && <span className="preview-wave" aria-hidden="true" />}
       </div>

@@ -41,6 +41,10 @@ type Job struct {
 }
 
 type CreateInput struct {
+	// ID, when set, is a client-generated UUID that makes creation idempotent:
+	// a repeated request with the same ID and metadata by the same user returns
+	// the production created first (e.g. after a lost response).
+	ID       string `json:"id,omitempty"`
 	Title    string `json:"title"`
 	Artist   string `json:"artist"`
 	Language string `json:"language"`

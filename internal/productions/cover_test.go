@@ -11,6 +11,7 @@ import (
 	"image/png"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 
 	"karaoke/internal/auth"
@@ -291,5 +292,56 @@ func TestCoverMutationDuringVerificationFails(t *testing.T) {
 	}
 	if n := e.count(t, `SELECT count(*) FROM assets WHERE production_id = $1::uuid`, p.ID); n != 0 {
 		t.Fatalf("assets %d", n)
+	}
+}
+
+// Two different tickets carrying identical bytes, completed at the same time,
+// both get the one immutable cover asset (no unique-violation 500).
+func TestConcurrentIdenticalCoverCompletionsShareOneAsset(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u := e.user(t, "editor")
+	p := e.production(t, u)
+	body := pngBytes(t, 40, 30)
+	for round := 0; round < 3; round++ {
+		const n = 4
+		tickets := make([]UploadTicket, n)
+		for i := range tickets {
+			tickets[i] = e.coverUpload(t, u, p, "image/png", append([]byte(nil), body...))
+		}
+		results := make([]CoverResult, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := range tickets {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				results[i], errs[i] = e.svc.CompleteCoverUpload(ctx, u, p.ID, tickets[i].Key)
+			}(i)
+		}
+		wg.Wait()
+		created := 0
+		for i := range results {
+			if errs[i] != nil {
+				t.Fatalf("round %d completion %d: %v", round, i, errs[i])
+			}
+			if results[i].Cover.ID != results[0].Cover.ID || results[i].Cover.SHA256 != hexSum(body) {
+				t.Fatalf("round %d: different covers %+v %+v", round, results[0].Cover, results[i].Cover)
+			}
+			if results[i].Created {
+				created++
+			}
+		}
+		e.trackCover(results[0].Cover)
+		if (round == 0 && created != 1) || (round > 0 && created != 0) {
+			t.Fatalf("round %d created %d", round, created)
+		}
+		if n := e.count(t, `SELECT count(*) FROM assets WHERE production_id = $1::uuid AND kind = 'cover'`, p.ID); n != 1 {
+			t.Fatalf("cover assets %d", n)
+		}
+	}
+	d, err := e.store.StreamSHA256(ctx, CoverFinalKey(p.ID, hexSum(body), "image/png"), "")
+	if err != nil || d.SHA256 != hexSum(body) {
+		t.Fatalf("final object %+v %v", d, err)
 	}
 }

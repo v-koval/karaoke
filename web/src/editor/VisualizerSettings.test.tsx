@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FakeXHR } from '../test/fakeXhr'
@@ -150,5 +150,102 @@ describe('VisualizerSettings', () => {
     await settle()
     expect(screen.getByRole('alert')).toHaveTextContent('Файл не является корректным изображением JPEG или PNG')
     expect(onChange).not.toHaveBeenCalled()
+  })
+})
+
+describe('cover preview URL expiry', () => {
+  const NOW = Date.parse('2026-11-26T12:00:00Z')
+  const signed = (id: string, n: number, sig: number, ttlMs = 600_000) => ({
+    ...cover(id, n), url: `http://s3/cover${n}.png?sig=${sig}`, expires_at: new Date(NOW + ttlMs).toISOString(),
+  })
+  const list = (...items: unknown[]) => ({ status: 200, body: { items } })
+  const img = () => screen.getByRole('img', { name: /Предпросмотр оформления/ }).querySelector('img')!
+  beforeEach(() => vi.setSystemTime(NOW))
+
+  it('re-lists the covers a minute before the selected URL expires and keeps the selection', async () => {
+    const fetchMock = await open({ [COVERS]: [list(signed(COVER1, 1, 1)), list(signed(COVER1, 1, 2))] }, { ...base(), cover_asset: COVER1 })
+    expect(img().getAttribute('src')).toBe('http://s3/cover1.png?sig=1')
+    await settle(538_000)
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`)).toHaveLength(1)
+    await settle(3_000)
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`)).toHaveLength(2)
+    expect(img().getAttribute('src')).toBe('http://s3/cover1.png?sig=2')
+    expect(current().cover_asset).toBe(COVER1)
+    expect(onChange).not.toHaveBeenCalled()
+  })
+
+  it('recovers a broken preview once by re-listing, then explains instead of looping', async () => {
+    const fetchMock = await open(
+      { [COVERS]: [list(signed(COVER1, 1, 1)), list(signed(COVER1, 1, 2)), list(signed(COVER1, 1, 3))] },
+      { ...base(), cover_asset: COVER1 },
+    )
+    const calls = () => callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`).length
+    fireEvent.error(img())
+    await settle()
+    expect(calls()).toBe(2)
+    expect(img().getAttribute('src')).toBe('http://s3/cover1.png?sig=2')
+    expect(screen.queryByText(/Не удалось показать обложку/)).toBeNull()
+    fireEvent.error(img()) // the fresh URL fails too: the image itself is broken
+    await settle()
+    fireEvent.error(img())
+    await settle(1_000)
+    expect(calls()).toBe(2)
+    expect(screen.getByText(/Не удалось показать обложку/)).toBeInTheDocument()
+    expect(current().cover_asset).toBe(COVER1)
+  })
+
+  it('a successful image load re-arms the one-shot error recovery', async () => {
+    const fetchMock = await open(
+      { [COVERS]: [list(signed(COVER1, 1, 1)), list(signed(COVER1, 1, 2)), list(signed(COVER1, 1, 3))] },
+      { ...base(), cover_asset: COVER1 },
+    )
+    fireEvent.error(img())
+    await settle()
+    fireEvent.load(img())
+    fireEvent.error(img())
+    await settle()
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`)).toHaveLength(3)
+    expect(img().getAttribute('src')).toBe('http://s3/cover1.png?sig=3')
+  })
+
+  it('a slow older re-list cannot replace a newer list that added the uploaded cover', async () => {
+    let release: (r: Response) => void = () => {}
+    const slow = new Promise<Response>((r) => (release = r))
+    await open(
+      {
+        [`POST /v1/productions/${PRODUCTION}/cover-upload`]: {
+          status: 200,
+          body: { production_id: PRODUCTION, key: `cover-uploads/${PRODUCTION}/t1`, method: 'PUT', url: 'http://s3/put', headers: {}, expires_at: '' },
+        },
+        [`POST /v1/productions/${PRODUCTION}/cover-complete`]: { status: 201, body: { cover: signed(COVER2, 2, 1), created: true } },
+        [COVERS]: [list(signed(COVER1, 1, 1)), () => slow, list(signed(COVER1, 1, 3), signed(COVER2, 2, 1))],
+      },
+      { ...base(), cover_asset: COVER1 },
+    )
+    fireEvent.error(img()) // starts the slow re-list
+    await settle()
+    fireEvent.change(screen.getByLabelText(/Загрузить обложку/), { target: { files: [new File(['x'], 'c.png', { type: 'image/png' })] } })
+    await settle()
+    act(() => FakeXHR.last().respond(200))
+    await settle()
+    expect(current().cover_asset).toBe(COVER2)
+    release(new Response(JSON.stringify({ items: [signed(COVER1, 1, 2)] }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    await settle()
+    expect(screen.getByRole('radio', { name: /Обложка 2/ })).toBeChecked()
+    expect(img().getAttribute('src')).toBe('http://s3/cover2.png?sig=1')
+    expect(screen.queryByText(/недоступная для предпросмотра/)).toBeNull()
+  })
+
+  it('stops the expiry refresh on unmount', async () => {
+    const fetchMock = await open({ [COVERS]: [list(signed(COVER1, 1, 1)), list(signed(COVER1, 1, 2))] }, { ...base(), cover_asset: COVER1 })
+    cleanup()
+    await settle(700_000)
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`)).toHaveLength(1)
+  })
+
+  it('does not schedule refreshes for covers without an expiry or when none is selected', async () => {
+    const fetchMock = await open({ [COVERS]: [list(signed(COVER1, 1, 1))] })
+    await settle(3_600_000)
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`)).toHaveLength(1)
   })
 })
