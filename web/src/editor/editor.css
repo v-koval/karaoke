@@ -18,6 +18,13 @@
   margin: 0.5rem 0;
 }
 
+/* Anchored to the right edge: the save status text changes width while
+   autosaving, and a trigger placed right after it would move under the
+   pointer (a click during an autosave could miss it). */
+.save-bar .publish-open {
+  margin-left: auto;
+}
+
 .save-state {
   margin: 0;
   padding: 0.25rem 0.75rem;

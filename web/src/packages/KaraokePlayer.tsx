@@ -1,7 +1,7 @@
 import { Fragment, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
-import { getPackage, getPackageWords, packageDownloadUrl, packageFileUrl, VIDEO_PATH, type Package } from '../api/packages'
+import { getPackage, getPackageFileSignedUrl, getPackageWords, packageDownloadUrl, VIDEO_PATH, type Package } from '../api/packages'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import type { Line, Lyrics } from '../editor/types'
 import { formatDateTime, LANGUAGE_LABELS } from '../productions/labels'
@@ -117,7 +117,29 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
   const [playing, setPlaying] = useState(false)
   const [canFullscreen] = useState(fullscreenSupported)
 
-  const videoUrl = packageFileUrl(packageId, VIDEO_PATH)
+  // The video element only ever gets a short-lived signed storage URL,
+  // resolved through the authenticated JSON route (and re-resolved on reload).
+  const [videoUrl, setVideoUrl] = useState<string | null>(null)
+  const [videoLoad, setVideoLoad] = useState(0)
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    getPackageFileSignedUrl(packageId, VIDEO_PATH, ctrl.signal).then(
+      (signed) => {
+        setMediaError(false)
+        const el = videoRef.current
+        // An identical URL (same signing second) would not reload by itself.
+        if (el && el.getAttribute('src') === signed.url) el.load()
+        else setVideoUrl(signed.url)
+      },
+      (err: unknown) => {
+        if (isAbort(err) || ctrl.signal.aborted) return
+        if (err instanceof ApiError && err.status === 401) expireRef.current?.()
+        setMediaError(true)
+      },
+    )
+    return () => ctrl.abort()
+  }, [packageId, videoLoad])
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -236,11 +258,9 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
 
   const reloadVideo = () => {
     const el = videoRef.current
-    if (!el) return
-    resumeRef.current = el.currentTime
+    if (el && el.getAttribute('src')) resumeRef.current = el.currentTime
     setMediaError(false)
-    el.src = videoUrl
-    el.load()
+    setVideoLoad((n) => n + 1)
   }
 
   return (
@@ -252,7 +272,7 @@ export function KaraokePlayer({ packageId }: { packageId: string }) {
         data-contrast={contrast ? 'high' : undefined}
       >
         <div className="karaoke-stage">
-          <video ref={videoRef} className="karaoke-video" src={videoUrl} controls playsInline preload="metadata" controlsList="nofullscreen" disablePictureInPicture />
+          <video ref={videoRef} className="karaoke-video" src={videoUrl ?? undefined} controls playsInline preload="metadata" controlsList="nofullscreen" disablePictureInPicture />
           {lyrics.status === 'ready' && <Captions lyrics={lyrics.lyrics} ms={ms} size={size} />}
         </div>
       </div>

@@ -1265,3 +1265,42 @@ func TestPartialFinalCopyWithWrongBytesIsReplacedBeforePublication(t *testing.T)
 		t.Fatal("stale partial copy was published")
 	}
 }
+
+// Media elements may load without the session cookie (Playwright's WebKit
+// on Windows does), so the player resolves a short-lived signed URL through
+// an authenticated JSON route and gives the browser only that URL.
+func TestPackageFileURLAsJSONForMediaElements(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner, stranger := e.user(t, "admin"), e.user(t, "editor"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("url-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	_, res := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderPackage(t, res.Job.ID, nil)
+	if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+		t.Fatal(err)
+	}
+	rec := e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID+"/file-url/video/final.mp4", nil)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Content-Type") != "application/json" {
+		t.Fatalf("file-url %d %v %s", rec.Code, rec.Header(), rec.Body)
+	}
+	signed := decodeBody[SignedURL](t, rec)
+	if !strings.Contains(signed.URL, "X-Amz-Signature") || time.Until(signed.ExpiresAt) <= 0 || time.Until(signed.ExpiresAt) > 11*time.Minute {
+		t.Fatalf("signed %+v", signed)
+	}
+	if c, b := httpGet(t, signed.URL); c != 200 || !bytes.Equal(b, r.files["video/final.mp4"]) {
+		t.Fatalf("signed GET %d", c)
+	}
+	if rec := e.do(t, &stranger, "GET", "/v1/packages/"+res.Job.ID+"/file-url/video/final.mp4", nil); rec.Code != http.StatusNotFound {
+		t.Fatalf("stranger %d", rec.Code)
+	}
+	if rec := e.do(t, nil, "GET", "/v1/packages/"+res.Job.ID+"/file-url/video/final.mp4", nil); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous %d", rec.Code)
+	}
+	for _, bad := range []string{"manifest.json", "audio/other.flac"} {
+		if rec := e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID+"/file-url/"+bad, nil); rec.Code != http.StatusNotFound {
+			t.Errorf("file-url %s: %d", bad, rec.Code)
+		}
+	}
+}

@@ -42,6 +42,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /v1/productions/{id}/packages", staff(h.listPackages))
 	mux.Handle("GET /v1/packages/{id}", staff(h.getPackage))
 	mux.Handle("GET /v1/packages/{id}/files/{path...}", staff(h.file))
+	mux.Handle("GET /v1/packages/{id}/file-url/{path...}", staff(h.fileURL))
 	mux.Handle("GET /v1/packages/{id}/download", staff(h.download))
 }
 
@@ -220,6 +221,19 @@ func (h *Handler) file(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	http.Redirect(w, r, u.URL, http.StatusFound)
+}
+
+// fileURL answers the same short-lived signed URL as file, as JSON, for media
+// elements: the browser then loads the object without needing the session
+// cookie (some engines omit cookies on media requests).
+func (h *Handler) fileURL(w http.ResponseWriter, r *http.Request) {
+	u, err := h.api.FileURL(r.Context(), actor(r), r.PathValue("id"), r.PathValue("path"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, u)
 }
 
 func (h *Handler) download(w http.ResponseWriter, r *http.Request) {

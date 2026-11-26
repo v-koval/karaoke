@@ -11,7 +11,13 @@ const PKG = '7c6b5a49-3827-4615-8a4b-3c2d1e0f9a8b'
 const PRODUCTION = '5b7d0a52-0c2e-4c8f-9d3a-1f2e3d4c5b6a'
 const REV = '0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a21'
 const WORDS = `GET /v1/packages/${PKG}/files/lyrics/words.json`
-const VIDEO_SRC = `/v1/packages/${PKG}/files/video/final.mp4`
+// The player resolves the short-lived signed URL through the authenticated
+// JSON route and gives the video element only that URL (media requests may
+// be sent without cookies).
+const VIDEO_URL = `GET /v1/packages/${PKG}/file-url/video/final.mp4`
+const VIDEO_SRC = 'http://storage.example/karaoke/packages/p/final.mp4?X-Amz-Signature=one'
+const VIDEO_SRC_2 = 'http://storage.example/karaoke/packages/p/final.mp4?X-Amz-Signature=two'
+const signed = (url: string) => ({ status: 200, body: { url, expires_at: '2026-11-26T10:10:00Z' } })
 
 const LYRICS: Lyrics = {
   schema_version: 1,
@@ -92,7 +98,7 @@ function at(seconds: number, event: 'seeked' | 'timeupdate' | null = 'seeked') {
 }
 
 async function open(routes: Record<string, RouteReply | RouteReply[]> = {}) {
-  const fetchMock = stubFetch({ [WORDS]: { status: 200, body: LYRICS }, ...routes })
+  const fetchMock = stubFetch({ [WORDS]: { status: 200, body: LYRICS }, [VIDEO_URL]: signed(VIDEO_SRC), ...routes })
   const view = render(<KaraokePlayer packageId={PKG} />)
   await settle()
   return { fetchMock, ...view }
@@ -282,14 +288,44 @@ describe('KaraokePlayer', () => {
     expect(within(captions()).getByText('Раз')).toBeInTheDocument()
   })
 
+  it('never points the video at the cookie-authenticated API route', async () => {
+    const { fetchMock } = await open()
+    expect(video().getAttribute('src')).not.toContain('/v1/')
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/video/final.mp4`)).toHaveLength(1)
+  })
+
+  it('reports a failed signed-URL request and retries it', async () => {
+    const { fetchMock } = await open({ [VIDEO_URL]: [{ status: 500, body: { code: 'internal_error', message: 'x' } }, signed(VIDEO_SRC)] })
+    expect(video().getAttribute('src')).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить видео')
+    fireEvent.click(screen.getByRole('button', { name: 'Перезагрузить видео' }))
+    await settle()
+    expect(video().getAttribute('src')).toBe(VIDEO_SRC)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/video/final.mp4`)).toHaveLength(2)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('expires the session when the signed-URL request answers 401', async () => {
+    const expire = vi.fn()
+    const auth = await import('../auth/AuthProvider')
+    const spy = vi.spyOn(auth, 'useOptionalAuth').mockReturnValue({ expire } as unknown as ReturnType<typeof auth.useOptionalAuth>)
+    await open({ [VIDEO_URL]: { status: 401, body: { code: 'unauthenticated', message: 'x' } } })
+    expect(expire).toHaveBeenCalled()
+    spy.mockRestore()
+  })
+
   it('offers to reload the video after a media error and resumes at the same position', async () => {
-    await open()
+    const { fetchMock } = await open({ [VIDEO_URL]: [signed(VIDEO_SRC), signed(VIDEO_SRC_2)] })
     at(3.7)
     act(() => {
       video().dispatchEvent(new Event('error'))
     })
     expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить видео')
     fireEvent.click(screen.getByRole('button', { name: 'Перезагрузить видео' }))
+    await settle()
+    // an expired link is replaced by a freshly signed one
+    expect(video().getAttribute('src')).toBe(VIDEO_SRC_2)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/video/final.mp4`)).toHaveLength(2)
     act(() => {
       video().currentTime = 0
       video().dispatchEvent(new Event('loadedmetadata'))
@@ -316,6 +352,7 @@ describe('package player page', () => {
       'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
       [`GET /v1/packages/${PKG}`]: { status: 200, body: PACKAGE },
       [WORDS]: { status: 200, body: LYRICS },
+      [VIDEO_URL]: signed(VIDEO_SRC),
       ...extra,
     })
     const router = createMemoryRouter(routes, { initialEntries: [`/packages/${PKG}`] })

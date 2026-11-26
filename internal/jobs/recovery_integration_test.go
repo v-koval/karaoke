@@ -9,7 +9,11 @@ package jobs
 //
 // They reuse the queue test helpers (newEnv, claim, expire, stageOutput) and
 // drive the worker protocol through the real HTTP handler, so a stale worker
-// sees exactly what the Python worker sees: 409 lease_lost.
+// sees exactly what the Python worker sees: 409 lease_lost. They pin the
+// queue's database semantics; the same scenarios with the real Python worker
+// (stage reuse verified against MinIO, storage faults injected on the
+// worker's signed requests, real invalid media through FFprobe) are in
+// worker/tests/test_recovery_real.py.
 
 import (
 	"context"

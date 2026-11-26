@@ -168,26 +168,68 @@ def correlation(a: np.ndarray, b: np.ndarray) -> float:
     return float(a @ b / denom) if denom else 0.0
 
 
-def edit(revision: dict) -> tuple[dict, dict, dict]:
-    """The three UI edits on a copy: a new note, a GM program and a word end."""
-    score, lyrics = copy.deepcopy(revision["score"]), copy.deepcopy(revision["lyrics"])
+NOTE_PITCH, NEW_PROGRAM = 72, 40  # added C5; GM program 41 (Violin)
+
+
+def edited_track(score: dict) -> dict:
+    """The transcribed "Other" track the UI test edits (else the busiest audible pitched track)."""
     pitched = [t for t in score["tracks"] if t["kind"] == "pitched" and not t["muted"]]
-    track = max(pitched, key=lambda t: len(t["notes"]))
-    track["program"] = 40 if track["program"] != 40 else 41  # Violin
+    return next((t for t in pitched if t["name"] == "Other"), None) or max(pitched, key=lambda t: len(t["notes"]))
+
+
+def add_note(score: dict) -> dict:
+    score = copy.deepcopy(score)
     beat = round(60000 / score["tempos"][0]["bpm"])
-    track["notes"].append({"id": str(uuid.uuid4()), "pitch": 72, "start_ms": 0, "duration_ms": min(beat, score["duration_ms"]),
-                           "velocity": 100})
-    edited_word = None
+    edited_track(score)["notes"].append({"id": str(uuid.uuid4()), "pitch": NOTE_PITCH, "start_ms": 0,
+                                         "duration_ms": min(beat, score["duration_ms"]), "velocity": 110})
+    return score
+
+
+def change_program(score: dict) -> dict:
+    score = copy.deepcopy(score)
+    track = edited_track(score)
+    assert track["program"] != NEW_PROGRAM, "fixture track already uses the edited program"
+    track["program"] = NEW_PROGRAM
+    return score
+
+
+def edit_word(lyrics: dict) -> tuple[dict, dict | None]:
+    lyrics = copy.deepcopy(lyrics)
     for line in lyrics["lines"]:
         if line["words"]:
             word = line["words"][0]
             if word["end_ms"] - word["start_ms"] >= 2:
                 old_end = word["end_ms"]
                 word["end_ms"] = word["start_ms"] + (old_end - word["start_ms"]) // 2
-                edited_word = {"line": line["id"], "text": word["text"], "start_ms": word["start_ms"], "old_end_ms": old_end,
-                               "end_ms": word["end_ms"]}
-                break
-    return score, lyrics, {"track": track["id"], "program": track["program"], "word": edited_word}
+                return lyrics, {"line": line["id"], "text": word["text"], "start_ms": word["start_ms"], "old_end_ms": old_end,
+                                "end_ms": word["end_ms"]}
+    return lyrics, None
+
+
+def relative_difference(a: np.ndarray, b: np.ndarray) -> float:
+    """||a - b|| / max(||a||, ||b||) over the common length (0 = identical)."""
+    n = min(len(a), len(b))
+    a, b = a[:n], b[:n]
+    scale = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)), 1e-9)
+    return float(np.linalg.norm(a - b)) / scale
+
+
+def midi_track(mid_bytes: bytes, name: str) -> tuple[set[int], list[tuple[int, int]]]:
+    """Program changes and (absolute tick, pitch) note-ons of the named MIDI track."""
+    import mido
+
+    mid = mido.MidiFile(file=io.BytesIO(mid_bytes))
+    for track in mid.tracks:
+        if any(m.type == "track_name" and m.name == name for m in track):
+            tick, programs, notes = 0, set(), []
+            for m in track:
+                tick += m.time
+                if m.type == "program_change":
+                    programs.add(m.program)
+                elif m.type == "note_on" and m.velocity > 0:
+                    notes.append((tick, m.note))
+            return programs, notes
+    raise AssertionError(f"MIDI has no track named {name!r}")
 
 
 @pytest.mark.skipif(not URL, reason="KARAOKE_ACCEPT_URL not set: no running acceptance stack")
@@ -237,19 +279,48 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     low = [w["text"] for line in rev["lyrics"]["lines"] for w in line["words"] if (w.get("confidence") or 1) < 0.5]
     words = [w["text"] for line in rev["lyrics"]["lines"] for w in line["words"]]
 
-    # Editor edits as a child revision (what the UI autosave sends).
-    score, lyrics, edits = edit(rev)
-    child = api.json("POST", f"/v1/revisions/{rev['id']}/children", {"base_version": rev["version"], "score": score, "lyrics": lyrics,
-                                                                     "visualizer": rev["visualizer"], "change_summary": "acceptance edits"})
-    assert child["parent_id"] == rev["id"]
+    # Editor edits as child revisions (what the UI autosave sends), each
+    # rendered as a preview with the same SoundFont and range, so the edits'
+    # effect on the synthesized audio is measured against the unedited draft.
+    range_ms = {"start_ms": 0, "end_ms": min(5_000, rev["score"]["duration_ms"]), "soundfont_id": soundfont["id"]}
 
-    # Synth preview of the saved revision, and the original for comparison.
-    preview = api.json("POST", f"/v1/revisions/{child['id']}/previews",
-                       {"start_ms": 0, "end_ms": min(10_000, rev["score"]["duration_ms"]), "soundfont_id": soundfont["id"]})
-    pjob = wait_job(api, pid, preview["job"]["id"], 600)
-    timings["render_preview"] = seconds(pjob)
-    url = api.json("GET", f"/v1/jobs/{pjob['id']}/preview-url")["url"]
-    assert httpx.get(url, timeout=60).status_code == 200
+    def save(parent: dict, score: dict, lyrics: dict, summary: str) -> dict:
+        child = api.json("POST", f"/v1/revisions/{parent['id']}/children", {"base_version": parent["version"], "score": score,
+                                                                             "lyrics": lyrics, "visualizer": parent["visualizer"],
+                                                                             "change_summary": summary})
+        assert child["parent_id"] == parent["id"]
+        return api.json("GET", f"/v1/revisions/{child['id']}")
+
+    def render_preview(revision: dict, name: str) -> np.ndarray:
+        job = api.json("POST", f"/v1/revisions/{revision['id']}/previews", range_ms)["job"]
+        done = wait_job(api, pid, job["id"], 600)
+        timings.setdefault("render_preview", seconds(done))
+        url = api.json("GET", f"/v1/jobs/{done['id']}/preview-url")["url"]
+        media = httpx.get(url, timeout=60)
+        assert media.status_code == 200
+        path = tmp_path / f"preview-{name}.m4a"
+        path.write_bytes(media.content)
+        return pcm(path)
+
+    baseline = render_preview(rev, "baseline")
+    same = save(rev, rev["score"], rev["lyrics"], "acceptance: identical content (control)")
+    control = render_preview(same, "control")
+    noted = save(same, add_note(same["score"]), same["lyrics"], "acceptance: add a note")
+    note_only = render_preview(noted, "note")
+    lyrics, edited_word = edit_word(noted["lyrics"])
+    child = save(noted, change_program(noted["score"]), lyrics, "acceptance: GM program and word boundary")
+    edited = render_preview(child, "edited")
+    track_name = edited_track(child["score"])["name"]
+    audio_diff = {"control": relative_difference(baseline, control), "note": relative_difference(baseline, note_only),
+                  "program": relative_difference(note_only, edited), "edited": relative_difference(baseline, edited)}
+    for name, rendered in (("baseline", baseline), ("note", note_only), ("edited", edited)):
+        assert np.sqrt(np.mean(rendered ** 2)) > 1e-3, f"{name} preview is silent"
+    # Same content renders the same audio (deterministic FluidSynth + AAC) ...
+    assert audio_diff["control"] < 0.02, audio_diff
+    # ... while each edit changes it substantially.
+    assert audio_diff["note"] > 0.1 and audio_diff["program"] > 0.1 and audio_diff["edited"] > 0.2, audio_diff
+    edits = {"track": track_name, "program": NEW_PROGRAM, "word": edited_word}
+
     original = api.json("GET", f"/v1/productions/{pid}/source-url")["url"]
     assert httpx.get(original, timeout=60).content == body
 
@@ -285,7 +356,9 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
         # Empty recognition is allowed only with its visible warning; nothing is fabricated.
         assert not words and warnings["transcribe_lyrics"], warnings
     validate_contract("visualizer", json.loads(files["visualizer.json"]))
-    assert files["score/score.mid"][:4] == b"MThd"
+    programs, notes = midi_track(files["score/score.mid"], edits["track"])
+    assert NEW_PROGRAM in programs, programs  # the GM program edit reached the MIDI
+    assert (0, NOTE_PITCH) in notes, notes[:10]  # the added note reached the MIDI
 
     # Streams and durations.
     final = tmp_path / "video/final.mp4"
@@ -313,5 +386,6 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     report = {"fixture": fixture, "production": pid, "package": pkg_id, "timings_s": {k: round(v, 1) for k, v in timings.items()},
               "warnings": warnings, "words": words, "low_confidence_words": low, "detected_notes": detected,
               "track_notes": {t["name"]: len(t["notes"]) for t in rev["score"]["tracks"]},
-              "corr_final_synth": round(with_synth, 4), "corr_final_source": round(with_source, 4)}
+              "corr_final_synth": round(with_synth, 4), "corr_final_source": round(with_source, 4),
+              "audio_relative_difference": {k: round(v, 4) for k, v in audio_diff.items()}}
     print("ACCEPTANCE " + json.dumps(report, ensure_ascii=False), flush=True)

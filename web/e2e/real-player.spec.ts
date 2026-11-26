@@ -8,14 +8,7 @@ import { readResults, real, watchErrors } from './support/realStack'
 // Results are read when each test runs (after the Chromium project wrote
 // them), not at collection time.
 for (const fixture of ['ru-audio.wav', 'en-video.mp4']) {
-  test(`real package ${fixture} plays with the edited caption timing`, async ({ page, browserName }) => {
-    // Playwright's WebKit build for Windows loads media without the browser's
-    // cookies, so the session-authenticated video route answers 401 there
-    // (observed through a logging proxy; the same signed URL plays when given
-    // directly). Safari sends cookies with same-origin media requests. Reported
-    // as skipped, never as a pass.
-    test.skip(browserName === 'webkit' && process.platform === 'win32',
-      'Playwright WebKit on Windows sends media requests without cookies (401 on /v1/packages/{id}/files/video/final.mp4)')
+  test(`real package ${fixture} plays with the edited caption timing`, async ({ page }) => {
     const r = readResults().find((x) => x.fixture === fixture)
     expect(r, `no published package recorded for ${fixture} (run the real-chromium project first)`).toBeDefined()
     if (!r) return
@@ -29,7 +22,10 @@ for (const fixture of ['ru-audio.wav', 'en-video.mp4']) {
     const errors = watchErrors(page)
     await page.goto(`/packages/${r.packageId}`)
     const video = page.locator('video')
-    await expect(video).toHaveAttribute('src', `/v1/packages/${r.packageId}/files/video/final.mp4`)
+    // The media element gets only the short-lived signed storage URL resolved
+    // through the authenticated JSON route, never the cookie-protected API path.
+    await expect(video).toHaveAttribute('src', /X-Amz-Signature=/)
+    expect(await video.getAttribute('src')).not.toContain('/v1/')
     await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState), { timeout: 60_000 }).toBeGreaterThanOrEqual(1)
     const duration = await video.evaluate((v: HTMLVideoElement) => v.duration)
     expect(Math.abs(duration * 1000 - r.durationMs)).toBeLessThanOrEqual(150)

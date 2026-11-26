@@ -34,7 +34,7 @@ jobs:
         run: |
           docker run -d --name minio -p 9100:9000 -e MINIO_ROOT_USER=karaoke -e MINIO_ROOT_PASSWORD=karaoke-local-only \
             pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372 server /data
-          for i in $(seq 60); do curl -fsS http://127.0.0.1:9100/minio/health/live && exit 0; sleep 1; done; exit 1
+          for _ in $(seq 60); do curl -fsS http://127.0.0.1:9100/minio/health/live && exit 0; sleep 1; done; exit 1
       - name: Migrate
         env:
           DATABASE_URL: ${{ env.KARAOKE_TEST_DATABASE_URL }}

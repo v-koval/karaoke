@@ -3,9 +3,11 @@ import type { Page, Route } from '@playwright/test'
 // A small stateful stand-in for the Go API, enough for the editor → publish →
 // player workflow. Shapes mirror internal/*/model.go. It records every
 // request so tests can assert what the browser asked for. The package video
-// is not intercepted: it goes through `vite preview`'s proxy to
-// e2e/support/storage-server.mjs (302 to storage, byte ranges), because
-// browsers do not reliably play intercepted media.
+// is not intercepted: the player asks the (faked) authenticated
+// /v1/packages/{id}/file-url/video/final.mp4 route for a signed URL and the
+// video element loads it from e2e/support/storage-server.mjs on another
+// origin (byte ranges, no cookies), because browsers do not reliably play
+// intercepted media.
 
 export const PRODUCTION = '5b7d0a52-0c2e-4c8f-9d3a-1f2e3d4c5b6a'
 export const REV1 = '0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a21'
@@ -15,6 +17,7 @@ export const PACKAGE = '7c6b5a49-3827-4615-8a4b-3c2d1e0f9a8b'
 const TRACK = 'd0f43cf6-fb6c-4f17-b5fd-366084c2a502'
 const NOW = '2026-11-26T10:00:00Z'
 const DURATION = 5000
+export const SIGNED_VIDEO_URL = `http://127.0.0.1:${Number(process.env.E2E_STORAGE_PORT ?? 4180)}/storage/final.mp4?X-Amz-Signature=e2e`
 
 const VIDEO_ROUTE = /^\/v1\/packages\/[^/]+\/files\/video\/final\.mp4$/
 const hex = (n: number) => n.toString(16).padStart(12, '0')
@@ -198,6 +201,9 @@ export class FakeApi {
     if (method === 'GET' && p === `/v1/productions/${PRODUCTION}/packages`) return json(200, { items: this.published ? [this.packageBody(false)] : [] })
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}`) return json(200, this.packageBody(true))
     if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/files/lyrics/words.json`) return json(200, this.published.revision.lyrics)
+    if (this.published && method === 'GET' && p === `/v1/packages/${PACKAGE}/file-url/video/final.mp4`) {
+      return json(200, { url: SIGNED_VIDEO_URL, expires_at: '2026-11-26T10:10:00Z' })
+    }
 
     this.unexpected.push(`${method} ${p}`)
     return notFound()

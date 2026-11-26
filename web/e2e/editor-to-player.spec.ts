@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { FakeApi, PACKAGE, PRODUCTION, SOUNDFONT } from './support/fakeApi'
+import { FakeApi, PACKAGE, PRODUCTION, SIGNED_VIDEO_URL, SOUNDFONT } from './support/fakeApi'
 
 function watchErrors(page: Page) {
   const errors: string[] = []
@@ -64,7 +64,8 @@ test('edit a note and a cue, review and publish, then play the package in sync',
   await expect(page.getByRole('heading', { name: 'Тестовая песня' })).toBeVisible()
   const video = page.locator('video')
   await expect(video).toHaveCount(1)
-  await expect(video).toHaveAttribute('src', `/v1/packages/${PACKAGE}/files/video/final.mp4`)
+  // Only the signed storage URL reaches the media element (no cookie needed).
+  await expect(video).toHaveAttribute('src', SIGNED_VIDEO_URL)
   await expect(page.getByRole('region', { name: 'Субтитры' })).toContainText('Раз')
 
   // Playback advances the media clock and the highlight follows it.

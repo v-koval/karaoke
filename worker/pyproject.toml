@@ -11,7 +11,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7"]
+dev = ["pytest>=8.3,<9", "pytest-cov>=6,<7", "psycopg[binary]>=3.2,<4"]
 media = [
   "demucs>=4.0,<5",
   "faster-whisper>=1.1,<2",

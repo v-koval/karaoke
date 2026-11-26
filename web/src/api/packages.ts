@@ -1,5 +1,6 @@
 import { apiFetch } from './client'
 import type { Manifest } from '../editor/types'
+import type { SignedUrl } from './productions'
 
 // Shapes mirror internal/packages/model.go (Package, RenderRequest,
 // RenderResult, JobRef). Every route is staff-only (owner editor or admin);
@@ -74,6 +75,16 @@ export function renderRevision(revisionId: string, req: RenderRequest, signal?: 
  */
 export function packageFileUrl(id: string, path: string): string {
   return `/v1/packages/${enc(id)}/files/${path.split('/').map(enc).join('/')}`
+}
+
+/**
+ * A short-lived signed URL of one manifest-listed package file, resolved
+ * through the authenticated JSON route. Media elements get this URL rather
+ * than the API path, because some engines send media requests without the
+ * session cookie.
+ */
+export function getPackageFileSignedUrl(id: string, path: string, signal?: AbortSignal): Promise<SignedUrl> {
+  return apiFetch<SignedUrl>(`/v1/packages/${enc(id)}/file-url/${path.split('/').map(enc).join('/')}`, { signal })
 }
 
 /** Streamed ZIP of the whole package. */

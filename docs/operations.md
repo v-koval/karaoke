@@ -49,6 +49,7 @@ on 2026-11-26 and written into the Dockerfiles/Compose file:
 | `alpine:3.21` | `sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab` |
 | `python:3.11-slim-bookworm` | `sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1` |
 | `ghcr.io/astral-sh/uv:0.8.22` | `sha256:9874eb7afe5ca16c363fe80b294fe700e460df29a55532bbfea234a0f12eddb1` |
+| `debian:bookworm-slim` (nightly SoundFont fetch only) | `sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e` |
 
 `minio/minio` and `quay.io/minio/minio` refused anonymous pulls on 2026-11-26
 (`pull access denied` / `401`), so the stack uses the Pigsty community build
@@ -130,7 +131,8 @@ and the job is reclaimed (the stale worker's calls answer `409 lease_lost`);
 a restarted stage re-verifies and reuses the artifacts it already stored.
 Cancelling never deletes revisions; a cancelled render publishes nothing
 (`internal/jobs/recovery_integration_test.go`,
-`internal/packages/publication_integration_test.go`). A pipeline that was
+`internal/packages/publication_integration_test.go`, and with the real
+Python worker, MinIO and FFprobe in `worker/tests/test_recovery_real.py`). A pipeline that was
 cancelled restarts by uploading the source again.
 
 ## Backup and restore
@@ -198,16 +200,20 @@ production is removed.
 ## Real acceptance
 
 Recorded on 2026-11-26 on the development host (12 logical CPUs, Docker
-Desktop with 16 GB RAM, Windows 11), isolated Compose project
-`karaoke-accept` with its own volumes and ports (API 18180, MinIO 9210,
-PostgreSQL 15534), `KARAOKE_ASR_WHISPER_MODEL=tiny`, Demucs `htdemucs`,
-Basic Pitch 0.4.0, FluidSynth 2.3.1 with FluidR3_GM. Model cache warm (the
-first run additionally downloads htdemucs and Whisper tiny).
+Desktop with 16 GB RAM, Windows 11) against the final images, isolated
+Compose project `karaoke-accept` with its own volumes and ports (API 18180,
+MinIO 9210, PostgreSQL 15534), `KARAOKE_ASR_WHISPER_MODEL=tiny`, Demucs
+`htdemucs`, Basic Pitch 0.4.0, FluidSynth 2.3.1 with FluidR3_GM. The model
+cache volume was first created for these runs (see the cold-cache row
+below).
 
 ```sh
 python scripts/generate_fixtures.py
 docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-compose.yml up -d --build
-# API level: upload, real pipeline, edits, preview, render, package validation
+# real worker recovery (scratch database + API binary started by the test, storage behind a fault proxy)
+KARAOKE_RECOVERY_DATABASE_URL=postgres://karaoke:…@127.0.0.1:15534/karaoke KARAOKE_RECOVERY_S3_ENDPOINT=http://127.0.0.1:9210 \
+KARAOKE_RECOVERY_S3_SECRET_KEY=… uv run --locked --directory worker pytest tests/test_recovery_real.py -m slow -q -s
+# API level: upload, real pipeline, edits with audio evidence, preview, render, package validation
 KARAOKE_ACCEPT_URL=http://localhost:18180 KARAOKE_ACCEPT_ADMIN_EMAIL=… KARAOKE_ACCEPT_ADMIN_PASSWORD=… \
 KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2 \
   uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
@@ -217,61 +223,111 @@ KARAOKE_REAL_SOUNDFONT=/path/FluidR3_GM.sf2 npm run test:e2e:real
 docker compose -p karaoke-accept -f deploy/docker-compose.yml down -v   # removes only this project
 ```
 
-API-level runs (`test_real_pipeline.py`; run A 2 passed in 152 s, run B with
-the final images 2 passed in 145 s). Stage times are job wall times (enqueue →
-completion) in seconds:
+The same sequence runs unattended in `.github/workflows/acceptance.yml`
+(nightly 02:30 UTC and on manual dispatch: Actions → real-acceptance → Run
+workflow). It regenerates both fixtures, builds the images, writes masked
+per-run credentials outside the workspace (no repository secret is needed),
+fetches FluidR3_GM from Debian's `fluid-soundfont-gm` inside a pinned
+container at run time (never committed, cached or uploaded), runs the three
+suites including WebKit, uploads traces and stack logs on failure and always
+removes the stack. Fast push/PR CI does not run it. The workflow was
+validated with actionlint 1.7.7 but has not run on GitHub from this host.
 
-| Fixture | Run | ingest | separate | lyrics (tiny) | score | pipeline total | preview (5–10 s range) | package render + publish |
+### Results
+
+Final images, in this order: `test_recovery_real.py` **3 passed** (45 s),
+`test_real_pipeline.py` **2 passed** (230 s), `npm run test:e2e:real`
+**7 passed, 0 skipped** (2.8 min). A run on the same images just before the
+final CSS-only rebuild, with a new (cold) model cache, gave the same pass
+counts (3, 2, 7/0).
+
+Real worker recovery: worker A ran the real ingest (FFmpeg), uploaded
+`working.wav` and `stage.json` to MinIO and died before completing (job
+leased, attempt 1, progress 80); after the lease expired worker B claimed
+attempt 2 and completed by reusing the stored stage: FFmpeg was not called,
+nothing was uploaded again, `stage.json` and `working.wav` were read back and
+re-hashed, exactly one `normalized_audio` and one `stage_manifest` asset and
+one `separate` job exist, and worker A's late completion got `lease_lost`.
+With `_Stage.reuse` deliberately broken the test fails ("the restarted
+worker re-ran FFmpeg"). The fault proxy answered 503 to the worker's first
+two signed source downloads; the worker reported `storage_unavailable`
+(retryable) through `/fail`, the API requeued with `available_at` about 2 s
+and 4 s later, and attempt 3 succeeded. Garbage bytes uploaded as WAV failed
+FFprobe once with `unsupported_media` (not retryable); the production is
+`failed` and nothing was claimable afterwards.
+
+API-level pipelines. Stage times are job wall times (enqueue → completion)
+in seconds:
+
+| Fixture | Run | ingest | separate | lyrics (tiny) | score | pipeline total | preview (0–5 s) | package render + publish |
 |---|---|---|---|---|---|---|---|---|
-| `ru-audio.wav` (7.0 s) | A | 1.8 | 11.0 | 2.4 | 18.8 | 36.4 | 3.4 | 8.1 |
-| `ru-audio.wav` (7.0 s) | B | 2.4 | 10.2 | 2.0 | 18.2 | 33.3 | 3.3 | 10.0 |
-| `en-video.mp4` (9.0 s) | A | 3.0 | 9.5 | 1.0 | 18.3 | 33.3 | 2.3 | 6.4 |
-| `en-video.mp4` (9.0 s) | B | 1.5 | 9.5 | 0.9 | 16.9 | 30.3 | 2.3 | 7.6 |
+| `ru-audio.wav` (7.0 s) | final, warm cache | 3.9 | 11.5 | 15.9 | 25.8 | 57.5 | 4.1 | 8.6 |
+| `en-video.mp4` (9.0 s) | final, warm cache | 1.9 | 15.1 | 2.7 | 25.1 | 45.5 | 3.7 | 8.2 |
+| `ru-audio.wav` (7.0 s) | previous, cold cache (downloads htdemucs + Whisper tiny) | 7.2 | 29.9 | 12.6 | 26.7 | 78.5 | 4.2 | 11.1 |
+| `en-video.mp4` (9.0 s) | previous | 2.4 | 14.0 | 1.3 | 20.1 | 39.4 | 2.7 | 7.5 |
 
-Score time is dominated by TensorFlow start-up for the three Basic Pitch
-calls. Model output is not bit-stable across runs (Demucs/Whisper/Basic Pitch
-on CPU): the note counts and the Russian text below differ slightly between
-runs; the assertions check structure, never exact transcriptions.
+Earlier warm runs on the same host took 30–36 s per pipeline (ingest
+1.5–3.0, separate 9.5–11.0, lyrics 0.9–2.4, score 16.9–18.8, package
+6.4–10.0); the final run is slower because each fixture now also renders
+four previews. Score time is dominated by TensorFlow start-up for the three
+Basic Pitch calls. Model output is not bit-stable across runs (Demucs,
+Whisper and Basic Pitch on CPU): note counts and the Russian text vary
+slightly, so the assertions check structure, never exact transcriptions.
 
-Results (run A; run B equivalent): both reached `needs_editing` and published version 1 packages whose
-manifests validate, whose nine files match their sizes and SHA-256 through
-the signed redirects, whose media last the package duration (±100 ms) and
-whose `final.mp4` has exactly one H.264 and one AAC stream. The final audio
-correlates 0.9992 / 0.9997 with `accompaniment.flac` and −0.022 / −0.101 with
-the source audio (synthesized only). The audio source got the 1280×720
-visualizer, the video source kept its 640×360 picture. Basic Pitch found 33
-and 48 notes in the audible pitched tracks (Bass 19/30, Other 14/18; vocal
-reference 12/22, drums onsets 34/42). English lyrics were recognized
-verbatim with no warnings ("We sing this happy song together, let the music
-play."); Russian robotic speech was recognized wrongly by `tiny` («Но
-по-моему, это не умеется.») with confidences 0.12–0.80 and the visible
-warnings `word_timing_estimated`, `word_timing_merged`, `low_confidence` —
-allowed, shown to the operator, and corrected in the editor, never
-fabricated.
+Per fixture in the final run (ru / en): both reached `needs_editing` and
+published version 1 packages whose manifests validate, whose nine files
+match their sizes and SHA-256 through the signed redirects, whose media last
+the package duration (±100 ms) and whose `final.mp4` has exactly one H.264
+and one AAC stream. The final audio correlates 0.9996 / 0.9997 with
+`accompaniment.flac` and −0.069 / −0.054 with the source audio (synthesized
+only). The audio source got the 1280×720 visualizer, the video source kept
+its 640×360 picture. Basic Pitch found 32 / 50 notes in the audible pitched
+tracks (Bass 16/32, Other 16/18; vocal reference 14/23; drum onsets 21/43).
+English was recognized verbatim with no warnings; Russian robotic speech was
+recognized wrongly by `tiny` with low confidences and the visible warning
+`low_confidence` (allowed, shown to the operator, editable, never
+fabricated).
 
-Browser run with the final images (`npm run test:e2e:real`: 5 passed, 2
-skipped, 1.7 min; Chromium pipeline tests 46 s each). Chromium signed in through the
-login page, uploaded each fixture through the UI, waited for `needs_editing`
-(the editor link appears without a reload), read the stage table (ru:
-0:01 / 0:10 / 0:01 / 0:16, warnings «Zero-length words were merged…; 2 lyric
-line(s) have confidence below 0.5»; en: 0:02 / 0:09 / 0:01 / 0:16, no
-warnings), added a note on the transcribed "Other" track and set its pitch to
-74, changed that track to GM program 41 (Violin), moved the end of word 1 of
-line 1 (ru «Но» 1250 → 920 ms; en "We" 1260 → 940 ms), rendered and played a
-0–5 s synth preview of the saved revision, switched to the original source,
-published with FluidR3_GM after the explicit review checkbox, verified every
-manifest file (302 to a MinIO-signed URL on another origin, size and SHA-256)
-and FFprobe streams/duration of `final.mp4`, and played the package: the
-edited word is active halfway through its new span and no longer active
-between the new and the old end (captions from the real `words.json` through
-the signed redirect). Firefox then played both packages with the same
-caption-timing checks. WebKit playback is reported as **skipped**: the
-Playwright WebKit build for Windows sends media requests without cookies, so
-the session-authenticated video route answers 401 (seen through a logging
-proxy: `cookie=false … -> 401` for the media request, while fetches carry the
-cookie); the same signed MinIO URL plays in that WebKit when set directly
-(`readyState` 3–4, durations 7 s and 9 s). Real Safari sends cookies with
-same-origin media requests; it was not available on this host.
+Edit evidence from rendered audio: previews of the unedited draft, an
+identical-content child (control), a child with only the added note (C5 at
+0 ms on the "Other" track) and a child with the note plus GM program 41
+(Violin) were rendered with the same SoundFont and 0–5 s range and decoded
+to PCM. Relative difference ‖a−b‖/max(‖a‖,‖b‖), ru / en: control 0.0000 /
+0.0000 (bit-identical render), note only vs draft 0.174 / 0.154, program vs
+note only 1.033 / 0.993, edited vs draft 1.022 / 0.984 (asserted: control
+< 0.02, note and program > 0.1, edited > 0.2; the previous run measured
+0.149 / 0.162, 1.005 / 1.037 and 0.997 / 1.029). The published `score.mid`
+has `program_change 40` and a note-on of pitch 72 at tick 0 on the "Other"
+track.
+
+Browser: Chromium signed in through the login page, uploaded each fixture
+through the UI, waited for `needs_editing` (the editor link appears without
+a reload), read the stage table (ru: 0:03 / 0:13 / 0:01 / 0:24 with the
+warnings «Zero-length words were merged…; 1 lyric line(s) have confidence
+below 0.5»; en: 0:02 / 0:11 / 0:01 / 0:21, no warnings), added a note on the
+"Other" track and set its pitch to 74, changed that track to GM program 41,
+moved the end of word 1 of line 1 (ru «Но,» 1270 → 930 ms; en "We"
+1260 → 940 ms), rendered and played a 0–5 s synth preview of the saved
+revision, switched to the original source, published with FluidR3_GM after
+the explicit review checkbox, verified every manifest file (302 to a
+MinIO-signed URL on another origin, size and SHA-256) and the FFprobe
+streams/duration of `final.mp4`, and played the package (1.1 min per test).
+Firefox and WebKit then each played both packages: the `<video>` element got
+only the signed MinIO URL (resolved through
+`GET /v1/packages/{id}/file-url/video/final.mp4`, never the
+cookie-protected API path), metadata loaded with the package duration
+(±150 ms), playback advanced, and the edited word was active halfway through
+its new span and not active between the new and the old end (captions from
+the real `words.json`).
+
+Why the signed-URL route: Playwright's WebKit build for Windows sends media
+requests without the session cookie. Before the change its request to
+`/v1/packages/{id}/files/video/final.mp4` was answered 401 (seen through a
+logging proxy: `cookie=false … -> 401`, while `fetch` carried the cookie),
+so `readyState` stayed 0. The player now resolves the ten-minute signed URL
+with an authenticated `fetch` (staff authorization unchanged, `no-store`,
+manifest-listed paths only) and re-resolves it on "Перезагрузить видео";
+packages stay private.
 
 ## Troubleshooting
 
@@ -283,6 +339,7 @@ same-origin media requests; it was not available on this host.
 | Jobs fail or flap although the worker looks idle | Another worker process (for example a forgotten `docker run` debug container) is claiming jobs: `docker ps --filter ancestor=karaoke-worker:local`. Exactly one worker per stack. |
 | `model_download_failed` (retryable) | No internet on first use of a model; prefetch into `model-cache` (see above). |
 | Stage stays at the same progress | Long CPU stage; the job's heartbeat keeps it leased. Check `$C logs worker`; a dead worker's job is reclaimed after 15 min. |
+| Package video shows "Не удалось загрузить видео" | The ten-minute signed URL expired or storage is unreachable from the device; "Перезагрузить видео" resolves a fresh one from `GET /v1/packages/{id}/file-url/video/final.mp4` and resumes at the same position. Check `KARAOKE_S3_PUBLIC_ENDPOINT` and CORS. |
 | `409 duplicate_soundfont` | The same SoundFont is already imported (`existing_id` in the answer). |
 | API exits at start: `object storage unavailable` | MinIO not healthy or wrong credentials; `minio-init` must have exited 0. |
 | Race detector | `go test -race` needs a C toolchain (cgo); it was not available on the Windows development host and has not been run there. |
