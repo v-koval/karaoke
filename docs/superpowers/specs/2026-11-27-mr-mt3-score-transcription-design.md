@@ -78,10 +78,10 @@ Checkpoint скачивается только из зафиксированно
 
 1. Source instruments стабильно сортируются по `(channel, program, original_index)`.
 2. Все percussion-инструменты на channel 9 объединяются в одну дорожку `Drums` с `kind=drums`, `channel=9`, `program=0`.
-3. Каждый pitched source instrument сначала становится отдельной дорожкой с сохранением GM program и стандартного GM-имени.
-4. Для audible pitched tracks используются каналы `0..8,10..15`. Muted Vocal reference не участвует в MIDI-рендере и сохраняет существующий reference channel.
-5. Если audible pitched instruments больше 15, избыточные дорожки детерминированно объединяются по GM-семейству. Сохраняется program первой дорожки семейства, добавляется `instrument_tracks_merged`; ноты не удаляются.
-6. Валидные неизвестные программы `0..127` сохраняются, а не отбрасываются.
+3. GM-семейство определяется как `program // 8`: Piano, Chromatic Percussion, Organ, Guitar, Bass, Strings, Ensemble, Brass, Reed, Pipe, Synth Lead, Synth Pad, Synth Effects, Ethnic, Percussive, Sound Effects. Валидные неизвестные программы `0..127` сохраняются.
+4. Если pitched source instruments не больше 15, каждый становится отдельной дорожкой с сохранением GM program и стандартного GM-имени.
+5. Если их больше 15, все сначала группируются по GM-семейству с program первой дорожки группы. Если получилось более 15 семейств, первые 14 сохраняются, а остальные объединяются в дорожку `Other` с `program=0`. Во всех случаях добавляется `instrument_tracks_merged`; ноты не удаляются.
+6. Для audible pitched tracks используются каналы `0..8,10..15`. Muted Vocal reference не участвует в MIDI-рендере и сохраняет существующий reference channel.
 7. Ноты сортируются по `(start_ms, pitch, duration_ms, velocity)`. IDs создаются из input hash, model ID, checkpoint hash, track identity и позиции ноты.
 8. Pitch, start/end и velocity проходят те же строгие правила границ, что текущий Basic Pitch draft. Нечестно испорченные ноты отклоняются с warning; исправимые границы clamp-ятся.
 9. Muted Vocal reference добавляется из существующего Basic Pitch vocals transcription и не экспортируется в звук.
@@ -138,7 +138,7 @@ Stage reuse учитывает все эти входы. Результат од
 - Отдельные метрики для Bass (GM 32–39), Drums (channel 9), Guitar (GM 24–31), Keyboard (GM 0–7) и Other.
 - Wall time и peak RSS там, где платформа предоставляет надёжное измерение.
 
-Одна эталонная нота сопоставляется не более чем с одной кандидатской и наоборот. Сопоставление детерминировано: сначала минимальная абсолютная onset-ошибка, затем pitch, start, duration и stable ID. Метрики считаются per fixture и micro/macro aggregate. Это инженерные регрессионные метрики, не универсальный порог для всех жанров.
+Одна эталонная нота сопоставляется не более чем с одной кандидатской и наоборот. Primary matching выполняется в два прохода: сначала one-to-one только для exact-pitch пар внутри 50 мс, затем октавные ошибки диагностируются среди оставшихся нот отдельным one-to-one проходом и не попадают в TP. Onset+offset matching выполняется отдельно с обоими ограничениями. Внутри каждого прохода пары сортируются по абсолютной onset-ошибке, затем по pitch, start, duration и stable ID обеих нот. Метрики считаются per fixture и micro/macro aggregate. Для семейства без эталонных нот recall/F1 не определены, но FP выводятся и входят в global micro; такое семейство исключается только из per-family gate. Это инженерные регрессионные метрики, не универсальный порог для всех жанров.
 
 ## 8. Оценка на песнях пользователя
 
@@ -160,7 +160,7 @@ Stage reuse учитывает все эти входы. Результат од
 - Timeout/cancel: subprocess и его дети останавливаются существующим bounded runner; частичный MIDI не принимается.
 - Нечитаемый или некорректный MIDI: `invalid_output` без retry.
 - Mapping warning не скрывается и попадает в job output/UI.
-- Любая ошибка MR-MT3 оставляет production failed с возможностью явного retry или перезапуска после смены конфигурации; Basic Pitch автоматически не подставляется.
+- Любая ошибка MR-MT3 оставляет production failed. Явный retry повторяет ту же зафиксированную model/checkpoint конфигурацию; Basic Pitch автоматически не подставляется. Изменение deployment default не переписывает старые задания: для другой модели создаётся новый pipeline по существующему правилу повторной загрузки источника.
 
 ## 10. Критерий включения по умолчанию
 
