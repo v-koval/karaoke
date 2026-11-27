@@ -17,6 +17,7 @@ redistributing anything.
 | Whisper `small` (production default `ASR_WHISPER_MODEL`) | `transcribe_lyrics` | CTranslate2 conversion `Systran/faster-whisper-small` from the Hugging Face Hub into `HF_HOME` (`/models/hf`). | MIT according to the model card metadata (`cardData.license: mit`, revision `536b0662742c02347bc0e980a01041f333bce120`), converted from OpenAI Whisper. |
 | Whisper `tiny` (acceptance, `ASR_WHISPER_MODEL=tiny`) | `transcribe_lyrics` | `Systran/faster-whisper-tiny` from the Hugging Face Hub. | MIT according to the model card metadata (revision `d90ca5fe260221311c53c58e660288d3deb8d356`). |
 | Basic Pitch ICASSP 2022 model | `transcribe_score` | Bundled inside the `basic-pitch` 0.4.0 wheel (`basic_pitch/saved_models/icassp_2022`); nothing is downloaded. | Covered by the wheel's own `LICENSE` (Apache License 2.0, Copyright 2022 Spotify AB) and `NOTICE` (Spotify AB; includes software from librosa, ISC). |
+| MR-MT3 `mt3.pth` | `transcribe_score` candidate (`mr_mt3`) | Hugging Face repository `gudgud1014/MR-MT3`, file `mt3.pth`, revision `7bd24c3e1dc26468a6a9354c0a4f174405c9bad8`, SHA-256 `b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f`. This is the base checkpoint that the `mt3-infer` registry names `mr_mt3`; no memory-retaining `exp_segmem` checkpoint is used. | The model card declares `license: mit` at the pinned revision. That model-card label is the only located grant for the weights; no separate weights license or additional grant was found. |
 
 Model outputs (stems, lyrics drafts, score drafts) stay in the private bucket
 as working assets; published packages contain only the synthesized
@@ -54,14 +55,17 @@ it synthesizes is output, not a copy of the program.
 | librosa | 0.11.0 | ISC |
 | resampy | 0.4.2 | ISC |
 | pretty-midi | 0.2.11.post0 | MIT |
+| mt3-infer | commit `2ea7d3ebbce9ea7bb65110a779e59ac357f2d7e4` | MIT, Copyright (c) 2025 MT3-Infer Contributors (upstream `LICENSE`). |
+| MR-MT3 code vendored by mt3-infer | commit `826ea84a933f93cd707d11e91af711f1d19c8d79` | MIT, Copyright (c) 2024 Hao Hao Tan, Kin Wai Cheuk, Taemin Cho, Wei-Hsiang Liao, Yuki Mitsufuji. The extracted `contrib`/vocabulary implementation in `mt3_infer/adapters/vocab_utils.py` additionally carries the upstream Apache-2.0 notice from the MT3 Authors; `mt3_infer/models/mr_mt3/t5.py` also retains an Apache-2.0 header. |
 | mido | 1.3.3 | MIT |
 | music21 | 9.9.2 | BSD-3-Clause |
 | numpy | 1.26.4 | BSD (classifier) |
 | scipy | 1.17.1 | BSD (classifier) |
 | soundfile | 0.14.0 | BSD 3-Clause |
 | av (PyAV) | 18.1.1 | BSD-3-Clause |
-| tokenizers | 0.23.3 | Apache (classifier) |
-| huggingface-hub | 2.4.0 | Apache-2.0 |
+| tokenizers | 0.22.2 | Apache (classifier) |
+| huggingface-hub | 1.23.0 | Apache-2.0 |
+| transformers | 5.13.1 | Apache-2.0 |
 | safetensors | 0.8.0 | Apache (classifier) |
 | julius | 0.2.8 | MIT |
 | einops | 0.8.2 | MIT |

@@ -8,6 +8,7 @@ dependencies = [
   "mido>=1.3,<2",
   "music21>=9.3,<10",
   "numpy>=1.26,<3",
+  "pretty-midi>=0.2,<1",
 ]
 
 [project.optional-dependencies]
@@ -21,13 +22,20 @@ media = [
   # basic-pitch pins TensorFlow 2.14 on Python 3.11, whose binary extensions
   # are built against NumPy 1.x and fail to import under NumPy 2, so Linux
   # pins NumPy 1.26; other platforms (no Basic Pitch) keep NumPy 2.
-  "numpy>=1.26,<2; sys_platform == 'linux'",
+  "numpy==1.26.4; sys_platform == 'linux'",
   "numpy>=2,<3; sys_platform != 'linux'",
   # Basic Pitch imports resampy 0.4, which needs pkg_resources (removed from
   # setuptools 81+).
   "setuptools>=70,<81; sys_platform == 'linux'",
   "librosa>=0.11,<1",
-  "pretty-midi>=0.2,<1",
+  "mt3-infer @ git+https://github.com/openmirlab/mt3-infer.git@2ea7d3ebbce9ea7bb65110a779e59ac357f2d7e4 ; sys_platform == 'linux'",
+  # Upstream-tested MR-MT3 compatibility set; changes require the real CPU gate.
+  "transformers==5.13.1; sys_platform == 'linux'",
+  "tokenizers==0.22.2; sys_platform == 'linux'",
+  "huggingface-hub==1.23.0; sys_platform == 'linux'",
+  # mt3-infer brings these transitively; direct pins make the CPU sources apply.
+  "torchaudio==2.11.1+cpu; sys_platform == 'linux'",
+  "torchvision==0.29.2+cpu; sys_platform == 'linux'",
   # Demucs needs PyTorch. On Linux (the worker image) it comes from the
   # official CPU-only index, so no CUDA libraries are installed; other
   # platforms keep the PyPI wheel (CPU-only on Windows).
@@ -36,6 +44,8 @@ media = [
 
 [tool.uv.sources]
 torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchaudio = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
 
 [[tool.uv.index]]
 name = "pytorch-cpu"
@@ -49,6 +59,9 @@ markers = ["slow: real CPU model or media integration"]
 [build-system]
 requires = ["hatchling>=1.26,<2"]
 build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
 
 [tool.hatch.build.targets.wheel]
 packages = ["karaoke_worker"]
