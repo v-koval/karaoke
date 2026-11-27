@@ -1,4 +1,6 @@
 import json
+from collections import Counter
+
 import pytest
 from karaoke_worker.domain import validate_score
 from karaoke_worker.score import evaluation_fixtures as fixtures
@@ -25,14 +27,21 @@ def test_overlapping_ranges_include_other_and_repeated_attacks():
     assert len([n for n in bass["notes"] if n["pitch"] == 40 and n["start_ms"] < 1500]) >= 2
 
 
-def test_fixture_midi_round_trip_is_deterministic(tmp_path):
-    first = fixtures.write_fixture("pop_backbeat", tmp_path / "one")
-    second = fixtures.write_fixture("pop_backbeat", tmp_path / "two")
+def _note_multiset(track):
+    return Counter((n["pitch"], n["start_ms"], n["duration_ms"], n["velocity"])
+                   for n in track["notes"])
+
+
+@pytest.mark.parametrize("name", fixtures.FIXTURE_NAMES)
+def test_fixture_midi_round_trip_is_deterministic(name, tmp_path):
+    first = fixtures.write_fixture(name, tmp_path / "one")
+    second = fixtures.write_fixture(name, tmp_path / "two")
     assert first.reference_midi.read_bytes() == second.reference_midi.read_bytes()
     assert json.loads(first.reference_score.read_text())["tracks"]
     back = midi_bytes_to_score(first.reference_midi.read_bytes(), duration_ms=8000)
-    assert sum(len(t["notes"]) for t in back["tracks"]) == sum(
-        len(t["notes"]) for t in fixtures.fixture_score("pop_backbeat")["tracks"])
+    expected = fixtures.fixture_score(name)
+    assert {t["name"]: _note_multiset(t) for t in back["tracks"]} == {
+        t["name"]: _note_multiset(t) for t in expected["tracks"]}
 
 
 @pytest.mark.slow
