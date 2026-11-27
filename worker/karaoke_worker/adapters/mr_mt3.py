@@ -1,19 +1,97 @@
-"""Pinned MR-MT3 model identity and installed-package provenance."""
+"""Pinned MR-MT3 checkpoint cache and bounded CPU inference."""
+from __future__ import annotations
 
-from importlib import metadata
+import hashlib
+import json
+import os
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from importlib import metadata as package_metadata
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from .base import StageError, run_bounded
 
 MODEL_ID = "mr_mt3"
 MT3_INFER_COMMIT = "2ea7d3ebbce9ea7bb65110a779e59ac357f2d7e4"
 MR_MT3_COMMIT = "826ea84a933f93cd707d11e91af711f1d19c8d79"
 CHECKPOINT_REVISION = "7bd24c3e1dc26468a6a9354c0a4f174405c9bad8"
 CHECKPOINT_SHA256 = "b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f"
+CHECKPOINT_URL = ("https://huggingface.co/gudgud1014/MR-MT3/resolve/"
+                  f"{CHECKPOINT_REVISION}/mt3.pth")
+MODEL_DRAFT_VERSION = 1
+
+
+def version():
+    try:
+        return package_metadata.version("mt3-infer")
+    except package_metadata.PackageNotFoundError:
+        return None
 
 
 def provenance():
-    try:
-        version = metadata.version("mt3-infer")
-    except metadata.PackageNotFoundError:
-        version = None
     return {"model_id": MODEL_ID, "mt3_infer_commit": MT3_INFER_COMMIT,
             "mr_mt3_commit": MR_MT3_COMMIT, "checkpoint_revision": CHECKPOINT_REVISION,
-            "checkpoint_sha256": CHECKPOINT_SHA256, "mt3_infer": version, "device": "cpu"}
+            "checkpoint_sha256": CHECKPOINT_SHA256, "mt3_infer": version(), "device": "cpu",
+            "num_beams": 1, "max_length": 1024, "model_draft": MODEL_DRAFT_VERSION}
+
+
+def checkpoint_path(cache_dir):
+    return Path(cache_dir) / CHECKPOINT_SHA256 / "mt3.pth"
+
+
+def _sha256(path):
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def ensure_checkpoint(cache_dir, *, timeout=300.0, cancel_event=None):
+    path = checkpoint_path(cache_dir)
+    if path.exists() or path.is_symlink():
+        try:
+            valid = path.is_file() and not path.is_symlink() and _sha256(path) == CHECKPOINT_SHA256
+        except OSError:
+            valid = False
+        if valid:
+            return path
+        try:
+            path.unlink()
+        except OSError:
+            pass
+        raise StageError("model_integrity", "The cached MR-MT3 checkpoint failed SHA-256 verification", False)
+    if cancel_event is not None and cancel_event.is_set():
+        raise StageError("process_cancelled", "MR-MT3 checkpoint download was cancelled", True)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise StageError("model_unavailable", "The MR-MT3 model cache is not writable", False) from None
+    partial = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    partial.unlink(missing_ok=True)
+    deadline = time.monotonic() + timeout
+    try:
+        with httpx.stream("GET", CHECKPOINT_URL, follow_redirects=True, timeout=30.0) as response:
+            response.raise_for_status()
+            with partial.open("xb") as handle:
+                for chunk in response.iter_bytes(1 << 20):
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise StageError("process_cancelled", "MR-MT3 checkpoint download was cancelled", True)
+                    if time.monotonic() >= deadline:
+                        raise StageError("process_timeout", "MR-MT3 checkpoint download exceeded its time limit", True)
+                    handle.write(chunk)
+        if _sha256(partial) != CHECKPOINT_SHA256:
+            raise StageError("model_integrity", "The downloaded MR-MT3 checkpoint failed SHA-256 verification", False)
+        os.replace(partial, path)
+        return path
+    except StageError:
+        partial.unlink(missing_ok=True)
+        raise
+    except (httpx.HTTPError, OSError):
+        partial.unlink(missing_ok=True)
+        raise StageError("model_download_failed", "The pinned MR-MT3 checkpoint could not be downloaded", True) from None
