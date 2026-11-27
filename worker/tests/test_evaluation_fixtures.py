@@ -37,9 +37,10 @@ def test_fixture_midi_round_trip_is_deterministic(name, tmp_path):
     first = fixtures.write_fixture(name, tmp_path / "one")
     second = fixtures.write_fixture(name, tmp_path / "two")
     assert first.reference_midi.read_bytes() == second.reference_midi.read_bytes()
-    assert json.loads(first.reference_score.read_text())["tracks"]
-    back = midi_bytes_to_score(first.reference_midi.read_bytes(), duration_ms=8000)
+    assert first.reference_score.read_bytes() == second.reference_score.read_bytes()
     expected = fixtures.fixture_score(name)
+    assert json.loads(first.reference_score.read_text()) == expected
+    back = midi_bytes_to_score(first.reference_midi.read_bytes(), duration_ms=8000)
     assert {t["name"]: _note_multiset(t) for t in back["tracks"]} == {
         t["name"]: _note_multiset(t) for t in expected["tracks"]}
 
@@ -47,10 +48,10 @@ def test_fixture_midi_round_trip_is_deterministic(name, tmp_path):
 @pytest.mark.slow
 def test_fluidsynth_renders_reference_mix(tmp_path):
     import os
-    import soundfile as sf
     soundfont = os.environ.get("KARAOKE_EVAL_SOUNDFONT")
     if not soundfont:
         pytest.skip("KARAOKE_EVAL_SOUNDFONT is not set")
+    sf = pytest.importorskip("soundfile")
     written = fixtures.write_fixture("pop_backbeat", tmp_path)
     wav = fixtures.render_mix(written.reference_midi, soundfont, tmp_path / "working.wav")
     samples, rate = sf.read(wav)
