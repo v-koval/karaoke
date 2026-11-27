@@ -14,7 +14,7 @@ AUDIBLE_CHANNELS = tuple(list(range(9)) + list(range(10, 16)))
 
 def decode_note_sequence(outputs, codec, decode_fn):
     predictions = []
-    for tokens, frame_times in zip(outputs["tokens"], outputs["frame_times"]):
+    for tokens, frame_times in zip(outputs["tokens"], outputs["frame_times"], strict=True):
         valid = tokens[tokens >= 0]
         if len(valid):
             predictions.append({"est_tokens": valid, "start_time": float(frame_times[0])})
@@ -48,6 +48,7 @@ def note_sequence_to_midi_bytes(sequence):
     mid.tracks.append(header)
     pitched_index = 0
     for is_drum, program in sorted(groups, key=lambda item: (item[0], item[1])):
+        # Diagnostic tracks may reuse channels; later mapping canonically collapses GM families.
         channel = 9 if is_drum else AUDIBLE_CHANNELS[pitched_index % len(AUDIBLE_CHANNELS)]
         pitched_index += not is_drum
         name = "Drums" if is_drum else f"GM {program}"
