@@ -293,7 +293,7 @@ print({"notes": len(sequence.notes), "programs": sorted({n.program for n in sequ
 
 - [ ] **Step 3: Добавить candidate в общий media lock и minimal provenance API**
 
-В `media` добавить Linux-only `"mt3-infer @ git+https://github.com/openmirlab/mt3-infer.git@2ea7d3ebbce9ea7bb65110a779e59ac357f2d7e4"`. Переместить существующий `pretty-midi>=0.2,<1` из `media` в base `dependencies`, потому что pure mapper и его fast tests используют GM names без media extra. В `[tool.uv.sources]` добавить:
+В `media` добавить Linux-only `"mt3-infer @ git+https://github.com/openmirlab/mt3-infer.git@2ea7d3ebbce9ea7bb65110a779e59ac357f2d7e4"`. В результате реального compatibility spike 2026-11-27 подтверждено: свободно разрешённый `transformers 5.24.1` падает в `MRMT3Adapter.forward` (`T5Stack.get_extended_attention_mask` отсутствует), а upstream-tested набор успешно декодирует 79 нот с programs `[0, 24, 33]` и 40 drums. Поэтому в `media` обязательно зафиксировать `"transformers==5.13.1; sys_platform == 'linux'"`, `"tokenizers==0.22.2; sys_platform == 'linux'"` и `"huggingface-hub==1.23.0; sys_platform == 'linux'"`. Не обновлять эти constraints без повторного real CPU gate. Переместить существующий `pretty-midi>=0.2,<1` из `media` в base `dependencies`, потому что pure mapper и его fast tests используют GM names без media extra. В `[tool.uv.sources]` добавить:
 
 ```toml
 torchaudio = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
@@ -323,7 +323,7 @@ def provenance():
 ```
 
 Run: `uv lock --project worker && uv sync --locked --project worker --extra media --extra dev && uv run --locked --directory worker pytest tests/test_mr_mt3_contract.py -q`
-Expected: resolver сохраняет Python 3.11, NumPy `<2`, Basic Pitch и CPU-only torch stack; contract test PASS. Отдельно `python -c "import basic_pitch.inference; from mt3_infer.adapters.mr_mt3 import MRMT3Adapter"` завершается с exit 0. Любой dependency conflict требует остановки gate и пересмотра плана на separate locked venv.
+Expected: resolver сохраняет Python 3.11, NumPy `<2`, Basic Pitch и CPU-only torch stack; contract test PASS. В одном заново созданном из этого lock Linux environment (без composed `sys.path` или монтирования второго site-packages) `python -c "import basic_pitch.inference; from mt3_infer.adapters.mr_mt3 import MRMT3Adapter"` завершается с exit 0, а unchanged CPU gate повторно проходит все assertions. Любой dependency conflict требует остановки gate и пересмотра плана на separate locked venv.
 
 - [ ] **Step 4: Записать фактические лицензии и provenance**
 
