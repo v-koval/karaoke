@@ -43,11 +43,13 @@ type Config struct {
 	// default directory is served only if it has been built.
 	WebDist         string
 	WebDistRequired bool
-	// WhisperModel and DemucsModel are copied into every new ingest job's
-	// parameters (ASR_WHISPER_MODEL, default small; DEMUCS_MODEL, default
-	// htdemucs). Existing jobs keep the values they were created with.
-	WhisperModel string
-	DemucsModel  string
+	// WhisperModel, DemucsModel and ScoreTranscriber are copied into every new
+	// ingest job's parameters (ASR_WHISPER_MODEL, default small; DEMUCS_MODEL,
+	// default htdemucs; SCORE_TRANSCRIBER, default basic_pitch). Existing jobs
+	// keep the values they were created with.
+	WhisperModel     string
+	DemucsModel      string
+	ScoreTranscriber string
 	// SecureCookies forces Secure session/CSRF cookies (SECURE_COOKIES=true)
 	// when TLS terminates at a proxy in front of the API.
 	SecureCookies bool
@@ -177,6 +179,10 @@ func Load() (Config, error) {
 	c.DemucsModel = withDefault("DEMUCS_MODEL", "htdemucs")
 	if !demucsModelRe.MatchString(c.DemucsModel) {
 		return Config{}, fmt.Errorf("DEMUCS_MODEL must be a short lowercase model name such as htdemucs")
+	}
+	c.ScoreTranscriber = withDefault("SCORE_TRANSCRIBER", "basic_pitch")
+	if c.ScoreTranscriber != "basic_pitch" && c.ScoreTranscriber != "mr_mt3" {
+		return Config{}, fmt.Errorf("SCORE_TRANSCRIBER must be basic_pitch or mr_mt3")
 	}
 	switch os.Getenv("SECURE_COOKIES") {
 	case "", "false":

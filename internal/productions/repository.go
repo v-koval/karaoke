@@ -192,7 +192,10 @@ ORDER BY created_at DESC, id DESC LIMIT 1`, productionID, inputHash))
 // them. language is the production's operator-set language (ru/en), used by
 // the worker as the speech-recognition language instead of auto-detection.
 func ingestParameters(a attachment, language string) map[string]string {
-	return map[string]string{"whisper_model": a.WhisperModel, "demucs_model": a.DemucsModel, "language": language}
+	return map[string]string{
+		"whisper_model": a.WhisperModel, "demucs_model": a.DemucsModel,
+		"score_transcriber": a.ScoreTranscriber, "language": language,
+	}
 }
 
 var (
@@ -237,9 +240,10 @@ type attachment struct {
 	SHA256      string
 	Size        int64
 	RequestedBy string
-	// WhisperModel/DemucsModel are the configured pipeline model defaults.
-	WhisperModel string
-	DemucsModel  string
+	// WhisperModel/DemucsModel/ScoreTranscriber are the configured pipeline defaults.
+	WhisperModel     string
+	DemucsModel      string
+	ScoreTranscriber string
 	// Copy writes the verified bytes to FinalKey (conditional on the verified
 	// ETag). It runs inside the transaction, after the ticket is consumed and
 	// any stale deletion task for FinalKey is removed under its row lock.

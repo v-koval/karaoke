@@ -111,7 +111,7 @@ func run() error {
 		return err
 	}
 	productionSvc := productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes,
-		WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel})
+		WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel, ScoreTranscriber: cfg.ScoreTranscriber})
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{

@@ -27,6 +27,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("WEB_DIST", "")
 	t.Setenv("ASR_WHISPER_MODEL", "")
 	t.Setenv("DEMUCS_MODEL", "")
+	t.Setenv("SCORE_TRANSCRIBER", "")
 	t.Setenv("SECURE_COOKIES", "")
 	t.Setenv("DELETION_JANITOR_INTERVAL", "")
 	for _, k := range []string{"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME", "DB_SSLMODE"} {
@@ -139,6 +140,27 @@ func TestLoadPipelineModelDefaultsAndOverrides(t *testing.T) {
 		t.Setenv("DEMUCS_MODEL", bad)
 		if _, err := Load(); err == nil {
 			t.Fatalf("DEMUCS_MODEL %q accepted", bad)
+		}
+	}
+}
+
+func TestLoadScoreTranscriber(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ScoreTranscriber != "basic_pitch" {
+		t.Fatalf("score transcriber default %q", cfg.ScoreTranscriber)
+	}
+	t.Setenv("SCORE_TRANSCRIBER", "mr_mt3")
+	if cfg, err = Load(); err != nil || cfg.ScoreTranscriber != "mr_mt3" {
+		t.Fatalf("score transcriber override %q %v", cfg.ScoreTranscriber, err)
+	}
+	for _, bad := range []string{"MT3", "auto", "../mr_mt3"} {
+		t.Setenv("SCORE_TRANSCRIBER", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("SCORE_TRANSCRIBER %q accepted", bad)
 		}
 	}
 }

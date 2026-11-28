@@ -99,6 +99,7 @@ services:
       # Copied into the parameters of every new pipeline (visible on its jobs).
       ASR_WHISPER_MODEL: ${KARAOKE_ASR_WHISPER_MODEL:-small}
       DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
+      SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
       # true when TLS ends at a reverse proxy: session and CSRF cookies are then
       # always Secure (the API never trusts X-Forwarded-Proto).
       SECURE_COOKIES: ${KARAOKE_SECURE_COOKIES:-false}
@@ -136,6 +137,10 @@ services:
       MAX_SOURCE_BYTES: ${KARAOKE_MAX_SOURCE_BYTES:-1073741824}
       MAX_DURATION_MS: ${KARAOKE_MAX_DURATION_MS:-1200000}
       KARAOKE_WHISPER_CPU_THREADS: ${KARAOKE_WHISPER_CPU_THREADS:-4}
+      SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
+      KARAOKE_MR_MT3_TIMEOUT_S: ${KARAOKE_MR_MT3_TIMEOUT_S:-7200}
+      KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S: ${KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S:-300}
+      KARAOKE_MR_MT3_CACHE_DIR: /models/mr-mt3
     healthcheck:
       # The worker has no listener: healthy means it can reach the API.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://api:8080/healthz', timeout=5)"]

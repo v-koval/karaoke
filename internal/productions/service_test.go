@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -337,12 +338,20 @@ func TestCompleteUploadUsesProductionLanguageAsJobParameter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Job.Parameters["language"] != "ru" || res.Job.Parameters["whisper_model"] != "small" || res.Job.Parameters["demucs_model"] != "htdemucs" {
+	if res.Job.Parameters["language"] != "ru" || res.Job.Parameters["whisper_model"] != "small" ||
+		res.Job.Parameters["demucs_model"] != "htdemucs" || res.Job.Parameters["score_transcriber"] != "basic_pitch" {
 		t.Fatalf("params %v", res.Job.Parameters)
 	}
 	var stored map[string]string
 	if err := e.pool.QueryRow(ctx, `SELECT parameters FROM jobs WHERE id = $1::uuid`, res.Job.ID).Scan(&stored); err != nil || stored["language"] != "ru" {
 		t.Fatalf("stored parameters %v %v", stored, err)
+	}
+}
+
+func TestNewServiceDefaultsScoreTranscriber(t *testing.T) {
+	svc := NewService(nil, nil, Options{})
+	if svc.opts.ScoreTranscriber != "basic_pitch" {
+		t.Fatalf("score transcriber default %q", svc.opts.ScoreTranscriber)
 	}
 }
 
@@ -352,7 +361,7 @@ func TestCompleteUploadUsesProductionLanguageAsJobParameter(t *testing.T) {
 func TestCompleteUploadUsesConfiguredModelDefaults(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()
-	svc := NewService(e.repo, e.store, Options{MaxSourceBytes: 10 << 20, WhisperModel: "tiny", DemucsModel: "htdemucs_ft"})
+	svc := NewService(e.repo, e.store, Options{MaxSourceBytes: 10 << 20, WhisperModel: "tiny", DemucsModel: "htdemucs_ft", ScoreTranscriber: "mr_mt3"})
 	ed := e.user(t, "editor")
 	p := e.production(t, ed)
 	tk := e.upload(t, ed, p, bytes.Repeat([]byte{0x49, 0x44, 0x33, 0x06}, 300_000))
@@ -360,12 +369,16 @@ func TestCompleteUploadUsesConfiguredModelDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	want := map[string]string{
+		"whisper_model": "tiny", "demucs_model": "htdemucs_ft",
+		"score_transcriber": "mr_mt3", "language": "en",
+	}
 	if res.Job.Parameters["whisper_model"] != "tiny" || res.Job.Parameters["demucs_model"] != "htdemucs_ft" ||
-		res.Job.Parameters["language"] != "en" || len(res.Job.Parameters) != 3 {
+		res.Job.Parameters["score_transcriber"] != "mr_mt3" || res.Job.Parameters["language"] != "en" || len(res.Job.Parameters) != 4 {
 		t.Fatalf("params %v", res.Job.Parameters)
 	}
 	var stored map[string]string
-	if err := e.pool.QueryRow(ctx, `SELECT parameters FROM jobs WHERE id = $1::uuid`, res.Job.ID).Scan(&stored); err != nil || stored["whisper_model"] != "tiny" {
+	if err := e.pool.QueryRow(ctx, `SELECT parameters FROM jobs WHERE id = $1::uuid`, res.Job.ID).Scan(&stored); err != nil || !reflect.DeepEqual(stored, want) {
 		t.Fatalf("stored parameters %v %v", stored, err)
 	}
 }
@@ -389,7 +402,7 @@ func TestCompleteUploadCreatesIngestJobOnce(t *testing.T) {
 		t.Fatalf("job %+v", res)
 	}
 	if res.Job.Parameters["whisper_model"] != "small" || res.Job.Parameters["demucs_model"] != "htdemucs" ||
-		res.Job.Parameters["language"] != "en" || len(res.Job.Parameters) != 3 {
+		res.Job.Parameters["score_transcriber"] != "basic_pitch" || res.Job.Parameters["language"] != "en" || len(res.Job.Parameters) != 4 {
 		t.Fatalf("params %v", res.Job.Parameters)
 	}
 	finalKey := "sources/" + p.ID + "/" + hash
