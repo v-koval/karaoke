@@ -52,46 +52,84 @@ def _sha256(path):
     return digest.hexdigest()
 
 
+def _check_download(cancel_event, deadline):
+    if cancel_event is not None and cancel_event.is_set():
+        raise StageError("process_cancelled", "MR-MT3 checkpoint download was cancelled", True)
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise StageError("process_timeout", "MR-MT3 checkpoint download exceeded its time limit", True)
+    return remaining
+
+
+def _discard_partial(partial):
+    try:
+        partial.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def ensure_checkpoint(cache_dir, *, timeout=300.0, cancel_event=None):
     path = checkpoint_path(cache_dir)
-    if path.exists() or path.is_symlink():
+    try:
+        present = path.exists() or path.is_symlink()
+    except OSError:
+        raise StageError("model_unavailable", "The MR-MT3 model cache could not be accessed", False) from None
+    if present:
         try:
-            valid = path.is_file() and not path.is_symlink() and _sha256(path) == CHECKPOINT_SHA256
+            regular = path.is_file() and not path.is_symlink()
         except OSError:
-            valid = False
-        if valid:
-            return path
+            raise StageError("model_unavailable", "The MR-MT3 model cache could not be accessed", False) from None
+        if regular:
+            try:
+                if _sha256(path) == CHECKPOINT_SHA256:
+                    return path
+            except OSError:
+                raise StageError("model_unavailable", "The MR-MT3 model cache could not be read", False) from None
         try:
             path.unlink()
         except OSError:
-            pass
+            raise StageError("model_unavailable", "The corrupt MR-MT3 checkpoint could not be removed", False) from None
         raise StageError("model_integrity", "The cached MR-MT3 checkpoint failed SHA-256 verification", False)
-    if cancel_event is not None and cancel_event.is_set():
-        raise StageError("process_cancelled", "MR-MT3 checkpoint download was cancelled", True)
+
+    deadline = time.monotonic() + timeout
+    _check_download(cancel_event, deadline)
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError:
         raise StageError("model_unavailable", "The MR-MT3 model cache is not writable", False) from None
     partial = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    partial.unlink(missing_ok=True)
-    deadline = time.monotonic() + timeout
     try:
-        with httpx.stream("GET", CHECKPOINT_URL, follow_redirects=True, timeout=30.0) as response:
+        partial.unlink(missing_ok=True)
+    except OSError:
+        raise StageError("model_unavailable", "The stale MR-MT3 partial checkpoint could not be removed", False) from None
+
+    try:
+        remaining = _check_download(cancel_event, deadline)
+        with httpx.stream("GET", CHECKPOINT_URL, follow_redirects=True,
+                          timeout=min(30.0, remaining)) as response:
             response.raise_for_status()
             with partial.open("xb") as handle:
                 for chunk in response.iter_bytes(1 << 20):
-                    if cancel_event is not None and cancel_event.is_set():
-                        raise StageError("process_cancelled", "MR-MT3 checkpoint download was cancelled", True)
-                    if time.monotonic() >= deadline:
-                        raise StageError("process_timeout", "MR-MT3 checkpoint download exceeded its time limit", True)
+                    _check_download(cancel_event, deadline)
                     handle.write(chunk)
-        if _sha256(partial) != CHECKPOINT_SHA256:
+        _check_download(cancel_event, deadline)
+        digest = _sha256(partial)
+        _check_download(cancel_event, deadline)
+        if digest != CHECKPOINT_SHA256:
             raise StageError("model_integrity", "The downloaded MR-MT3 checkpoint failed SHA-256 verification", False)
+        _check_download(cancel_event, deadline)
         os.replace(partial, path)
         return path
-    except StageError:
-        partial.unlink(missing_ok=True)
-        raise
-    except (httpx.HTTPError, OSError):
-        partial.unlink(missing_ok=True)
+    except httpx.HTTPStatusError as error:
+        _check_download(cancel_event, deadline)
+        status = error.response.status_code
+        if 400 <= status < 500 and status not in (408, 429):
+            raise StageError("model_unavailable", "The pinned MR-MT3 checkpoint is not available", False) from None
         raise StageError("model_download_failed", "The pinned MR-MT3 checkpoint could not be downloaded", True) from None
+    except httpx.HTTPError:
+        _check_download(cancel_event, deadline)
+        raise StageError("model_download_failed", "The pinned MR-MT3 checkpoint could not be downloaded", True) from None
+    except OSError:
+        raise StageError("model_unavailable", "The MR-MT3 model cache could not be written", False) from None
+    finally:
+        _discard_partial(partial)
