@@ -240,6 +240,45 @@ def test_default_gate_skips_families_absent_from_baseline_references():
     assert result["reasons"] == ["micro_onset_f1_gain_below_5_points"]
 
 
+def test_default_gate_treats_new_positive_family_f1_as_coverage_improvement():
+    baseline = report(50, 25, 25)
+    candidate = report(70, 20, 10)
+    baseline["families"]["Bass"]["onset"] = evaluation.metrics(0, 0, 1)
+    candidate["families"]["Bass"]["onset"] = evaluation.metrics(1, 0, 0)
+
+    result = evaluation.automatic_default_gate([baseline], [candidate])
+
+    assert result["micro_f1_delta_points"] > 5
+    assert result["family_f1_delta_points"]["Bass"] is None
+    assert result["reasons"] == []
+    assert result["metrics_pass"] is True
+
+
+@pytest.mark.parametrize(
+    ("baseline_family", "candidate_family"),
+    [
+        (evaluation.metrics(0, 0, 1), evaluation.metrics(0, 0, 1)),
+        (evaluation.metrics(0, 0, 1), evaluation.metrics(0, 1, 1)),
+        (evaluation.metrics(1, 1, 0), evaluation.metrics(0, 0, 1)),
+    ],
+    ids=["newly-covered-family-still-missing", "newly-covered-family-zero-f1", "defined-old-new-missing"],
+)
+def test_default_gate_family_fails_closed_without_positive_candidate_f1(
+    baseline_family, candidate_family
+):
+    baseline = report(50, 25, 25)
+    candidate = report(70, 20, 10)
+    baseline["families"]["Bass"]["onset"] = baseline_family
+    candidate["families"]["Bass"]["onset"] = candidate_family
+
+    result = evaluation.automatic_default_gate([baseline], [candidate])
+
+    assert result["micro_f1_delta_points"] > 5
+    assert result["family_f1_delta_points"]["Bass"] is None
+    assert result["reasons"] == ["bass_onset_f1_loss_above_2_points"]
+    assert result["metrics_pass"] is False
+
+
 def test_aggregate_empty_reports_has_zero_sums_and_undefined_macro_metrics():
     result = evaluation.aggregate_reports([])
 

@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import shutil
+import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,9 +28,25 @@ from karaoke_worker.score import builder, evaluation, evaluation_fixtures, model
 MODEL_NAMES = ("basic_pitch", "mr_mt3")
 
 
+def _is_link_or_reparse_point(path: Path) -> bool:
+    """Inspect one existing path component without following its target."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_point = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    return bool(attributes & reparse_point)
+
+
 def output_root(root: Path, requested: Path | None) -> Path:
     """Create one new evidence directory inside the ignored evaluation root."""
-    allowed = (Path(root) / ".data" / "score-evaluation").resolve()
+    allowed_path = Path(root) / ".data" / "score-evaluation"
+    if any(_is_link_or_reparse_point(path) for path in (allowed_path.parent, allowed_path)):
+        raise ValueError("evaluation output must stay inside .data/score-evaluation")
+    allowed = allowed_path.resolve()
     if requested is None:
         timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         target = allowed / timestamp
@@ -62,6 +79,7 @@ def transcribe_baseline(working, stems, duration_ms, out_dir, seed, settings):
     started = time.monotonic()
     out_dir = Path(out_dir)
     tempo_bpm, warnings = rhythm.estimate_tempo(working)
+    shared_warnings = list(warnings)
     stem_notes: dict[str, list[dict]] = {}
     for name in ("bass", "other", "vocals"):
         notes, stem_warnings = basic_pitch.transcribe_notes(
@@ -72,10 +90,13 @@ def transcribe_baseline(working, stems, duration_ms, out_dir, seed, settings):
             cancel_event=None,
         )
         stem_notes[name] = notes
-        warnings.extend(
+        prefixed_warnings = [
             {"code": warning["code"], "message": f"{name} stem: {warning['message']}"}
             for warning in stem_warnings
-        )
+        ]
+        warnings.extend(prefixed_warnings)
+        if name == "vocals":
+            shared_warnings.extend(prefixed_warnings)
     stem_notes["drums"] = rhythm.drum_notes(stems["drums"], duration_ms=duration_ms)
     score, score_warnings = builder.build_score(
         seed=seed,
@@ -92,6 +113,7 @@ def transcribe_baseline(working, stems, duration_ms, out_dir, seed, settings):
         "peak_rss_bytes": None,
         "vocal_notes": stem_notes["vocals"],
         "tempo_bpm": tempo_bpm,
+        "shared_warnings": shared_warnings,
     }
     return score, paths, metadata
 
@@ -174,6 +196,7 @@ def run_case(
     if baseline is not None:
         vocal_notes = baseline[2]["vocal_notes"]
         tempo_bpm = baseline[2]["tempo_bpm"]
+        shared_warnings = list(baseline[2]["shared_warnings"])
     else:
         tempo_bpm, tempo_warnings = rhythm.estimate_tempo(working)
         vocal_notes, vocal_warnings = basic_pitch.transcribe_notes(
@@ -193,6 +216,7 @@ def run_case(
         result = dict(metadata)
         result.pop("vocal_notes")
         result.pop("tempo_bpm")
+        result.pop("shared_warnings")
         if reference is not None:
             result["evaluation"] = evaluation.evaluate_scores(reference, score)
         case["models"]["basic_pitch"] = result

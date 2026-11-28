@@ -245,7 +245,10 @@ def automatic_default_gate(
         new = candidate["families"][family]["onset"]["f1"]
         change = None if old is None or new is None else 100 * (new - old)
         family_deltas[family] = change
-        if change is None or (change < -2 and not isclose(change, -2, rel_tol=0.0, abs_tol=1e-12)):
+        improved_coverage = old is None and new is not None and new > 0
+        if not improved_coverage and (
+            change is None or (change < -2 and not isclose(change, -2, rel_tol=0.0, abs_tol=1e-12))
+        ):
             reasons.append(f"{family.lower()}_onset_f1_loss_above_2_points")
     return {
         "metrics_pass": not reasons,

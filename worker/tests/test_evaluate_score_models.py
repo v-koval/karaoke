@@ -77,6 +77,31 @@ def test_output_root_rejects_paths_outside_ignored_directory(runner, tmp_path, k
         runner.output_root(tmp_path, requested)
 
 
+@pytest.mark.parametrize("component", ["data", "evaluation"])
+@pytest.mark.parametrize("broken", [False, True], ids=["target-exists", "broken-link"])
+def test_output_root_rejects_symlinked_allowed_components(
+    runner, tmp_path, component, broken
+):
+    root = tmp_path / "root"
+    root.mkdir()
+    external = tmp_path / "external"
+    external.mkdir()
+    link = root / ".data"
+    if component == "evaluation":
+        link.mkdir()
+        link = link / "score-evaluation"
+    target = external / "missing" if broken else external
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"directory symlinks are unavailable: {error}")
+
+    with pytest.raises(ValueError, match="inside .data/score-evaluation"):
+        runner.output_root(root, None)
+
+    assert list(external.iterdir()) == []
+
+
 def test_output_root_never_overwrites_existing_evidence(runner, tmp_path):
     requested = tmp_path / ".data" / "score-evaluation" / "existing"
     requested.mkdir(parents=True)
@@ -241,6 +266,10 @@ def test_transcribe_baseline_uses_production_adapters_and_returns_shared_inputs(
     assert [warning["message"] for warning in metadata["warnings"][1:4]] == [
         "bass stem: note warning", "other stem: note warning", "vocals stem: note warning"
     ]
+    assert metadata["shared_warnings"] == [
+        {"code": "tempo", "message": "tempo warning"},
+        {"code": "notes", "message": "vocals stem: note warning"},
+    ]
 
 
 def test_transcribe_candidate_uses_production_adapters_and_copies_raw_midi(
@@ -325,6 +354,10 @@ def install_run_case_fakes(runner, monkeypatch, tmp_path, *, baseline_available=
             "peak_rss_bytes": None,
             "vocal_notes": [{"pitch": 60, "start_ms": 0, "duration_ms": 100, "velocity": 80}],
             "tempo_bpm": 123.0,
+            "shared_warnings": [
+                {"code": "tempo", "message": "shared tempo"},
+                {"code": "vocal", "message": "vocals stem: shared vocal"},
+            ],
         }
 
     def candidate(*args, **kwargs):
@@ -380,6 +413,7 @@ def test_run_case_shares_separation_tempo_and_vocals_and_strips_internal_paths(
     candidate_result = case["models"]["mr_mt3"]
     assert "vocal_notes" not in baseline_result
     assert "tempo_bpm" not in baseline_result
+    assert "shared_warnings" not in baseline_result
     assert "raw_midi" not in candidate_result
     assert "evaluation" in baseline_result and "evaluation" in candidate_result
     assert_no_paths(case)
@@ -432,6 +466,76 @@ def test_candidate_only_computes_shared_tempo_and_vocals_without_baseline_fallba
     assert "raw_midi" not in result
     assert set(case["models"]) == {"mr_mt3"}
     assert_no_paths(case)
+
+
+def test_run_case_candidate_warnings_match_with_and_without_baseline(
+    runner, tmp_path, monkeypatch
+):
+    working = tmp_path / "working.wav"
+    stems = {
+        name: tmp_path / f"{name}.wav" for name in ("vocals", "drums", "bass", "other")
+    }
+    tempo_warning = {"code": "tempo", "message": "tempo fallback"}
+    vocal_warning = {"code": "vocal", "message": "vocals stem: vocal clamped"}
+    bass_warning = {"code": "bass", "message": "bass stem: private to baseline"}
+    other_warning = {"code": "other", "message": "other stem: private to baseline"}
+    baseline_warning = {"code": "baseline", "message": "baseline builder"}
+    candidate_warning = {"code": "candidate", "message": "candidate builder"}
+    vocal_notes = [{"pitch": 60, "start_ms": 0, "duration_ms": 100, "velocity": 80}]
+    monkeypatch.setattr(runner.demucs, "separate", lambda *args, **kwargs: stems)
+    monkeypatch.setattr(
+        runner.rhythm, "estimate_tempo", lambda path: (120.0, [tempo_warning])
+    )
+    monkeypatch.setattr(
+        runner.basic_pitch,
+        "transcribe_notes",
+        lambda *args, **kwargs: (
+            vocal_notes, [{"code": "vocal", "message": "vocal clamped"}]
+        ),
+    )
+
+    def baseline(**kwargs):
+        return {"tracks": []}, {}, {
+            "warnings": [
+                tempo_warning, bass_warning, other_warning, vocal_warning, baseline_warning
+            ],
+            "shared_warnings": [tempo_warning, vocal_warning],
+            "wall_ms": 10,
+            "peak_rss_bytes": None,
+            "vocal_notes": vocal_notes,
+            "tempo_bpm": 120.0,
+        }
+
+    def candidate(**kwargs):
+        return {"tracks": []}, {}, {
+            "warnings": [candidate_warning],
+            "wall_ms": 20,
+            "peak_rss_bytes": 100,
+            "provenance": {"model_id": "mr_mt3"},
+            "raw_midi": tmp_path / "raw.mid",
+        }
+
+    monkeypatch.setattr(runner, "transcribe_baseline", baseline)
+    monkeypatch.setattr(runner, "transcribe_candidate", candidate)
+
+    both = runner.run_case(
+        "both", working, 1000, tmp_path / "both", "seed", settings(),
+        ["basic_pitch", "mr_mt3"],
+    )
+    candidate_only = runner.run_case(
+        "candidate", working, 1000, tmp_path / "candidate", "seed", settings(), ["mr_mt3"]
+    )
+
+    expected_candidate_warnings = [tempo_warning, vocal_warning, candidate_warning]
+    assert both["models"]["mr_mt3"]["warnings"] == expected_candidate_warnings
+    assert candidate_only["models"]["mr_mt3"]["warnings"] == expected_candidate_warnings
+    assert both["models"]["mr_mt3"]["warnings"] == candidate_only["models"]["mr_mt3"]["warnings"]
+    assert both["models"]["basic_pitch"]["warnings"] == [
+        tempo_warning, bass_warning, other_warning, vocal_warning, baseline_warning
+    ]
+    assert "shared_warnings" not in both["models"]["basic_pitch"]
+    assert bass_warning not in both["models"]["mr_mt3"]["warnings"]
+    assert other_warning not in both["models"]["mr_mt3"]["warnings"]
 
 
 def test_cli_user_songs_are_anonymized_and_gate_requires_both_models(
