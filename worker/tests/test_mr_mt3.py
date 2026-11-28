@@ -1,5 +1,7 @@
 import hashlib
+import json
 import os
+import subprocess
 import threading
 from pathlib import Path
 
@@ -8,6 +10,11 @@ import pytest
 
 from karaoke_worker.adapters import mr_mt3
 from karaoke_worker.adapters.base import StageError
+
+
+@pytest.fixture(autouse=True)
+def candidate_installed(monkeypatch):
+    monkeypatch.setattr(mr_mt3, "version", lambda: "0.2.0")
 
 
 def test_existing_checkpoint_is_rehashed_and_reused(tmp_path, monkeypatch):
@@ -302,3 +309,144 @@ def test_downloaded_digest_mismatch_removes_partial(tmp_path, monkeypatch):
     path = mr_mt3.checkpoint_path(tmp_path)
     assert not path.exists()
     assert list(path.parent.glob("*.tmp")) == []
+
+
+def test_inference_command_is_bounded_cpu_and_has_no_shell(tmp_path, monkeypatch):
+    checkpoint = tmp_path / "cache" / mr_mt3.CHECKPOINT_SHA256 / "mt3.pth"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"weights")
+    monkeypatch.setattr(mr_mt3, "_sha256", lambda path: mr_mt3.CHECKPOINT_SHA256)
+    cancelled = threading.Event()
+    calls = []
+
+    def run(command, timeout, cancel_event, **kwargs):
+        calls.append((command, timeout, cancel_event, kwargs))
+        Path(command[4]).write_bytes(b"MThd")
+        Path(command[6]).write_text(json.dumps({"invalid_events": 1, "dropped_events": 2,
+                                                "peak_rss_bytes": 1234}), encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(mr_mt3, "run_bounded", run)
+    clock = iter([100.0, 100.125])
+    monkeypatch.setattr(mr_mt3.time, "monotonic", lambda: next(clock))
+    result = mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache",
+                               timeout=77, cancel_event=cancelled)
+    command, timeout, cancel_event, kwargs = calls[0]
+    assert command[:3] == [mr_mt3.sys.executable, "-m", "karaoke_worker.adapters.mr_mt3_inference"]
+    assert command[3:] == [str((tmp_path / "working.wav").resolve()),
+                           str((tmp_path / "out" / "mr_mt3.mid").resolve()),
+                           str(checkpoint.resolve()),
+                           str((tmp_path / "out" / "inference.json").resolve())]
+    assert timeout == 77 and cancel_event is cancelled
+    assert kwargs["failure_code"] == "transcription_failed"
+    assert kwargs["env"]["CUDA_VISIBLE_DEVICES"] == "-1"
+    assert kwargs["env"]["TF_CPP_MIN_LOG_LEVEL"] == "2"
+    assert result.midi == (tmp_path / "out" / "mr_mt3.mid").resolve()
+    assert result.metadata["invalid_events"] == 1
+    assert result.metadata["dropped_events"] == 2
+    assert result.metadata["peak_rss_bytes"] == 1234
+    assert result.metadata["checkpoint_sha256"] == mr_mt3.CHECKPOINT_SHA256
+    assert result.metadata["elapsed_ms"] == 125
+
+
+def test_missing_candidate_package_is_nonretryable(tmp_path, monkeypatch):
+    monkeypatch.setattr(mr_mt3, "version", lambda: None)
+
+    def unexpected_checkpoint(*args, **kwargs):
+        raise AssertionError("checkpoint access must not occur without the candidate package")
+
+    monkeypatch.setattr(mr_mt3, "ensure_checkpoint", unexpected_checkpoint)
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("model_unavailable", False)
+
+
+def test_nonempty_output_directory_is_rejected_before_inference(tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "existing").write_text("keep", encoding="utf-8")
+
+    def unexpected_checkpoint(*args, **kwargs):
+        raise AssertionError("checkpoint access must not occur with a nonempty output directory")
+
+    monkeypatch.setattr(mr_mt3, "ensure_checkpoint", unexpected_checkpoint)
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", out, tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert (out / "existing").read_text(encoding="utf-8") == "keep"
+
+
+def _stub_successful_inference(monkeypatch, raw_metadata=None, midi=b"MThd"):
+    monkeypatch.setattr(mr_mt3, "ensure_checkpoint", lambda *args, **kwargs: Path("weights"))
+
+    def run(command, timeout, cancel_event, **kwargs):
+        if midi is not None:
+            Path(command[4]).write_bytes(midi)
+        if raw_metadata is not None:
+            text = raw_metadata if isinstance(raw_metadata, str) else json.dumps(raw_metadata)
+            Path(command[6]).write_text(text, encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(mr_mt3, "run_bounded", run)
+
+
+def test_missing_output_is_not_accepted(tmp_path, monkeypatch):
+    _stub_successful_inference(monkeypatch)
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+
+
+def test_empty_output_is_not_accepted(tmp_path, monkeypatch):
+    _stub_successful_inference(monkeypatch, {"invalid_events": 0, "dropped_events": 0,
+                                             "peak_rss_bytes": None}, midi=b"")
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+
+
+def test_symlink_output_is_not_accepted(tmp_path, monkeypatch):
+    _stub_successful_inference(monkeypatch, {"invalid_events": 0, "dropped_events": 0,
+                                             "peak_rss_bytes": None})
+    output = (tmp_path / "out" / "mr_mt3.mid").resolve()
+    original_is_symlink = Path.is_symlink
+
+    def is_symlink(path):
+        if path == output:
+            return True
+        return original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink)
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+
+
+@pytest.mark.parametrize("raw_metadata", [
+    "{",
+    "null",
+    [],
+    {"invalid_events": 0, "dropped_events": 0},
+    {"invalid_events": 0, "dropped_events": 0, "peak_rss_bytes": None, "extra": 1},
+    {"invalid_events": True, "dropped_events": 0, "peak_rss_bytes": None},
+    {"invalid_events": 0, "dropped_events": -1, "peak_rss_bytes": None},
+    {"invalid_events": 0, "dropped_events": 0, "peak_rss_bytes": True},
+    {"invalid_events": 0, "dropped_events": 0, "peak_rss_bytes": -1},
+])
+def test_invalid_inference_metadata_is_not_accepted(tmp_path, monkeypatch, raw_metadata):
+    _stub_successful_inference(monkeypatch, raw_metadata)
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+
+
+def test_process_failure_does_not_fallback_to_basic_pitch(tmp_path, monkeypatch):
+    monkeypatch.setattr(mr_mt3, "ensure_checkpoint", lambda *args, **kwargs: tmp_path / "weights")
+
+    def fail(*args, **kwargs):
+        raise StageError("transcription_failed", "MR-MT3 failed", False)
+
+    monkeypatch.setattr(mr_mt3, "run_bounded", fail)
+    with pytest.raises(StageError) as error:
+        mr_mt3.transcribe(tmp_path / "working.wav", tmp_path / "out", tmp_path / "cache")
+    assert (error.value.code, error.value.retryable) == ("transcription_failed", False)

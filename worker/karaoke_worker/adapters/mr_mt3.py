@@ -40,6 +40,52 @@ def provenance():
             "num_beams": 1, "max_length": 1024, "model_draft": MODEL_DRAFT_VERSION}
 
 
+@dataclass(frozen=True)
+class TranscriptionResult:
+    midi: Path
+    metadata: dict[str, Any]
+
+
+def transcribe(working, out_dir, cache_dir, *, timeout=7200.0, download_timeout=300.0, cancel_event=None):
+    working = Path(working).resolve()
+    if version() is None:
+        raise StageError("model_unavailable", "The pinned mt3-infer package is not installed", False)
+    out_dir = Path(out_dir).resolve()
+    try:
+        if out_dir.exists() and (not out_dir.is_dir() or any(out_dir.iterdir())):
+            raise StageError("invalid_input", "MR-MT3 output directory must be empty", False)
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        raise StageError("invalid_input", "MR-MT3 output directory could not be prepared", False) from None
+    checkpoint = ensure_checkpoint(cache_dir, timeout=download_timeout, cancel_event=cancel_event)
+    output, metadata_path = out_dir / "mr_mt3.mid", out_dir / "inference.json"
+    command = [sys.executable, "-m", "karaoke_worker.adapters.mr_mt3_inference", str(working),
+               str(output), str(checkpoint.resolve()), str(metadata_path)]
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", TF_CPP_MIN_LOG_LEVEL="2")
+    started = time.monotonic()
+    run_bounded(command, timeout, cancel_event, env=env, failure_code="transcription_failed")
+    try:
+        valid_midi = output.is_file() and not output.is_symlink() and output.stat().st_size > 0
+    except OSError:
+        valid_midi = False
+    if not valid_midi:
+        raise StageError("invalid_output", "MR-MT3 did not produce a regular MIDI file", False)
+    try:
+        raw = json.loads(metadata_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        raise StageError("invalid_output", "MR-MT3 did not produce valid inference metadata", False) from None
+    if (not isinstance(raw, dict)
+            or set(raw) != {"invalid_events", "dropped_events", "peak_rss_bytes"}
+            or any(not isinstance(raw[k], int) or isinstance(raw[k], bool) or raw[k] < 0
+                   for k in ("invalid_events", "dropped_events"))
+            or (raw["peak_rss_bytes"] is not None and
+                (not isinstance(raw["peak_rss_bytes"], int)
+                 or isinstance(raw["peak_rss_bytes"], bool) or raw["peak_rss_bytes"] < 0))):
+        raise StageError("invalid_output", "MR-MT3 inference metadata has invalid counters", False)
+    metadata = {**provenance(), **raw, "elapsed_ms": round((time.monotonic() - started) * 1000)}
+    return TranscriptionResult(output, metadata)
+
+
 def checkpoint_path(cache_dir):
     return Path(cache_dir) / CHECKPOINT_SHA256 / "mt3.pth"
 
