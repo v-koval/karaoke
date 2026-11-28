@@ -7,6 +7,19 @@ def n(identifier, pitch, start, duration=100, family="Bass"):
     return evaluation.EvalNote(identifier, pitch, start, duration, family)
 
 
+def report(tp, fp, fn):
+    def scope(has_counts):
+        return {
+            mode: evaluation.metrics(tp, fp, fn) if has_counts else evaluation.metrics(0, 0, 0)
+            for mode in ("onset", "onset_offset")
+        }
+
+    return {
+        "global": scope(True),
+        "families": {family: scope(family == "Bass") for family in evaluation.FAMILIES},
+    }
+
+
 def test_onset_50ms_boundary_is_inclusive_and_one_to_one():
     reference = [n("r1", 40, 1000)]
     predicted = [n("p1", 40, 1050), n("p2", 40, 1000)]
@@ -152,3 +165,85 @@ def test_evaluate_scores_reports_global_and_all_family_metrics():
     assert result["families"]["Drums"]["onset"]["fp"] == 1
     assert result["families"]["Drums"]["onset"]["recall"] is None
     assert result["families"]["Guitar"]["onset_offset"]["f1"] is None
+
+
+def test_aggregate_micro_and_macro_ignore_only_undefined_family_recall():
+    result = evaluation.aggregate_reports([report(8, 2, 2), report(6, 4, 4)])
+
+    micro = result["micro"]["global"]["onset"]
+    assert (micro["tp"], micro["fp"], micro["fn"]) == (14, 6, 6)
+    assert result["macro"]["global"]["onset"]["f1"] == pytest.approx((0.8 + 0.6) / 2)
+    assert result["macro"]["families"]["Drums"]["onset"]["f1"] is None
+
+
+def test_default_gate_requires_five_points_and_limits_family_regression():
+    result = evaluation.automatic_default_gate([report(50, 25, 25)], [report(70, 20, 10)])
+
+    assert result["metrics_pass"] is True
+    assert result["micro_f1_delta_points"] > 5
+    assert result["reasons"] == []
+    assert result["manual_ab_confirmed"] is False
+    assert result["licenses_confirmed"] is False
+    assert result["reproducible_linux_build_confirmed"] is False
+    assert result["slow_regressions_confirmed"] is False
+
+
+def test_default_gate_fails_on_small_global_gain_or_family_loss():
+    small_gain = evaluation.automatic_default_gate([report(50, 25, 25)], [report(52, 24, 24)])
+
+    assert small_gain["metrics_pass"] is False
+    assert small_gain["reasons"] == ["micro_onset_f1_gain_below_5_points"]
+
+    candidate = report(70, 20, 10)
+    candidate["families"]["Bass"]["onset"] = evaluation.metrics(30, 20, 50)
+    family_loss = evaluation.automatic_default_gate([report(50, 25, 25)], [candidate])
+
+    assert family_loss["metrics_pass"] is False
+    assert family_loss["reasons"] == ["bass_onset_f1_loss_above_2_points"]
+
+
+def test_candidate_only_family_false_positives_stay_in_report():
+    predicted = score("t", channel=1, program=48, notes=[("n", 60, 0, 100)])
+    predicted["tracks"][0]["notes"][0]["velocity"] = 80
+
+    result = evaluation.evaluate_scores({"tracks": []}, predicted)
+
+    assert result["families"]["Other"]["onset"]["fp"] == 1
+    assert result["families"]["Other"]["onset"]["f1"] is None
+
+
+def test_default_gate_includes_exact_five_point_gain_and_two_point_family_loss():
+    baseline = report(1, 1, 1)
+    candidate = report(11, 9, 9)
+    candidate["families"]["Bass"]["onset"] = evaluation.metrics(12, 13, 13)
+
+    result = evaluation.automatic_default_gate([baseline], [candidate])
+
+    assert result["micro_f1_delta_points"] == pytest.approx(5)
+    assert result["family_f1_delta_points"]["Bass"] == pytest.approx(-2)
+    assert result["metrics_pass"] is True
+
+
+def test_default_gate_skips_families_absent_from_baseline_references():
+    result = evaluation.automatic_default_gate([report(0, 0, 0)], [report(0, 1, 0)])
+
+    assert result["metrics_pass"] is False
+    assert result["micro_f1_delta_points"] is None
+    assert result["family_f1_delta_points"] == {}
+    assert result["reasons"] == ["micro_onset_f1_gain_below_5_points"]
+
+
+def test_aggregate_empty_reports_has_zero_sums_and_undefined_macro_metrics():
+    result = evaluation.aggregate_reports([])
+
+    for mode in ("onset", "onset_offset"):
+        micro = result["micro"]["global"][mode]
+        assert (micro["tp"], micro["fp"], micro["fn"], micro["octave_errors"]) == (0, 0, 0, 0)
+        assert result["macro"]["global"][mode] == {
+            "precision": None,
+            "recall": None,
+            "f1": None,
+        }
+        for family in evaluation.FAMILIES:
+            assert result["micro"]["families"][family][mode]["tp"] == 0
+            assert result["macro"]["families"][family][mode]["f1"] is None

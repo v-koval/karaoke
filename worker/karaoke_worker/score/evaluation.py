@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from math import isclose
 from typing import Any
 
 ONSET_TOLERANCE_MS = 50
@@ -177,3 +178,82 @@ def evaluate_scores(reference: Mapping[str, Any], predicted: Mapping[str, Any]) 
             [note for note in predicted_notes if note.family == family],
         )
     return {"global": evaluate(reference_notes, predicted_notes), "families": families}
+
+
+def _sum_metric(items: Sequence[Mapping[str, Any]]) -> dict[str, int | float | None]:
+    total_tp = sum(item["tp"] for item in items)
+    total_fp = sum(item["fp"] for item in items)
+    total_fn = sum(item["fn"] for item in items)
+    total_octave = sum(item["octave_errors"] for item in items)
+    return metrics(total_tp, total_fp, total_fn, total_octave)
+
+
+def _macro(items: Sequence[Mapping[str, Any]]) -> dict[str, float | None]:
+    result = {}
+    for name in ("precision", "recall", "f1"):
+        values = [item[name] for item in items if item[name] is not None]
+        result[name] = sum(values) / len(values) if values else None
+    return result
+
+
+def _aggregate_scope(items: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for mode in ("onset", "onset_offset"):
+        selected = [item[mode] for item in items]
+        result[mode] = {**_sum_metric(selected), "macro": _macro(selected)}
+    return result
+
+
+def aggregate_reports(reports: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Aggregate micro counts and defined macro metrics at global and family scopes."""
+    global_items = [report["global"] for report in reports]
+    micro = {"global": _aggregate_scope(global_items), "families": {}}
+    macro = {"global": {}, "families": {}}
+    for mode in ("onset", "onset_offset"):
+        macro["global"][mode] = _macro([item[mode] for item in global_items])
+    for family in FAMILIES:
+        family_items = [report["families"][family] for report in reports]
+        micro["families"][family] = _aggregate_scope(family_items)
+        macro["families"][family] = {}
+        for mode in ("onset", "onset_offset"):
+            macro["families"][family][mode] = _macro([item[mode] for item in family_items])
+    return {"micro": micro, "macro": macro}
+
+
+def automatic_default_gate(
+    baseline_reports: Sequence[Mapping[str, Any]],
+    candidate_reports: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Apply only the automatic metric gates; human and environment checks stay unconfirmed."""
+    baseline = aggregate_reports(baseline_reports)["micro"]
+    candidate = aggregate_reports(candidate_reports)["micro"]
+    old = baseline["global"]["onset"]["f1"]
+    new = candidate["global"]["onset"]["f1"]
+    delta = None if old is None or new is None else 100 * (new - old)
+    family_deltas = {}
+    reasons = []
+    if delta is None or (delta < 5 and not isclose(delta, 5, rel_tol=0.0, abs_tol=1e-12)):
+        reasons.append("micro_onset_f1_gain_below_5_points")
+    for family in FAMILIES:
+        reference_count = sum(
+            report["families"][family]["onset"]["tp"] + report["families"][family]["onset"]["fn"]
+            for report in baseline_reports
+        )
+        if reference_count == 0:
+            continue
+        old = baseline["families"][family]["onset"]["f1"]
+        new = candidate["families"][family]["onset"]["f1"]
+        change = None if old is None or new is None else 100 * (new - old)
+        family_deltas[family] = change
+        if change is None or (change < -2 and not isclose(change, -2, rel_tol=0.0, abs_tol=1e-12)):
+            reasons.append(f"{family.lower()}_onset_f1_loss_above_2_points")
+    return {
+        "metrics_pass": not reasons,
+        "micro_f1_delta_points": delta,
+        "family_f1_delta_points": family_deltas,
+        "reasons": reasons,
+        "manual_ab_confirmed": False,
+        "licenses_confirmed": False,
+        "reproducible_linux_build_confirmed": False,
+        "slow_regressions_confirmed": False,
+    }
