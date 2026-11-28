@@ -145,6 +145,13 @@ def test_notes_from_score_skips_muted_tracks_and_preserves_note_identity():
     ]
 
 
+def test_notes_from_score_excludes_muted_vocal_reference():
+    vocal = score("vocal", program=53, muted=True, notes=[("note-1", 60, 0, 100)])
+    vocal["tracks"][0]["name"] = "Vocal melody (reference)"
+
+    assert evaluation.notes_from_score(vocal) == []
+
+
 def test_evaluate_scores_reports_global_and_all_family_metrics():
     reference = score("reference", notes=[("bass", 40, 1000, 100)])
     predicted = score("predicted", notes=[("bass", 40, 1000, 100)])
