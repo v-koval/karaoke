@@ -1,17 +1,20 @@
 import hashlib
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 
 from karaoke_worker import pipeline
+from karaoke_worker.adapters import mr_mt3
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.adapters.ffmpeg import IngestResult
 from karaoke_worker.api_client import ApiClient, ClientConfig, Job, LeaseLost
 from karaoke_worker.contracts import contract_json_dumps
 from karaoke_worker.main import Dispatcher, HandlerResult, JobContext, default_handlers
 from karaoke_worker.pipeline import Settings, artifact_key
+from karaoke_worker.score.model_midi import note_sequence_to_midi_bytes
 
 PROD = "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f"
 JOB_ID = "7d8fd0e4-86ca-46c2-92db-1a3708b1e99d"
@@ -673,6 +676,31 @@ class FakeRhythm:
         return [dict(n) for n in self.drums]
 
 
+class FakeMRMT3:
+    def __init__(self):
+        self.calls = []
+        self.midi_bytes = None
+
+    def transcribe(self, working, out_dir, cache_dir, **kwargs):
+        out_dir = Path(out_dir)
+        self.calls.append((Path(working).read_bytes(), out_dir, Path(cache_dir), kwargs))
+        out_dir.mkdir(parents=True)
+        note = SimpleNamespace(pitch=40, start_time=0, end_time=0.5, velocity=90, program=33, is_drum=False)
+        midi = out_dir / "mr_mt3.mid"
+        midi.write_bytes(note_sequence_to_midi_bytes(SimpleNamespace(notes=[note])))
+        self.midi_bytes = midi.read_bytes()
+        return mr_mt3.TranscriptionResult(midi, {**mr_mt3.provenance(), "invalid_events": 0, "dropped_events": 0,
+                                                  "peak_rss_bytes": 1024, "elapsed_ms": 100})
+
+
+@pytest.fixture
+def fake_mr_mt3(monkeypatch):
+    fake = FakeMRMT3()
+    monkeypatch.setattr(mr_mt3, "transcribe", fake.transcribe)
+    monkeypatch.setattr(mr_mt3, "version", lambda: "0.1.0")
+    return fake
+
+
 @pytest.fixture
 def fake_bp(monkeypatch):
     f = FakeBasicPitch()
@@ -697,6 +725,129 @@ def score_job(separated, duration_ms=2000, input_hash=SCORE_HASH, parameters=Non
                     input={"source_key": SOURCE_KEY, "ingest": {"working_wav": wav, "duration_ms": duration_ms}, "separate": sep,
                            "transcribe_lyrics": lyrics_out},
                     parameters=parameters if parameters is not None else {"demucs_model": "htdemucs", "whisper_model": "small"})
+
+
+def test_mr_mt3_uses_full_mix_only_vocal_basic_pitch_and_uploads_raw_midi(client, storage, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3):
+    job = score_job(separated, parameters={"score_transcriber": "mr_mt3"})
+    ctx, result = run("transcribe_score", client, settings, job)
+
+    assert [call["bytes"] for call in fake_bp.calls] == [b"RIFF vocals"]
+    vocal_call = fake_bp.calls[0]
+    assert vocal_call["out_dir"].name == "vocals" and vocal_call["duration_ms"] == 2000
+    assert vocal_call["timeout"] == settings.basic_pitch_timeout and vocal_call["cancel_event"] is ctx.lease_lost
+    assert fake_rhythm.tempo_calls == [b"RIFF normalized"] and fake_rhythm.drum_calls == []
+
+    working, out_dir, cache_dir, kwargs = fake_mr_mt3.calls[0]
+    assert working == b"RIFF normalized" and out_dir.name == "mr_mt3"
+    assert cache_dir == settings.mr_mt3_cache_dir
+    assert kwargs["timeout"] == settings.mr_mt3_timeout
+    assert kwargs["download_timeout"] == settings.mr_mt3_download_timeout
+    assert kwargs["cancel_event"] is ctx.lease_lost
+
+    assert result.output["score_transcriber"] == "mr_mt3"
+    assert result.output["model"] == {
+        "basic_pitch": "0.4.0", "librosa": pipeline.rhythm_version(), "other_program": 0, "score_builder": 2,
+        **mr_mt3.provenance(),
+    }
+    assert result.output["model"]["checkpoint_sha256"] == mr_mt3.CHECKPOINT_SHA256
+    assert result.output["resources"] == {"peak_rss_bytes": 1024, "elapsed_ms": 100}
+    raw = result.output["model_midi"]
+    assert raw["kind"] == "transcriber_midi" and raw["mime"] == "audio/midi"
+    assert raw["storage_key"].endswith("/mr_mt3.mid")
+    assert storage.objects[raw["storage_key"]] == fake_mr_mt3.midi_bytes
+    assert result.assets.count(raw) == 1
+    assert any(cp["progress"] == 75 and raw in cp["assets"] for cp in storage.checkpoints)
+
+    score = json.loads(storage.objects[result.output["score"]["storage_key"]])
+    assert 33 in [track["program"] for track in score["tracks"]]
+    assert result.output["note_count"] == 2
+    contract_json_dumps(result.output)
+
+
+def test_legacy_job_without_transcriber_remains_basic_pitch(client, settings, separated, fake_bp, fake_rhythm):
+    _, result = run("transcribe_score", client, settings, score_job(separated))
+    assert result.output["score_transcriber"] == "basic_pitch"
+    assert len(fake_bp.calls) == 3
+    assert fake_rhythm.drum_calls == [(b"RIFF drums", 2000)]
+
+
+def test_score_reuse_separates_model_and_checkpoint(client, storage, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3, monkeypatch):
+    job = score_job(separated, parameters={"score_transcriber": "mr_mt3"})
+    _, first = run("transcribe_score", client, settings, job)
+    assert pipeline._score_expect(job, settings) == {"score_transcriber": "mr_mt3", "model": first.output["model"]}
+    run("transcribe_score", client, settings, job)
+    assert len(fake_mr_mt3.calls) == 1 and len(fake_bp.calls) == 1
+
+    monkeypatch.setattr(mr_mt3, "CHECKPOINT_SHA256", "e" * 64)
+    _, changed = run("transcribe_score", client, settings, job)
+    assert len(fake_mr_mt3.calls) == 2 and len(fake_bp.calls) == 2
+    assert changed.output["model"]["checkpoint_sha256"] == "e" * 64
+
+
+def test_score_transcriber_settings_and_timeouts_are_validated(tmp_path):
+    configured = Settings.from_env({"SCORE_TRANSCRIBER": "mr_mt3", "KARAOKE_MR_MT3_TIMEOUT_S": "90",
+                                    "KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S": "20", "KARAOKE_MR_MT3_CACHE_DIR": str(tmp_path)})
+    assert configured.score_transcriber == "mr_mt3"
+    assert configured.mr_mt3_timeout == 90.0 and configured.mr_mt3_download_timeout == 20.0
+    assert configured.mr_mt3_cache_dir == tmp_path
+    assert Settings().score_transcriber == "basic_pitch"
+    for env in ({"SCORE_TRANSCRIBER": "auto"}, {"KARAOKE_MR_MT3_TIMEOUT_S": "0"},
+                {"KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S": "-1"}):
+        with pytest.raises(SystemExit):
+            Settings.from_env(env)
+
+
+def test_transcribe_score_rejects_invalid_job_transcriber(client, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3):
+    with pytest.raises(StageError) as info:
+        run("transcribe_score", client, settings, score_job(separated, parameters={"score_transcriber": "auto"}))
+    assert (info.value.code, info.value.retryable) == ("invalid_parameter", False)
+    assert fake_bp.calls == [] and fake_mr_mt3.calls == [] and fake_rhythm.drum_calls == []
+
+
+def test_explicit_basic_pitch_ignores_worker_default(client, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3):
+    import dataclasses
+    configured = dataclasses.replace(settings, score_transcriber="mr_mt3")
+    _, result = run("transcribe_score", client, configured,
+                    score_job(separated, parameters={"score_transcriber": "basic_pitch"}))
+    assert result.output["score_transcriber"] == "basic_pitch"
+    assert len(fake_bp.calls) == 3 and fake_mr_mt3.calls == []
+    assert fake_rhythm.drum_calls == [(b"RIFF drums", 2000)]
+
+
+def test_mr_mt3_stage_error_has_no_basic_pitch_or_drum_fallback(client, storage, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3, monkeypatch):
+    def failed(*args, **kwargs):
+        raise StageError("transcription_failed", "MR-MT3 failed", False)
+
+    monkeypatch.setattr(mr_mt3, "transcribe", failed)
+    with pytest.raises(StageError) as info:
+        run("transcribe_score", client, settings, score_job(separated, parameters={"score_transcriber": "mr_mt3"}))
+    assert (info.value.code, info.value.retryable) == ("transcription_failed", False)
+    assert fake_bp.calls == [] and fake_rhythm.drum_calls == []
+    assert not any("transcribe_score" in key for key in storage.puts)
+
+
+def test_mr_mt3_rejected_decoder_events_add_warning(client, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3, monkeypatch):
+    def rejected(*args, **kwargs):
+        result = fake_mr_mt3.transcribe(*args, **kwargs)
+        result.metadata["invalid_events"] = 1
+        return result
+
+    monkeypatch.setattr(mr_mt3, "transcribe", rejected)
+    _, result = run("transcribe_score", client, settings, score_job(separated, parameters={"score_transcriber": "mr_mt3"}))
+    assert {"code": "model_events_rejected",
+            "message": "MR-MT3 decoder rejected invalid or dropped events"} in result.warnings
+
+
+def test_mr_mt3_score_contract_value_error_is_nonretryable(client, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3, monkeypatch):
+    def invalid_score(**kwargs):
+        raise ValueError("invalid score")
+
+    monkeypatch.setattr("karaoke_worker.score.model_draft.build_model_score", invalid_score)
+    with pytest.raises(StageError) as info:
+        run("transcribe_score", client, settings, score_job(separated, parameters={"score_transcriber": "mr_mt3"}))
+    assert (info.value.code, info.value.retryable) == ("invalid_output", False)
+    assert info.value.message == "The MR-MT3 score does not satisfy the score contract"
+    assert [call["bytes"] for call in fake_bp.calls] == [b"RIFF vocals"]
 
 
 def test_transcribe_score_builds_score_and_uploads_three_exports(client, storage, settings, separated, fake_bp, fake_rhythm):
@@ -726,6 +877,9 @@ def test_transcribe_score_builds_score_and_uploads_three_exports(client, storage
     assert result.output["tempo_bpm"] == 128.0 and result.output["track_count"] == 4 and result.output["note_count"] == 5
     assert result.output["model"] == {"basic_pitch": "0.4.0", "other_program": 0, "score_builder": 2,
                                       "librosa": pipeline.rhythm_version()}
+    assert result.output["score_transcriber"] == "basic_pitch"
+    assert result.output["resources"]["peak_rss_bytes"] is None
+    assert isinstance(result.output["resources"]["elapsed_ms"], int) and result.output["resources"]["elapsed_ms"] >= 0
     assert result.output["warnings"] == [] and result.warnings == []
     assert all(cp["warnings"] == [] for cp in storage.checkpoints[before:])
     assert any(result.output["score"] in cp["assets"] for cp in storage.checkpoints[before:])

@@ -15,16 +15,17 @@ Each job runs in its own temporary workspace (removed even on failure):
 * ``transcribe_lyrics`` runs faster-whisper on the vocals stem (see
   :mod:`karaoke_worker.lyrics`) and uploads ``lyrics.json``.
 * ``transcribe_score`` downloads (hash-checked) ``working.wav`` and the four
-  stems, estimates one initial tempo from ``working.wav`` (librosa), runs
-  Basic Pitch separately on bass, other and vocals (vocals become a muted
-  reference melody), turns drum onsets into channel-9 kicks, builds the
-  score contract v1 (:mod:`karaoke_worker.score.builder`) and uploads
-  ``score.json`` (kind ``score``), ``score.mid`` (``midi``) and
-  ``score.musicxml`` (``musicxml``). Output: ``{"score", "midi",
-  "musicxml": <artifact>, "tempo_bpm", "track_count", "note_count",
-  "model", "warnings"}``; ``model`` records the Basic Pitch and librosa
-  versions, the Other program and the builder version, and reuse requires
-  all of them to match (never reused when Basic Pitch is not installed).
+  stems and estimates one initial tempo from ``working.wav`` (librosa). Legacy
+  jobs and ``score_transcriber=basic_pitch`` jobs run Basic Pitch separately on
+  bass, other and vocals and turn drum onsets into channel-9 kicks. Jobs with
+  ``score_transcriber=mr_mt3`` instead transcribe the full mix with pinned
+  MR-MT3, run Basic Pitch only on vocals, preserve model programs in the
+  canonical score and upload the raw diagnostic ``mr_mt3.mid`` as working kind
+  ``transcriber_midi``. Both paths upload ``score.json`` (kind ``score``),
+  ``score.mid`` (``midi``) and ``score.musicxml`` (``musicxml``). Output records
+  ``score_transcriber``, full model provenance and resources, plus optional
+  ``model_midi``; reuse requires the complete identity to match and is disabled
+  when Basic Pitch (or selected MR-MT3) is unavailable.
 
 An artifact is ``{"kind", "storage_key", "mime", "size_bytes", "sha256"}``.
 Keys are deterministic: ``productions/{production}/working/{stage}/
@@ -47,6 +48,7 @@ import os
 import re
 import shutil
 import tempfile
+import time
 from dataclasses import dataclass
 from functools import partial
 from importlib import metadata
@@ -54,12 +56,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from . import lyrics, render
-from .adapters import basic_pitch, demucs, ffmpeg, rhythm, whisper
+from .adapters import basic_pitch, demucs, ffmpeg, mr_mt3, rhythm, whisper
 from .adapters.base import StageError
 from .api_client import StorageError
 from .contracts import contract_json_dumps
 from .main import Handler, HandlerResult, JobContext
-from .score import builder
+from .score import builder, model_draft
 
 log = logging.getLogger("karaoke_worker.pipeline")
 
@@ -89,6 +91,10 @@ class Settings:
     whisper_cpu_threads: int = max(1, min(8, os.cpu_count() or 1))
     whisper_timeout: float = 3600.0
     basic_pitch_timeout: float = 1800.0
+    score_transcriber: str = "basic_pitch"
+    mr_mt3_timeout: float = 7200.0
+    mr_mt3_download_timeout: float = 300.0
+    mr_mt3_cache_dir: Path = Path("/models/mr-mt3")
     fluidsynth_timeout: float = 1800.0
     other_program: int = 0  # GM program of the "Other" score track
     workspace_root: Path | None = None  # None: the system temporary directory
@@ -117,6 +123,10 @@ class Settings:
             whisper.validate_model(whisper_model)
         except StageError:
             raise SystemExit("WHISPER_MODEL must be a faster-whisper model size name") from None
+        score_transcriber = env.get("SCORE_TRANSCRIBER") or cls.score_transcriber
+        if score_transcriber not in ("basic_pitch", "mr_mt3"):
+            raise SystemExit("SCORE_TRANSCRIBER must be basic_pitch or mr_mt3")
+        mr_mt3_cache_dir = env.get("KARAOKE_MR_MT3_CACHE_DIR")
         other_program = env.get("KARAOKE_OTHER_PROGRAM") or "0"
         if not re.fullmatch(r"[0-9]{1,3}", other_program) or int(other_program) > 127:
             raise SystemExit("KARAOKE_OTHER_PROGRAM must be a General MIDI program number 0-127")
@@ -131,6 +141,10 @@ class Settings:
             whisper_cpu_threads=positive("KARAOKE_WHISPER_CPU_THREADS", cls.whisper_cpu_threads, int),
             whisper_timeout=positive("KARAOKE_WHISPER_TIMEOUT_S", cls.whisper_timeout, float),
             basic_pitch_timeout=positive("KARAOKE_BASIC_PITCH_TIMEOUT_S", cls.basic_pitch_timeout, float),
+            score_transcriber=score_transcriber,
+            mr_mt3_timeout=positive("KARAOKE_MR_MT3_TIMEOUT_S", cls.mr_mt3_timeout, float),
+            mr_mt3_download_timeout=positive("KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S", cls.mr_mt3_download_timeout, float),
+            mr_mt3_cache_dir=Path(mr_mt3_cache_dir) if mr_mt3_cache_dir else cls.mr_mt3_cache_dir,
             fluidsynth_timeout=positive("KARAOKE_FLUIDSYNTH_TIMEOUT_S", cls.fluidsynth_timeout, float),
             other_program=int(other_program),
             workspace_root=Path(root) if root else None,
@@ -403,10 +417,23 @@ def rhythm_version() -> str | None:
         return None
 
 
-def _score_model(settings: Settings) -> dict[str, Any]:
+def _score_transcriber(job: Any, settings: Settings) -> str:
+    """Select only from the immutable job; missing legacy values always mean Basic Pitch."""
+    selected = job.parameters.get("score_transcriber")
+    if selected is None or selected == "":
+        return "basic_pitch"
+    if selected not in ("basic_pitch", "mr_mt3"):
+        raise StageError("invalid_parameter", "score_transcriber must be basic_pitch or mr_mt3", False)
+    return selected
+
+
+def _score_model(settings: Settings, transcriber: str) -> dict[str, Any]:
     """Everything besides the input that decides the score: tool versions and layout."""
-    return {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "other_program": settings.other_program,
-            "score_builder": SCORE_BUILDER_VERSION}
+    model = {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "other_program": settings.other_program,
+             "score_builder": SCORE_BUILDER_VERSION}
+    if transcriber == "mr_mt3":
+        model.update(mr_mt3.provenance())
+    return model
 
 
 def _verified(stage: _Stage, artifact: Mapping[str, Any], filename: str, what: str) -> Path:
@@ -417,6 +444,7 @@ def _verified(stage: _Stage, artifact: Mapping[str, Any], filename: str, what: s
 
 
 def _transcribe_score(stage: _Stage) -> HandlerResult:
+    started = time.monotonic()
     job, settings = stage.job, stage.settings
     ingest_out, separate_out = job.input.get("ingest"), job.input.get("separate")
     if not (isinstance(ingest_out, Mapping) and isinstance(separate_out, Mapping)):
@@ -428,7 +456,8 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     for name, artifact in inputs.items():
         if not (_is_artifact(artifact) and _safe_working_key(artifact["storage_key"], job.production_id)):
             raise StageError("invalid_input", f"transcribe_score input has no valid {name} artifact", False)
-    model = _score_model(settings)
+    transcriber = _score_transcriber(job, settings)
+    model = _score_model(settings, transcriber)
     local = {name: _verified(stage, artifact, f"{name}.wav", "working audio" if name == "working" else f"{name} stem")
              for name, artifact in inputs.items()}
     stage.checkpoint(10)
@@ -437,38 +466,77 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     tempo_bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
     warnings += tempo_warnings
     stage.checkpoint(20)
-    stem_notes: dict[str, list[dict]] = {}
-    for i, name in enumerate(SCORE_STEMS):
-        notes, stem_warnings = basic_pitch.transcribe_notes(local[name], stage.ws / "basic_pitch" / name, duration_ms=duration_ms,
-                                                            timeout=settings.basic_pitch_timeout, cancel_event=stage.ctx.lease_lost)
+    raw_asset = None
+    if transcriber == "mr_mt3":
+        candidate = mr_mt3.transcribe(local["working"], stage.ws / "mr_mt3", settings.mr_mt3_cache_dir,
+                                      timeout=settings.mr_mt3_timeout, download_timeout=settings.mr_mt3_download_timeout,
+                                      cancel_event=stage.ctx.lease_lost)
         stage.ctx.check()
-        stem_notes[name] = notes
-        warnings += [{"code": w["code"], "message": f"{name} stem: {w['message']}"} for w in stem_warnings]
-        stage.checkpoint(30 + 15 * i)
-    stem_notes["drums"] = rhythm.drum_notes(local["drums"], duration_ms=duration_ms)
-    stage.ctx.check()
-    try:
-        score, score_warnings = builder.build_score(seed=job.input_hash, duration_ms=duration_ms, tempo_bpm=tempo_bpm,
-                                                    stem_notes=stem_notes, other_program=settings.other_program)
-        paths = builder.write_exports(score, stage.ws / "exports")
-    except ValueError:
-        raise StageError("invalid_output", "The transcribed score does not satisfy the score contract", False) from None
-    warnings += score_warnings
+        stage.checkpoint(30)
+        vocal_notes, vocal_warnings = basic_pitch.transcribe_notes(
+            local["vocals"], stage.ws / "basic_pitch" / "vocals", duration_ms=duration_ms,
+            timeout=settings.basic_pitch_timeout, cancel_event=stage.ctx.lease_lost)
+        stage.ctx.check()
+        warnings += [{"code": w["code"], "message": f"vocals stem: {w['message']}"} for w in vocal_warnings]
+        stage.checkpoint(60)
+        if candidate.metadata["invalid_events"] + candidate.metadata["dropped_events"]:
+            warnings.append({"code": "model_events_rejected",
+                             "message": "MR-MT3 decoder rejected invalid or dropped events"})
+        try:
+            score, score_warnings = model_draft.build_model_score(
+                seed=job.input_hash, duration_ms=duration_ms, tempo_bpm=tempo_bpm, raw_midi=candidate.midi,
+                vocal_notes=vocal_notes, model_id=mr_mt3.MODEL_ID,
+                checkpoint_sha256=candidate.metadata["checkpoint_sha256"])
+            paths = builder.write_exports(score, stage.ws / "exports")
+        except ValueError:
+            raise StageError("invalid_output", "The MR-MT3 score does not satisfy the score contract", False) from None
+        warnings += score_warnings
+        raw_asset = stage.upload("mr_mt3.mid", candidate.midi, "audio/midi", "transcriber_midi")
+        stage.checkpoint(75, [raw_asset])
+        resources = {"peak_rss_bytes": candidate.metadata["peak_rss_bytes"],
+                     "elapsed_ms": candidate.metadata["elapsed_ms"]}
+    else:
+        stem_notes: dict[str, list[dict]] = {}
+        for i, name in enumerate(SCORE_STEMS):
+            notes, stem_warnings = basic_pitch.transcribe_notes(local[name], stage.ws / "basic_pitch" / name,
+                                                                duration_ms=duration_ms, timeout=settings.basic_pitch_timeout,
+                                                                cancel_event=stage.ctx.lease_lost)
+            stage.ctx.check()
+            stem_notes[name] = notes
+            warnings += [{"code": w["code"], "message": f"{name} stem: {w['message']}"} for w in stem_warnings]
+            stage.checkpoint(30 + 15 * i)
+        stem_notes["drums"] = rhythm.drum_notes(local["drums"], duration_ms=duration_ms)
+        stage.ctx.check()
+        try:
+            score, score_warnings = builder.build_score(seed=job.input_hash, duration_ms=duration_ms, tempo_bpm=tempo_bpm,
+                                                        stem_notes=stem_notes, other_program=settings.other_program)
+            paths = builder.write_exports(score, stage.ws / "exports")
+        except ValueError:
+            raise StageError("invalid_output", "The transcribed score does not satisfy the score contract", False) from None
+        warnings += score_warnings
 
     artifacts = [stage.upload(builder.EXPORT_NAMES[kind], paths[kind], SCORE_MIMES[kind], kind) for kind in ("score", "midi", "musicxml")]
+    if raw_asset is not None:
+        artifacts.append(raw_asset)
     stage.checkpoint(90, artifacts)  # warnings go only with completion, so they are recorded once
+    if transcriber == "basic_pitch":
+        # Baseline timing covers the stage; MR-MT3 deliberately reports inference wall time only.
+        resources = {"peak_rss_bytes": None, "elapsed_ms": round((time.monotonic() - started) * 1000)}
     output = {"score": artifacts[0], "midi": artifacts[1], "musicxml": artifacts[2], "tempo_bpm": tempo_bpm,
               "track_count": len(score["tracks"]), "note_count": sum(len(t["notes"]) for t in score["tracks"]),
-              "model": model, "warnings": warnings}
+              "score_transcriber": transcriber, "model": model, "resources": resources, "warnings": warnings}
+    if raw_asset is not None:
+        output["model_midi"] = raw_asset
     return stage.finish(output, artifacts, warnings)
 
 
 def _score_expect(job: Any, settings: Settings) -> dict[str, Any] | None:
-    """Stored scores are reused only for the same tool versions and layout; never without Basic Pitch."""
-    model = _score_model(settings)
-    if model["basic_pitch"] is None:
+    """Reuse only the same selected transcriber and complete pinned model identity."""
+    transcriber = _score_transcriber(job, settings)
+    model = _score_model(settings, transcriber)
+    if model["basic_pitch"] is None or (transcriber == "mr_mt3" and model["mt3_infer"] is None):
         return None
-    return {"model": model}
+    return {"score_transcriber": transcriber, "model": model}
 
 
 def _separate_expect(job: Any, settings: Settings) -> dict[str, Any]:
