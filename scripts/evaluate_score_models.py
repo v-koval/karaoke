@@ -233,7 +233,7 @@ def markdown_report(report: Mapping[str, Any]) -> str:
         "| Case | Model | Onset F1 | Onset+offset F1 | TP | FP | FN | Octave errors | Wall ms | Peak RSS |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for case in report["cases"]:
+    for case in report["fixtures"]:
         for model, result in case["models"].items():
             fixture = result.get("evaluation")
             if fixture is None:
@@ -341,14 +341,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             models,
         ))
 
-    fixture_count = len(evaluation_fixtures.FIXTURE_NAMES)
+    fixture_cases = cases[:len(evaluation_fixtures.FIXTURE_NAMES)]
     report: dict[str, Any] = {
         "cases": cases,
-        "fixtures": fixture_count,
+        "fixtures": fixture_cases,
         "user_song_count": len(args.song),
         "aggregate": {},
     }
-    fixture_cases = cases[:fixture_count]
     if fixture_cases:
         for model in models:
             reports = [

@@ -107,7 +107,7 @@ def test_source_seed_depends_only_on_file_contents(runner, tmp_path):
 def test_markdown_report_has_metrics_family_aggregates_note_and_gate(runner):
     fixture_evaluation = empty_evaluation(runner)
     report = {
-        "cases": [
+        "fixtures": [
             {
                 "id": "pop_backbeat",
                 "models": {
@@ -133,6 +133,40 @@ def test_markdown_report_has_metrics_family_aggregates_note_and_gate(runner):
     assert "| Bass | 0 | 0 | 0 |" in markdown
     assert "Families without reference notes have undefined F1 but retain FP." in markdown
     assert "micro_onset_f1_gain_below_5_points" in markdown
+
+
+def test_markdown_report_accepts_no_fixtures(runner):
+    markdown = runner.markdown_report({"fixtures": [], "aggregate": {}})
+
+    assert "| Case | Model |" in markdown
+    assert "Families without reference notes have undefined F1 but retain FP." in markdown
+
+
+def test_markdown_report_renders_only_fixture_rows_from_all_case_report(runner):
+    fixture_evaluation = empty_evaluation(runner)
+
+    def case(identifier):
+        return {
+            "id": identifier,
+            "models": {
+                "basic_pitch": {
+                    "evaluation": fixture_evaluation,
+                    "wall_ms": 10,
+                    "peak_rss_bytes": None,
+                }
+            },
+        }
+
+    fixture_case = case("visible-fixture")
+    user_case = case("song-01")
+    markdown = runner.markdown_report({
+        "fixtures": [fixture_case],
+        "cases": [fixture_case, user_case],
+        "aggregate": {},
+    })
+
+    assert markdown.count("| visible-fixture | basic_pitch |") == 1
+    assert "| song-01 |" not in markdown
 
 
 def test_transcribe_baseline_uses_production_adapters_and_returns_shared_inputs(
@@ -469,9 +503,11 @@ def test_cli_user_songs_are_anonymized_and_gate_requires_both_models(
     both_report = json.loads((both_out / "report.json").read_text(encoding="utf-8"))
     assert "default_gate" not in candidate_report
     assert both_report["default_gate"]["reasons"] == ["micro_onset_f1_gain_below_5_points"]
-    assert candidate_report["fixtures"] == both_report["fixtures"] == 1
-    assert candidate_report["user_song_count"] == both_report["user_song_count"] == 1
-    assert [case["id"] for case in candidate_report["cases"]] == ["synthetic", "song-01"]
+    for report in (candidate_report, both_report):
+        assert report["fixtures"] == report["cases"][:1]
+        assert [case["id"] for case in report["fixtures"]] == ["synthetic"]
+        assert [case["id"] for case in report["cases"]] == ["synthetic", "song-01"]
+        assert report["user_song_count"] == 1
     assert [call[0] for call in run_calls] == ["synthetic", "song-01"] * 2
     assert ingest_calls[0][0] == private_song
     assert ingest_calls[0][2] == {
