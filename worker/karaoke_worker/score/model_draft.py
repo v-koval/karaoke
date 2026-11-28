@@ -8,6 +8,8 @@ from types import SimpleNamespace
 import pretty_midi
 
 from ..adapters.base import StageError
+from ..domain import validate_score
+from . import builder
 from .model_midi import AUDIBLE_CHANNELS, PPQ, TEMPO
 
 GM_FAMILIES = (
@@ -164,3 +166,74 @@ def read_model_midi(path, *, duration_ms):
         sources.append(SourceInstrument(channel, program, original_index, notes))
 
     return sources, warnings
+
+
+def build_model_score(*, seed: str, duration_ms: int, tempo_bpm: float, raw_midi, vocal_notes,
+                      model_id: str, checkpoint_sha256: str) -> tuple[dict, list[dict]]:
+    """Return a deterministic canonical score for one pinned model output."""
+    sources, warnings = read_model_midi(raw_midi, duration_ms=duration_ms)
+    groups, grouping_warnings = group_sources(sources)
+    warnings.extend(grouping_warnings)
+    identity = f"{seed}:{model_id}:{checkpoint_sha256}"
+    tracks = []
+
+    for group in groups:
+        notes = [{
+            "id": builder.note_id(identity, group.role, index),
+            "pitch": item["pitch"],
+            "start_ms": item["start_ms"],
+            "duration_ms": item["duration_ms"],
+            "velocity": item["velocity"],
+        } for index, item in enumerate(group.notes)]
+        if not notes:
+            warnings.append({
+                "code": "notes_empty",
+                "message": f"No notes were detected for the {group.name} track",
+            })
+        tracks.append({
+            "id": builder.track_id(identity, group.role),
+            "name": group.name,
+            "kind": group.kind,
+            "channel": group.channel,
+            "program": group.program,
+            "volume": builder.DEFAULT_VOLUME,
+            "pan": builder.DEFAULT_PAN,
+            "muted": False,
+            "notes": notes,
+        })
+
+    raw_vocals = sorted(vocal_notes, key=lambda item: (
+        item["start_ms"], item["pitch"], item["duration_ms"], item["velocity"]))
+    vocals = [{
+        "id": builder.note_id(identity, "vocals", index),
+        "pitch": item["pitch"],
+        "start_ms": item["start_ms"],
+        "duration_ms": item["duration_ms"],
+        "velocity": item["velocity"],
+    } for index, item in enumerate(raw_vocals)]
+    if not vocals:
+        warnings.append({
+            "code": "notes_empty",
+            "message": "No notes were detected for the Vocal melody (reference) track",
+        })
+    tracks.append({
+        "id": builder.track_id(identity, "vocals"),
+        "name": "Vocal melody (reference)",
+        "kind": "pitched",
+        "channel": 2,
+        "program": 53,
+        "volume": builder.DEFAULT_VOLUME,
+        "pan": builder.DEFAULT_PAN,
+        "muted": True,
+        "notes": vocals,
+    })
+
+    score = {
+        "schema_version": builder.SCHEMA_VERSION,
+        "duration_ms": duration_ms,
+        "ppq": builder.PPQ,
+        "tempos": [{"time_ms": 0, "bpm": tempo_bpm}],
+        "tracks": tracks,
+    }
+    validate_score(score)
+    return score, warnings

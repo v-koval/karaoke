@@ -724,7 +724,7 @@ def test_transcribe_score_builds_score_and_uploads_three_exports(client, storage
     names = [(t["name"], t["muted"], len(t["notes"])) for t in score["tracks"]]
     assert names == [("Bass", False, 1), ("Other", False, 2), ("Drums", False, 1), ("Vocal melody (reference)", True, 1)]
     assert result.output["tempo_bpm"] == 128.0 and result.output["track_count"] == 4 and result.output["note_count"] == 5
-    assert result.output["model"] == {"basic_pitch": "0.4.0", "other_program": 0, "score_builder": 1,
+    assert result.output["model"] == {"basic_pitch": "0.4.0", "other_program": 0, "score_builder": 2,
                                       "librosa": pipeline.rhythm_version()}
     assert result.output["warnings"] == [] and result.warnings == []
     assert all(cp["warnings"] == [] for cp in storage.checkpoints[before:])

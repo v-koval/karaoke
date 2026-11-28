@@ -1,11 +1,15 @@
+import json
+import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
 import mido
 import pytest
 
 from karaoke_worker.adapters.base import StageError
-from karaoke_worker.score import model_midi
-from karaoke_worker.score.model_draft import SourceInstrument, group_sources, read_model_midi
+from karaoke_worker.domain import validate_score
+from karaoke_worker.score import builder, model_midi
+from karaoke_worker.score.midi import midi_bytes_to_score
+from karaoke_worker.score.model_draft import SourceInstrument, build_model_score, group_sources, read_model_midi
 
 
 def note(pitch=40, start=0, duration=100, velocity=80):
@@ -239,3 +243,126 @@ def test_reader_sorts_notes_deterministically_and_copies_group_notes(tmp_path):
     original = dict(sources[0].notes[0])
     groups[0].notes[0]["pitch"] = 99
     assert sources[0].notes[0] == original
+
+
+def decoded_note(pitch=40, start=0.0, end=0.5, velocity=90, program=33, is_drum=False):
+    return SimpleNamespace(pitch=pitch, start_time=start, end_time=end,
+                           velocity=velocity, program=program, is_drum=is_drum)
+
+
+def raw_model_midi(path, notes):
+    path.write_bytes(model_midi.note_sequence_to_midi_bytes(SimpleNamespace(notes=notes)))
+    return path
+
+
+def model_score_kwargs(raw_midi, vocal_notes):
+    return {
+        "seed": "ab" * 32,
+        "duration_ms": 1000,
+        "tempo_bpm": 120.0,
+        "raw_midi": raw_midi,
+        "vocal_notes": vocal_notes,
+        "model_id": "mr_mt3",
+        "checkpoint_sha256": "c" * 64,
+    }
+
+
+def test_model_score_has_stable_model_scoped_ids_and_muted_vocal(tmp_path):
+    raw = raw_model_midi(tmp_path / "raw.mid", [decoded_note()])
+    kwargs = model_score_kwargs(raw, [note(72)])
+
+    first, first_warnings = build_model_score(**kwargs)
+    second, second_warnings = build_model_score(**kwargs)
+
+    assert first == second
+    assert first_warnings == second_warnings
+    validate_score(first)
+    identity = f"{kwargs['seed']}:mr_mt3:{'c' * 64}"
+    model, drums, vocal = first["tracks"]
+    assert model["id"] == builder.track_id(identity, "source:1:0:33")
+    assert model["notes"] == [{
+        "id": builder.note_id(identity, "source:1:0:33", 0),
+        "pitch": 40, "start_ms": 0, "duration_ms": 500, "velocity": 90,
+    }]
+    assert drums["id"] == builder.track_id(identity, "drums")
+    assert vocal == {
+        "id": builder.track_id(identity, "vocals"),
+        "name": "Vocal melody (reference)",
+        "kind": "pitched",
+        "channel": 2,
+        "program": 53,
+        "volume": builder.DEFAULT_VOLUME,
+        "pan": builder.DEFAULT_PAN,
+        "muted": True,
+        "notes": [{
+            "id": builder.note_id(identity, "vocals", 0),
+            "pitch": 72, "start_ms": 0, "duration_ms": 100, "velocity": 80,
+        }],
+    }
+    assert all(track["channel"] != 9 for track in first["tracks"] if track["kind"] == "pitched")
+
+    changed_checkpoint, _ = build_model_score(**(kwargs | {"checkpoint_sha256": "d" * 64}))
+    changed_model, _ = build_model_score(**(kwargs | {"model_id": "other_model"}))
+    for changed in (changed_checkpoint, changed_model):
+        assert {track["id"] for track in first["tracks"]}.isdisjoint(
+            track["id"] for track in changed["tracks"])
+        assert {item["id"] for track in first["tracks"] for item in track["notes"]}.isdisjoint(
+            item["id"] for track in changed["tracks"] for item in track["notes"])
+
+
+def test_empty_model_keeps_drums_and_vocal_with_visible_warnings(tmp_path):
+    raw = raw_model_midi(tmp_path / "empty.mid", [])
+
+    score, warnings = build_model_score(**model_score_kwargs(raw, []))
+
+    validate_score(score)
+    assert [track["name"] for track in score["tracks"]] == ["Drums", "Vocal melody (reference)"]
+    assert warnings == [
+        {"code": "notes_empty", "message": "No notes were detected for the Drums track"},
+        {"code": "notes_empty", "message": "No notes were detected for the Vocal melody (reference) track"},
+    ]
+
+
+def test_model_score_ids_are_deterministic_under_input_note_order(tmp_path):
+    ordered_raw = raw_model_midi(tmp_path / "ordered.mid", [
+        decoded_note(),
+        decoded_note(pitch=43, start=0.5, end=1.0, velocity=85),
+    ])
+    reversed_raw = raw_model_midi(tmp_path / "reversed.mid", [
+        decoded_note(pitch=43, start=0.5, end=1.0, velocity=85),
+        decoded_note(),
+    ])
+    vocal_notes = [dict(note(60), id="caller-supplied"), note(72, start=500)]
+
+    ordered, ordered_warnings = build_model_score(**model_score_kwargs(ordered_raw, vocal_notes))
+    reversed_score, reversed_warnings = build_model_score(
+        **model_score_kwargs(reversed_raw, list(reversed(vocal_notes))))
+
+    assert ordered == reversed_score
+    assert ordered_warnings == reversed_warnings
+    identity = f"{'ab' * 32}:mr_mt3:{'c' * 64}"
+    vocal = ordered["tracks"][-1]
+    assert [item["id"] for item in vocal["notes"]] == [
+        builder.note_id(identity, "vocals", 0),
+        builder.note_id(identity, "vocals", 1),
+    ]
+    assert all(set(item) == {"id", "pitch", "start_ms", "duration_ms", "velocity"}
+               for track in ordered["tracks"] for item in track["notes"])
+
+
+def test_model_score_exports_include_audible_tracks_and_exclude_muted_vocal(tmp_path):
+    raw = raw_model_midi(tmp_path / "raw.mid", [decoded_note()])
+    score, _ = build_model_score(**model_score_kwargs(raw, [note(72)]))
+
+    paths = builder.write_exports(score, tmp_path / "exports")
+
+    assert json.loads(paths["score"].read_text(encoding="utf-8")) == score
+    exported_midi = midi_bytes_to_score(paths["midi"].read_bytes(), duration_ms=1000)
+    assert [track["name"] for track in exported_midi["tracks"]] == ["Electric Bass (finger)", "Drums"]
+    assert [track["channel"] for track in exported_midi["tracks"]] == [0, 9]
+    assert [(item["pitch"], item["velocity"]) for track in exported_midi["tracks"]
+            for item in track["notes"]] == [(40, 90)]
+    musicxml = paths["musicxml"].read_bytes()
+    root = ET.fromstring(musicxml)
+    assert [element.text for element in root.iter("part-name")] == ["Electric Bass (finger)", "Drums"]
+    assert b"Vocal melody (reference)" not in musicxml
