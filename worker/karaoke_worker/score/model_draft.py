@@ -119,6 +119,7 @@ def read_model_midi(path, *, duration_ms):
         channel = None
         program = 0
         program_established = False
+        program_used = False
         absolute = 0
         open_notes = {}
         raw_notes = []
@@ -132,11 +133,12 @@ def read_model_midi(path, *, duration_ms):
                     raise StageError("invalid_output", "MR-MT3 raw MIDI track has mixed channels", False)
 
             if message.type == "program_change":
-                if program_established and message.program != program:
+                if (program_established or program_used) and message.program != program:
                     raise StageError("invalid_output", "MR-MT3 raw MIDI track has mixed programs", False)
                 program = message.program
                 program_established = True
             elif message.type == "note_on" and message.velocity > 0:
+                program_used = True
                 open_notes.setdefault((message.channel, message.note), []).append((absolute, message.velocity))
             elif message.type == "note_off" or (message.type == "note_on" and message.velocity == 0):
                 openings = open_notes.get((message.channel, message.note))

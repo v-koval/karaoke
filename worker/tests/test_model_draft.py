@@ -115,6 +115,66 @@ def test_raw_midi_rejects_multiple_program_identities_in_one_track(tmp_path):
     assert (error.value.code, error.value.retryable) == ("invalid_output", False)
 
 
+def test_raw_midi_rejects_program_change_after_note_off(tmp_path):
+    path = tmp_path / "program-after-note-off.mid"
+    _write_midi(path, [
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+        mido.Message("program_change", channel=0, program=33, time=0),
+    ])
+
+    with pytest.raises(StageError) as error:
+        read_model_midi(path, duration_ms=2000)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+    assert error.value.message == "MR-MT3 raw MIDI track has mixed programs"
+
+
+def test_raw_midi_rejects_program_change_while_note_is_open(tmp_path):
+    path = tmp_path / "program-during-note.mid"
+    _write_midi(path, [
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("program_change", channel=0, program=33, time=110),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=110),
+    ])
+
+    with pytest.raises(StageError) as error:
+        read_model_midi(path, duration_ms=2000)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+    assert error.value.message == "MR-MT3 raw MIDI track has mixed programs"
+
+
+def test_raw_midi_accepts_repeated_identical_program_changes(tmp_path):
+    path = tmp_path / "repeated-program.mid"
+    _write_midi(path, [
+        mido.Message("program_change", channel=0, program=25, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("program_change", channel=0, program=25, time=110),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=110),
+        mido.Message("program_change", channel=0, program=25, time=0),
+    ])
+
+    sources, warnings = read_model_midi(path, duration_ms=2000)
+
+    assert sources == [SourceInstrument(0, 25, 0, [note(pitch=60, start=0, duration=500)])]
+    assert warnings == []
+
+
+def test_raw_midi_accepts_explicit_default_program_after_notes(tmp_path):
+    path = tmp_path / "default-program-after-note.mid"
+    _write_midi(path, [
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+        mido.Message("program_change", channel=0, program=0, time=0),
+    ])
+
+    sources, warnings = read_model_midi(path, duration_ms=2000)
+
+    assert sources == [SourceInstrument(0, 0, 0, [note(pitch=60, start=0, duration=500)])]
+    assert warnings == []
+
+
 def test_application_owned_raw_midi_preserves_program_channel_and_timing(tmp_path):
     sequence = SimpleNamespace(notes=[
         SimpleNamespace(pitch=60, start_time=0.25, end_time=0.75,
