@@ -12,6 +12,17 @@ def _parse(data: bytes) -> mido.MidiFile:
     return mido.MidiFile(file=io.BytesIO(data))
 
 
+def _midi_bytes(messages):
+    mid = mido.MidiFile(ticks_per_beat=480)
+    midi_track = mido.MidiTrack()
+    midi_track.extend(messages)
+    midi_track.append(mido.MetaMessage("end_of_track", time=0))
+    mid.tracks.append(midi_track)
+    output = io.BytesIO()
+    mid.save(file=output)
+    return output.getvalue()
+
+
 def _absolute(track):
     tick, out = 0, []
     for msg in track:
@@ -122,3 +133,85 @@ def test_invalid_scores_are_rejected_before_export(mutate):
     mutate(score)
     with pytest.raises(ValueError):
         score_to_midi_bytes(score)
+
+
+@pytest.mark.parametrize("notes", [
+    [note("a", 60, 0, 1000), note("b", 60, 250, 250)],  # Nested.
+    [note("a", 60, 0, 500), note("b", 60, 250, 500)],   # Crossing.
+])
+def test_same_pitch_overlapping_notes_are_rejected_before_midi_export(notes):
+    score = sample_score()
+    score["tracks"] = [track("Lead", notes)]
+
+    with pytest.raises(ValueError) as error:
+        score_to_midi_bytes(score)
+
+    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+
+
+def test_same_pitch_overlapping_drums_are_rejected_before_midi_export():
+    score = sample_score()
+    score["tracks"] = [track("Drums", [note("a", 36, 0, 1000), note("b", 36, 250, 250)],
+                             kind="drums", channel=9)]
+
+    with pytest.raises(ValueError) as error:
+        score_to_midi_bytes(score)
+
+    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+
+
+def test_quantization_created_same_pitch_overlap_is_rejected_before_midi_export():
+    score = sample_score()
+    score["tempos"] = [{"time_ms": 0, "bpm": 20.0}]
+    score["tracks"] = [track("Lead", [note("a", 60, 0, 1), note("b", 60, 1, 1)])]
+
+    with pytest.raises(ValueError) as error:
+        score_to_midi_bytes(score)
+
+    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+
+
+def test_duplicate_unmuted_drum_channels_are_rejected_before_midi_export():
+    score = sample_score()
+    score["tracks"].append(track("Second Drums", [], kind="drums", channel=9))
+    validate_score(score)
+
+    with pytest.raises(ValueError) as error:
+        score_to_midi_bytes(score)
+
+    assert str(error.value) == "Unmuted tracks with duplicate MIDI channels cannot be exported safely"
+
+
+@pytest.mark.parametrize("messages", [
+    [  # Nested.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=100, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=120),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=360),
+    ],
+    [  # Crossing.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=100, time=120),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=120),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=240),
+    ],
+])
+def test_midi_reader_rejects_ambiguous_same_pitch_overlaps(messages):
+    with pytest.raises(ValueError) as error:
+        midi_bytes_to_score(_midi_bytes(messages), duration_ms=2000)
+
+    assert str(error.value) == "Same-pitch overlapping notes cannot be imported unambiguously from MIDI"
+
+
+def test_midi_reader_allows_nonoverlapping_attacks_and_zero_velocity_closure():
+    data = _midi_bytes([
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=0, time=480),
+        mido.Message("note_on", channel=0, note=60, velocity=90, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=480),
+    ])
+
+    score = midi_bytes_to_score(data, duration_ms=2000)
+
+    assert [(item["start_ms"], item["duration_ms"], item["velocity"])
+            for item in score["tracks"][0]["notes"]] == [(0, 500, 80), (500, 500, 90)]

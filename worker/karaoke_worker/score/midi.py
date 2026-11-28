@@ -10,7 +10,11 @@ then writes a type-1 file at PPQ 480 (text meta events in UTF-8):
 * one track per *unmuted* canonical track: ``track_name``, ``program_change``,
   volume (CC 7) and pan (CC 10) at tick 0, then its notes on the track's
   channel (drum tracks are channel 9 by contract). Muted tracks stay in the
-  canonical JSON but never sound in an export;
+  canonical JSON but never sound in an export. Unmuted tracks must have
+  distinct channels;
+* same-pitch notes must not overlap after conversion to actual MIDI ticks.
+  Such overlaps are rejected because note-offs cannot be paired with their
+  onsets unambiguously; notes merely touching at an end/onset remain valid;
 * events are ordered by ``(tick, priority, pitch)`` with note-off priority 0
   and note-on priority 1, so a note ending where the next begins is released
   first; a note is at least one tick long so it can never vanish;
@@ -67,17 +71,36 @@ def score_to_midi_bytes(score: Mapping[str, Any]) -> bytes:
     validate_score(dict(score))
     tempos = tempos_from_score(score)
     end_tick = ms_to_tick(score["duration_ms"], tempos, PPQ)
-    mid = mido.MidiFile(type=1, ticks_per_beat=PPQ, charset=CHARSET)
 
+    channels = set()
+    prepared_tracks = []
+    for track in score["tracks"]:
+        if track["muted"]:
+            continue
+        ch = track["channel"]
+        if ch in channels:
+            raise ValueError("Unmuted tracks with duplicate MIDI channels cannot be exported safely")
+        channels.add(ch)
+        timed_notes = [(item, *_note_ticks(item, tempos)) for item in track["notes"]]
+        pitches = {}
+        for item, start, end in timed_notes:
+            pitches.setdefault(item["pitch"], []).append((start, end))
+        for intervals in pitches.values():
+            previous_end = -1
+            for start, end in sorted(intervals):
+                if start < previous_end:
+                    raise ValueError("Same-pitch overlapping notes cannot be exported unambiguously to MIDI")
+                previous_end = max(previous_end, end)
+        prepared_tracks.append((track, timed_notes))
+
+    mid = mido.MidiFile(type=1, ticks_per_beat=PPQ, charset=CHARSET)
     tempo_events: list[tuple] = [(0, _HEADER, 0, mido.MetaMessage("track_name", name="Tempo")),
                                  (0, _HEADER, 1, mido.MetaMessage("time_signature", numerator=4, denominator=4))]
     for tick, tempo in zip(tempo_ticks(tempos, PPQ), tempos):
         tempo_events.append((tick, _HEADER, 2, mido.MetaMessage("set_tempo", tempo=_microseconds_per_beat(tempo.bpm))))
     mid.tracks.append(_to_track(tempo_events, end_tick))
 
-    for track in score["tracks"]:
-        if track["muted"]:
-            continue
+    for track, timed_notes in prepared_tracks:
         ch = track["channel"]
         events: list[tuple] = [
             (0, _HEADER, -3, mido.MetaMessage("track_name", name=track["name"])),
@@ -85,10 +108,9 @@ def score_to_midi_bytes(score: Mapping[str, Any]) -> bytes:
             (0, _HEADER, -1, mido.Message("control_change", channel=ch, control=7, value=track["volume"])),
             (0, _HEADER, 0, mido.Message("control_change", channel=ch, control=10, value=track["pan"])),
         ]
-        for note in track["notes"]:
-            start, end = _note_ticks(note, tempos)
-            events.append((start, _NOTE_ON, note["pitch"], mido.Message("note_on", channel=ch, note=note["pitch"], velocity=note["velocity"])))
-            events.append((end, _NOTE_OFF, note["pitch"], mido.Message("note_off", channel=ch, note=note["pitch"], velocity=0)))
+        for item, start, end in timed_notes:
+            events.append((start, _NOTE_ON, item["pitch"], mido.Message("note_on", channel=ch, note=item["pitch"], velocity=item["velocity"])))
+            events.append((end, _NOTE_OFF, item["pitch"], mido.Message("note_off", channel=ch, note=item["pitch"], velocity=0)))
         mid.tracks.append(_to_track(events, end_tick))
 
     buf = io.BytesIO()
@@ -124,6 +146,8 @@ def midi_bytes_to_score(data: bytes, *, duration_ms: int, seed: str = "") -> dic
 
     Notes starting at or after the end are dropped and notes running past it
     are shortened; ids are UUIDv5 of ``seed`` and the track/note index.
+    A positive note-on for an already-open channel/pitch is rejected rather
+    than pairing the overlapping onsets and note-offs ambiguously.
     """
     mid = mido.MidiFile(file=io.BytesIO(data), charset=CHARSET)
     ppq = mid.ticks_per_beat
@@ -146,7 +170,10 @@ def midi_bytes_to_score(data: bytes, *, duration_ms: int, seed: str = "") -> dic
             elif msg.type == "control_change" and msg.control == 10:
                 pan = msg.value
             elif msg.type == "note_on" and msg.velocity > 0:
-                open_notes.setdefault((msg.channel, msg.note), []).append((tick, msg.velocity))
+                key = (msg.channel, msg.note)
+                if open_notes.get(key):
+                    raise ValueError("Same-pitch overlapping notes cannot be imported unambiguously from MIDI")
+                open_notes.setdefault(key, []).append((tick, msg.velocity))
             elif msg.type in ("note_on", "note_off") and open_notes.get((msg.channel, msg.note)):
                 start_tick, velocity = open_notes[(msg.channel, msg.note)].pop(0)
                 start = tick_to_ms(start_tick, tempos, ppq)

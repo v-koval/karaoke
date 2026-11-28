@@ -1,3 +1,4 @@
+import copy
 import json
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
@@ -8,7 +9,7 @@ import pytest
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.domain import validate_score
 from karaoke_worker.score import builder, model_midi
-from karaoke_worker.score.midi import midi_bytes_to_score
+from karaoke_worker.score.midi import midi_bytes_to_score, score_to_midi_bytes
 from karaoke_worker.score.model_draft import SourceInstrument, build_model_score, group_sources, read_model_midi
 
 
@@ -366,3 +367,68 @@ def test_model_score_exports_include_audible_tracks_and_exclude_muted_vocal(tmp_
     root = ET.fromstring(musicxml)
     assert [element.text for element in root.iter("part-name")] == ["Electric Bass (finger)", "Drums"]
     assert b"Vocal melody (reference)" not in musicxml
+
+
+@pytest.mark.parametrize("messages", [
+    [  # Nested: A 0-1000, B 0-250.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=100, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=110),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=330),
+    ],
+    [  # Crossing: A 0-500, B 250-750.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=100, time=110),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=110),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+    ],
+])
+def test_model_score_rejects_ambiguous_same_pitch_raw_overlaps(tmp_path, messages):
+    raw = tmp_path / "ambiguous.mid"
+    _write_midi(raw, messages)
+
+    with pytest.raises(StageError) as error:
+        build_model_score(**model_score_kwargs(raw, []))
+
+    assert error.value.code == "invalid_output"
+    assert error.value.retryable is False
+    assert error.value.message == "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch"
+
+
+def test_raw_midi_allows_nonoverlapping_attacks_and_zero_velocity_closure(tmp_path):
+    raw = tmp_path / "repeated.mid"
+    _write_midi(raw, [
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=0, time=220),
+        mido.Message("note_on", channel=0, note=60, velocity=90, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+    ])
+
+    sources, warnings = read_model_midi(raw, duration_ms=2000)
+
+    assert sources[0].notes == [
+        note(pitch=60, start=0, duration=500, velocity=80),
+        note(pitch=60, start=500, duration=500, velocity=90),
+    ]
+    assert warnings == []
+
+
+def test_unmuted_vocal_channel_conflict_is_rejected_only_for_edited_export(tmp_path):
+    raw = raw_model_midi(tmp_path / "three-sources.mid", [
+        decoded_note(pitch=40, program=0),
+        decoded_note(pitch=43, program=25),
+        decoded_note(pitch=45, program=33),
+    ])
+    score, _ = build_model_score(**model_score_kwargs(raw, [note(72)]))
+
+    assert [track["channel"] for track in score["tracks"]] == [0, 1, 2, 9, 2]
+    assert score["tracks"][-1]["muted"] is True
+    assert score_to_midi_bytes(score)
+    edited = copy.deepcopy(score)
+    edited["tracks"][-1]["muted"] = False
+    validate_score(edited)
+
+    with pytest.raises(ValueError) as error:
+        score_to_midi_bytes(edited)
+
+    assert str(error.value) == "Unmuted tracks with duplicate MIDI channels cannot be exported safely"

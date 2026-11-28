@@ -1,4 +1,8 @@
-"""Map the application-owned raw MR-MT3 MIDI into canonical score tracks."""
+"""Map application-owned raw MR-MT3 MIDI into canonical score tracks.
+
+A positive note-on for an already-open channel/pitch is rejected: standard
+MIDI cannot identify which onset a later same-pitch note-off closes.
+"""
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -140,8 +144,15 @@ def read_model_midi(path, *, duration_ms):
                 program = message.program
                 program_established = True
             elif message.type == "note_on" and message.velocity > 0:
+                key = (message.channel, message.note)
+                if open_notes.get(key):
+                    raise StageError(
+                        "invalid_output",
+                        "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch",
+                        False,
+                    )
                 program_used = True
-                open_notes.setdefault((message.channel, message.note), []).append((absolute, message.velocity))
+                open_notes.setdefault(key, []).append((absolute, message.velocity))
             elif message.type == "note_off" or (message.type == "note_on" and message.velocity == 0):
                 openings = open_notes.get((message.channel, message.note))
                 if openings:
