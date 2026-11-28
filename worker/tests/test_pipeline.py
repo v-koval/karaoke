@@ -797,6 +797,13 @@ def test_score_transcriber_settings_and_timeouts_are_validated(tmp_path):
             Settings.from_env(env)
 
 
+@pytest.mark.parametrize("name", ["KARAOKE_MR_MT3_TIMEOUT_S", "KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S"])
+@pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
+def test_mr_mt3_timeouts_must_be_finite(name, value):
+    with pytest.raises(SystemExit):
+        Settings.from_env({name: value})
+
+
 def test_transcribe_score_rejects_invalid_job_transcriber(client, settings, separated, fake_bp, fake_rhythm, fake_mr_mt3):
     with pytest.raises(StageError) as info:
         run("transcribe_score", client, settings, score_job(separated, parameters={"score_transcriber": "auto"}))

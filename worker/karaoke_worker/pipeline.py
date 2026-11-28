@@ -44,6 +44,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -109,7 +110,7 @@ class Settings:
                 value = kind(raw)
             except ValueError:
                 raise SystemExit(f"{name} must be a positive number") from None
-            if value <= 0:
+            if not math.isfinite(value) or value <= 0:
                 raise SystemExit(f"{name} must be a positive number")
             return value
 
