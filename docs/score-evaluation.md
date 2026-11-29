@@ -1,0 +1,181 @@
+# Score model evaluation and rollout decision
+
+## Decision
+
+**The deployment default remains `basic_pitch`.** MR-MT3 remains available only
+as the experimental `mr_mt3` selection. No configuration default was changed.
+The synthetic global-improvement gate passed, but the per-family gate failed
+and manual user-song A/B was not performed. All six gates must pass together;
+synthetic scores alone cannot promote the candidate.
+
+This run used no user songs, no user-song names or observations, no public
+packages, and no external inference API. In particular,
+`manual_ab_confirmed=False` and `user_song_count=0`.
+
+## Reproduce the synthetic run
+
+Run from the repository root in the locked Linux CPU worker environment. The
+SoundFont and the pinned MR-MT3 checkpoint must already exist locally; no
+SoundFont or checkpoint is stored in git. For this evidence run the checkpoint
+was `/models/mr-mt3/b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f/mt3.pth`
+with that exact SHA-256. The SoundFont SHA-256 was
+`74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0`.
+
+```sh
+export KARAOKE_EVAL_SOUNDFONT=/absolute/path/to/FluidR3_GM.sf2
+export KARAOKE_MR_MT3_CACHE_DIR=/models/mr-mt3
+export HF_HUB_OFFLINE=1
+uv run --locked --directory worker python ../scripts/evaluate_score_models.py \
+  --soundfont "$KARAOKE_EVAL_SOUNDFONT" \
+  --models basic_pitch mr_mt3
+```
+
+The actual run used the production Linux amd64 worker image with `--network
+none`, the verified local model-cache volume mounted at `/models`, and the
+repository mounted at `/src`. `UV_NO_SYNC=1` kept the already locked image
+environment unchanged. The evaluator command inside that environment was
+exactly the command above. Both `pop_backbeat` and `overlapping_ranges` were
+processed by both models, with no hidden Basic Pitch fallback.
+
+Reports are local and ignored by git:
+
+- `.data/score-evaluation/20261129T214047Z/report.json`
+- `.data/score-evaluation/20261129T214047Z/report.md`
+- `.data/score-evaluation/task14-cli.log`
+
+A new run creates a new timestamped directory under `.data/score-evaluation/`
+and never overwrites an earlier report. The JSON report contains every
+per-case, global and family onset/onset+offset metric, micro and macro values,
+counts and resources; the Markdown report is self-contained.
+
+For a later manual A/B, repeat `--song "$KARAOKE_EVAL_SONG"` for each locally
+supplied song. Keep all checklist observations in that run's ignored output
+directory. Do not commit song paths, names or observations, and do not publish
+packages. Manual comparison must cover missing/extra notes, bass octaves,
+kick/snare/hi-hat, instrument assignment and FluidSynth preview on identical
+fragments. Until that comparison confirms an advantage and no systematic
+instrument-mapping errors, `manual_ab_confirmed` remains false.
+
+## Metric definitions and tolerances
+
+- **Onset match:** exact MIDI pitch and an absolute onset difference of at
+  most **50 ms**. Candidate pairs are greedily matched one-to-one in
+  deterministic order (smallest onset difference, then stable note ordering).
+- **Onset+offset match:** the same onset rule, plus an absolute note-end
+  difference of at most **max(100 ms, 20% of the reference duration)**.
+- **TP / extra / missing:** TP is a one-to-one match; FP is an unmatched
+  predicted note (extra); FN is an unmatched reference note (missing).
+- **Octave errors:** after exact-pitch matching, otherwise-unmatched notes
+  within the onset tolerance whose pitch differs by a nonzero multiple of 12
+  are matched one-to-one as octave diagnostics. They never count as TP.
+- **Precision / recall / F1:** `TP/(TP+FP)`, `TP/(TP+FN)`, and their harmonic
+  mean. Undefined values are JSON `null` (`n/a` in Markdown); zero precision
+  and recall with defined denominators gives F1 zero.
+- **Micro:** sum TP/FP/FN/octave counts across fixtures, then calculate
+  metrics from those totals. **Macro:** arithmetic mean of the defined
+  per-fixture precision/recall/F1 values; undefined entries are excluded.
+- **Families:** channel 9 is Drums; GM programs 32–39 are Bass, 24–31 Guitar,
+  0–7 Keyboard, and everything else Other. A family without reference notes is
+  not applicable to the family-loss gate.
+- **Resources:** wall time is model transcription time in milliseconds.
+  Candidate peak RSS is the bounded inference subprocess's peak resident set
+  in bytes. Baseline peak RSS is not collected and is reported as `n/a`.
+
+## Actual synthetic results
+
+### Per fixture
+
+| Fixture | Model | Onset F1 | Onset+offset F1 | TP | Extra (FP) | Missing (FN) | Octave | Wall ms | Peak RSS bytes |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| pop_backbeat | basic_pitch | 0.496815 | 0.331210 | 39 | 55 | 24 | 3 | 23538 | n/a |
+| pop_backbeat | mr_mt3 | 0.676056 | 0.197183 | 48 | 31 | 15 | 10 | 23039 | 974827520 |
+| overlapping_ranges | basic_pitch | 0.500000 | 0.285714 | 42 | 57 | 27 | 3 | 18061 | n/a |
+| overlapping_ranges | mr_mt3 | 0.635135 | 0.189189 | 47 | 32 | 22 | 11 | 22100 | 974561280 |
+
+### Global micro
+
+| Model | Metric | TP | Extra (FP) | Missing (FN) | Octave | Precision | Recall | F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| basic_pitch | onset | 81 | 112 | 51 | 6 | 0.419689 | 0.613636 | 0.498462 |
+| basic_pitch | onset+offset | 50 | 143 | 82 | 0 | 0.259067 | 0.378788 | 0.307692 |
+| mr_mt3 | onset | 95 | 63 | 37 | 21 | 0.601266 | 0.719697 | 0.655172 |
+| mr_mt3 | onset+offset | 28 | 130 | 104 | 0 | 0.177215 | 0.212121 | 0.193103 |
+
+Global micro onset F1 increased by **15.671088 percentage points**. Global
+micro onset+offset F1 changed by **-11.458886 points**.
+
+### Global macro
+
+| Model | Onset P / R / F1 | Onset+offset P / R / F1 |
+|---|---|---|
+| basic_pitch | 0.419568 / 0.613872 / 0.498408 | 0.259510 / 0.380262 / 0.308462 |
+| mr_mt3 | 0.601266 / 0.721532 / 0.655596 | 0.177215 / 0.212560 / 0.193186 |
+
+### Family micro
+
+The two F1 columns after each model are onset and onset+offset. Counts are
+onset TP/FP/FN; the JSON report also contains onset+offset counts and octave
+diagnostics for every family.
+
+| Family | basic_pitch TP/FP/FN | basic_pitch onset / onset+offset F1 | mr_mt3 TP/FP/FN | mr_mt3 onset / onset+offset F1 | Onset delta (points) |
+|---|---:|---:|---:|---:|---:|
+| Bass | 24/16/0 | 0.750000 / 0.656250 | 0/25/24 | 0.000000 / 0.000000 | -75.000000 |
+| Drums | 14/30/34 | 0.304348 / 0.304348 | 48/28/0 | 0.774194 / 0.096774 | +46.984572 |
+| Guitar | 0/0/30 | n/a / n/a | 24/3/6 | 0.842105 / 0.245614 | n/a (new defined coverage) |
+| Keyboard | 16/93/8 | 0.240602 / 0.075188 | 14/16/10 | 0.518519 / 0.444444 | +27.791701 |
+| Other | 0/0/6 | n/a / n/a | 0/0/6 | n/a / n/a | n/a (required comparison undefined) |
+
+### Family macro F1
+
+| Family | basic_pitch onset / onset+offset | mr_mt3 onset / onset+offset |
+|---|---:|---:|
+| Bass | 0.750733 / 0.657869 | 0.000000 / 0.000000 |
+| Drums | 0.304348 / 0.304348 | 0.775000 / 0.096875 |
+| Guitar | n/a / n/a | 0.840741 / 0.244444 |
+| Keyboard | 0.241270 / 0.076190 | 0.516667 / 0.450000 |
+| Other | n/a / n/a | n/a / n/a |
+
+The candidate's 23 Bass octave diagnostics in the micro onset report explain
+part of the Bass exact-pitch failure; octave errors are deliberately not
+converted into true positives.
+
+## Six default gates
+
+| # | Required condition | Actual evidence | Status |
+|---|---|---|---|
+| 1 | Synthetic micro onset-F1 gain is at least 5 percentage points. | Gain +15.671088 points. | **CONFIRMED** |
+| 2 | Every reference family loses at most 2 onset-F1 points; families without reference notes are N/A. | Bass -75.000000 points. Other has six reference notes but neither model produced a predicted note, so the required defined comparison failed. Drums, Guitar and Keyboard did not fail. | **FAILED** |
+| 3 | Manual user-song A/B confirms the advantage and no systematic mapping errors. | No user songs were supplied; `manual_ab_confirmed=False`. | **UNCONFIRMED** |
+| 4 | Inference-code and exact checkpoint licenses are checked and recorded. | `docs/model-licenses.md` records mt3-infer and vendored MR-MT3 code notices, the pinned checkpoint revision/hash, and the checkpoint model card's MIT declaration with its limitation. No new unsupported claim was added. | **CONFIRMED** |
+| 5 | Linux CPU worker image builds reproducibly from lockfiles. | Final Task14 `docker build -f deploy/worker.Dockerfile -t karaoke-worker:local .` exited 0; the image imported all adapters, verified the CPU PyTorch wheel, decoded/analysed audio, and passed the FluidSynth/FFmpeg/espeak smoke checks. | **CONFIRMED** |
+| 6 | Real slow candidate and existing recovery/package regressions pass. | Real recovery 5/5; both Basic Pitch package cases 2/2; final full Russian-audio MR-MT3 candidate case 1/1, including preview, publication, manifest/hashes and source-audio exclusion. | **CONFIRMED** |
+
+The raw runner records only its automatic metric result and conservatively
+leaves every non-metric gate false. The confirmed license/build/regression
+statuses above come from the subsequent evidence in this document; the raw
+report was not rewritten.
+
+Gates 2 and 3 independently require the default to remain `basic_pitch` even
+if every later environment/regression gate passes.
+
+## Regression evidence
+
+All commands ran against final production HEAD
+`10467bdbaba673be9b0e430d806a0e535094a237`, without changing defaults.
+
+| Check | Command / scope | Result |
+|---|---|---|
+| Go unit | `go test ./...` | PASS |
+| Go integration | `go test ./... -tags=integration -count=1` | PASS |
+| Worker fast | `uv run --locked --directory worker pytest -m 'not slow' --strict-markers` | 897 passed, 1 skipped, 19 deselected |
+| Frontend | Node 22.23.5, `npm test && npm run build` in `web/` | PASS (24 files, 349 tests; build exit 0). First run had one 5 s timeout during the concurrent Docker build; unchanged rerun passed, final verification took 11.13 s. |
+| Compose | `docker compose -f deploy/docker-compose.yml config --quiet` | PASS |
+| Linux worker build | `docker build -f deploy/worker.Dockerfile -t karaoke-worker:local .` | PASS (exit 0; locked CPU image and runtime smoke checks) |
+| Real recovery | `worker/tests/test_recovery_real.py -m slow` on an isolated Compose stack | PASS (5/5, 50.19 s) |
+| Real baseline packages | Both `worker/tests/test_real_pipeline.py -m slow` cases with Basic Pitch | PASS (2/2, 220.06 s) |
+| Real candidate package | Full `ru-audio.wav` case with `KARAOKE_ACCEPT_SCORE_TRANSCRIBER=mr_mt3` | PASS (1/1, 136.88 s; pinned checkpoint/raw MIDI/package assertions) |
+| Baseline browser | Task13 Chromium/Firefox/WebKit acceptance, 7 passed | Not rerun: Task14 changes no frontend behavior; default remains Basic Pitch |
+
+Local command logs are under ignored `.data/score-evaluation/` with the
+`task14-` prefix. Isolated Compose projects are stopped without `-v`; the
+original Karaoke, ProdFlow and unrelated services are not touched.

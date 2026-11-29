@@ -132,9 +132,9 @@ Uploads are capped by `KARAOKE_MAX_SOUNDFONT_BYTES` (2 GiB).
 | Presigned browser URLs | upload 5 min, media 10 min | fixed |
 | Job lease / heartbeat / reaper | 15 min / 30 s / 30 s | fixed |
 | Automatic attempts | 3; retryable failures wait 2 s after attempt 1 and 4 s after attempt 2 (exponential, capped at 30 s) | fixed |
-| Stage time limits (worker) | FFmpeg 900 s, Demucs 3600 s, Whisper 3600 s, Basic Pitch 1800 s per stem, FluidSynth 1800 s | `KARAOKE_*_TIMEOUT_S` worker variables |
+| Stage time limits (worker) | FFmpeg 900 s, Demucs 3600 s, Whisper 3600 s, Basic Pitch 1800 s per stem, MR-MT3 7200 s, FluidSynth 1800 s | `KARAOKE_*_TIMEOUT_S` worker variables; MR-MT3 uses `KARAOKE_MR_MT3_TIMEOUT_S` |
 | Whisper CPU threads | 4 in Compose | `KARAOKE_WHISPER_CPU_THREADS` |
-| Pipeline models | Whisper `small`, Demucs `htdemucs` | `KARAOKE_ASR_WHISPER_MODEL`, `KARAOKE_DEMUCS_MODEL` (API: copied into each new pipeline's job parameters; the job outputs record the model used) |
+| Pipeline models | Whisper `small`, Demucs `htdemucs`; score transcriber `basic_pitch` (default), `mr_mt3` (experimental) | `KARAOKE_ASR_WHISPER_MODEL`, `KARAOKE_DEMUCS_MODEL`, `KARAOKE_SCORE_TRANSCRIBER` (API: copied into each new pipeline's job parameters; the job outputs record the model used) |
 
 A timed-out stage is killed and fails with a structured error; nothing loops
 silently. A lost lease stops the worker's subprocesses at the next check.
@@ -202,15 +202,31 @@ Whisper 2.6 MB of metadata + ~75 MB blobs, htdemucs ~80 MB, small Whisper
 ~460 MB), `NUMBA_CACHE_DIR=/models/numba` (librosa's compiled functions; the
 installed package directory is read-only for the worker user),
 `TORCH_HOME=/models/torch`. The first job of each model downloads it (needs
-internet once). To prefetch:
+internet once). The experimental MR-MT3 checkpoint is content-addressed at
+`/models/mr-mt3/<sha256>/mt3.pth`; the pinned SHA-256 is recorded in
+[Model licenses](model-licenses.md). To prefetch:
 
 ```sh
 $C run --rm worker python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
 $C run --rm worker python -c "from demucs.pretrained import get_model; get_model('htdemucs')"
+docker compose -f deploy/docker-compose.yml run --rm worker python -c \
+  "from pathlib import Path; from karaoke_worker.adapters.mr_mt3 import ensure_checkpoint; print(ensure_checkpoint(Path('/models/mr-mt3')))"
 ```
+
+The official MR-MT3 prefetch command above requires network access on its first
+download. A download failure is retryable `model_download_failed`. A SHA-256
+mismatch is deterministic `model_integrity`: the adapter deletes the corrupt
+cache entry, and only a later retry may download it again. MR-MT3 has no
+automatic Basic Pitch fallback; any model error fails that pipeline.
 
 Afterwards the stack runs offline (`HF_HUB_OFFLINE=1` may be added to the
 worker environment). Deleting the volume only costs a re-download.
+
+The selected score transcriber is immutable for a pipeline, including retries.
+To use another model, upload the source again to create a new pipeline. To
+roll back experimental rollout for new pipelines, recreate the API and worker
+with `KARAOKE_SCORE_TRANSCRIBER=basic_pitch`; existing jobs keep their recorded
+model and checkpoint identity.
 
 ## Logs
 
@@ -456,6 +472,7 @@ packages stay private.
 | `internal_error` "Unexpected worker error (TypeError)" right after a stage | Started the worker some other way than the image `CMD`; `python -m karaoke_worker.main` is supported since the entry point delegates to the package module. The log shows the failing frames. |
 | Jobs fail or flap although the worker looks idle | Another worker process (for example a forgotten `docker run` debug container) is claiming jobs: `docker ps --filter ancestor=karaoke-worker:local`. Exactly one worker per stack. |
 | `model_download_failed` (retryable) | No internet on first use of a model; prefetch into `model-cache` (see above). |
+| `model_integrity` (deterministic) | The pinned MR-MT3 checkpoint hash did not match. The adapter deleted that corrupt cache entry; retry after network access is available, or run the official prefetch command. It never switches to Basic Pitch. |
 | Stage stays at the same progress | Long CPU stage; the job's heartbeat keeps it leased. Check `$C logs worker`; a dead worker's job is reclaimed after 15 min. |
 | Package video shows "Не удалось загрузить видео" | Storage is unreachable from the device or the URL could not be refreshed (expired URLs are refreshed automatically); "Перезагрузить видео" resolves a fresh one from `GET /v1/packages/{id}/file-url/video/final.mp4` and resumes at the same position. Check `KARAOKE_S3_PUBLIC_ENDPOINT` and CORS. |
 | `409 duplicate_soundfont` | The same SoundFont is already imported (`existing_id` in the answer). |
