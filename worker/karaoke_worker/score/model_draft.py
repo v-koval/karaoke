@@ -1,7 +1,8 @@
 """Map application-owned raw MR-MT3 MIDI into canonical score tracks.
 
-A positive note-on for an already-open channel/pitch is rejected: standard
-MIDI cannot identify which onset a later same-pitch note-off closes.
+A positive note-on for an already-open channel/pitch is rejected unless it
+has the identical tick and velocity. Other overlapping onsets are ambiguous
+because standard MIDI cannot identify which onset a later note-off closes.
 """
 from __future__ import annotations
 
@@ -128,6 +129,7 @@ def read_model_midi(path, *, duration_ms):
         program_used = False
         absolute = 0
         open_notes = {}
+        duplicate_offsets = {}
         raw_notes = []
 
         for message in track:
@@ -145,18 +147,31 @@ def read_model_midi(path, *, duration_ms):
                 program_established = True
             elif message.type == "note_on" and message.velocity > 0:
                 key = (message.channel, message.note)
-                if open_notes.get(key):
+                opening = (absolute, message.velocity)
+                openings = open_notes.get(key)
+                if openings and openings[0] != opening:
                     raise StageError(
                         "invalid_output",
                         "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch",
                         False,
                     )
                 program_used = True
-                open_notes.setdefault(key, []).append((absolute, message.velocity))
+                open_notes.setdefault(key, []).append(opening)
             elif message.type == "note_off" or (message.type == "note_on" and message.velocity == 0):
-                openings = open_notes.get((message.channel, message.note))
+                key = (message.channel, message.note)
+                openings = open_notes.get(key)
                 if openings:
-                    start_tick, velocity = openings.pop(0)
+                    start_tick, velocity = openings[0]
+                    duplicate_key = (*key, start_tick, velocity)
+                    previous_offset = duplicate_offsets.get(duplicate_key)
+                    if previous_offset is not None and previous_offset != absolute:
+                        raise StageError(
+                            "invalid_output",
+                            "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch",
+                            False,
+                        )
+                    duplicate_offsets[duplicate_key] = absolute
+                    openings.pop(0)
                     raw_notes.append(SimpleNamespace(
                         pitch=message.note,
                         start=mido.tick2second(start_tick, PPQ, TEMPO),
@@ -169,6 +184,20 @@ def read_model_midi(path, *, duration_ms):
             continue
         notes, note_warnings = notes_from_midi_notes(raw_notes, duration_ms=duration_ms)
         warnings.extend(note_warnings)
+        unique_notes = []
+        seen = set()
+        for item in notes:
+            identity = (item["pitch"], item["start_ms"], item["duration_ms"], item["velocity"])
+            if identity not in seen:
+                seen.add(identity)
+                unique_notes.append(item)
+        deduplicated = len(notes) - len(unique_notes)
+        if deduplicated:
+            warnings.append({
+                "code": "notes_deduplicated",
+                "message": f"{deduplicated} redundant raw MIDI duplicate note(s) were collapsed",
+            })
+            notes = unique_notes
         if rejected:
             warnings.append({
                 "code": "notes_rejected",

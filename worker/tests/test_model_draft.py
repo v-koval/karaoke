@@ -395,6 +395,126 @@ def test_model_score_rejects_ambiguous_same_pitch_raw_overlaps(tmp_path, message
     assert error.value.message == "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch"
 
 
+def test_raw_midi_collapses_exact_duplicate_triplet_with_accurate_warning(tmp_path):
+    raw = tmp_path / "exact-duplicates.mid"
+    _write_midi(raw, [
+        mido.Message("program_change", channel=0, program=4, time=0),
+        mido.Message("note_on", channel=0, note=69, velocity=127, time=0),
+        mido.Message("note_on", channel=0, note=69, velocity=127, time=0),
+        mido.Message("note_on", channel=0, note=69, velocity=127, time=0),
+        mido.Message("note_off", channel=0, note=69, velocity=0, time=220),
+        mido.Message("note_off", channel=0, note=69, velocity=0, time=0),
+        mido.Message("note_off", channel=0, note=69, velocity=0, time=0),
+    ])
+    original_bytes = raw.read_bytes()
+
+    sources, warnings = read_model_midi(raw, duration_ms=2000)
+
+    assert sources == [SourceInstrument(0, 4, 0, [note(pitch=69, duration=500, velocity=127)])]
+    assert warnings == [{
+        "code": "notes_deduplicated",
+        "message": "2 redundant raw MIDI duplicate note(s) were collapsed",
+    }]
+    assert raw.read_bytes() == original_bytes
+
+
+def test_model_score_real_shaped_duplicate_is_deterministic_and_exports(tmp_path):
+    raw = tmp_path / "real-shaped-duplicate.mid"
+    mid = mido.MidiFile(ticks_per_beat=model_midi.PPQ)
+    mid.tracks.extend(mido.MidiTrack() for _ in range(4))
+    track = mido.MidiTrack()
+    track.extend([
+        mido.Message("program_change", channel=0, program=4, time=0),
+        mido.Message("note_on", channel=0, note=69, velocity=127, time=1943),
+        mido.Message("note_on", channel=0, note=69, velocity=127, time=0),
+        mido.Message("note_off", channel=0, note=69, velocity=0, time=4),
+        mido.Message("note_off", channel=0, note=69, velocity=0, time=0),
+    ])
+    mid.tracks.append(track)
+    mid.save(raw)
+    original_bytes = raw.read_bytes()
+    kwargs = model_score_kwargs(raw, []) | {"duration_ms": 5000}
+
+    first, first_warnings = build_model_score(**kwargs)
+    second, second_warnings = build_model_score(**kwargs)
+
+    assert first == second
+    assert first_warnings == second_warnings
+    validate_score(first)
+    identity = f"{kwargs['seed']}:mr_mt3:{'c' * 64}"
+    model = next(track for track in first["tracks"] if track["name"] == "Electric Piano 1")
+    assert model["notes"] == [{
+        "id": builder.note_id(identity, "source:4:0:4", 0),
+        "pitch": 69, "start_ms": 4416, "duration_ms": 9, "velocity": 127,
+    }]
+    assert first_warnings[0] == {
+        "code": "notes_deduplicated",
+        "message": "1 redundant raw MIDI duplicate note(s) were collapsed",
+    }
+    paths = builder.write_exports(first, tmp_path / "exports")
+    exported = midi_bytes_to_score(paths["midi"].read_bytes(), duration_ms=5000)
+    assert [(item["pitch"], item["start_ms"], item["duration_ms"], item["velocity"])
+            for track in exported["tracks"] for item in track["notes"]] == [(69, 4416, 9, 127)]
+    assert raw.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("messages", [
+    [  # Same onset and offset, but a different velocity is not an exact duplicate.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=81, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=0),
+    ],
+    [  # Equal simultaneous onsets with different offsets remain ambiguous.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=110),
+    ],
+    [  # Same-tick event interleaving must not bypass the different-offset check.
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+    ],
+])
+def test_raw_midi_rejects_nonidentical_simultaneous_onsets(tmp_path, messages):
+    raw = tmp_path / "nonidentical-duplicates.mid"
+    _write_midi(raw, messages)
+
+    with pytest.raises(StageError) as error:
+        read_model_midi(raw, duration_ms=2000)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+    assert error.value.message == "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch"
+
+
+def test_raw_midi_deduplication_preserves_touching_and_different_pitch_notes(tmp_path):
+    raw = tmp_path / "duplicates-and-neighbors.mid"
+    _write_midi(raw, [
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
+        mido.Message("note_on", channel=0, note=64, velocity=90, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=0),
+        mido.Message("note_off", channel=0, note=64, velocity=0, time=0),
+        mido.Message("note_on", channel=0, note=60, velocity=70, time=0),
+        mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
+    ])
+
+    sources, warnings = read_model_midi(raw, duration_ms=2000)
+
+    assert sources[0].notes == [
+        note(pitch=60, start=0, duration=500, velocity=80),
+        note(pitch=64, start=0, duration=500, velocity=90),
+        note(pitch=60, start=500, duration=500, velocity=70),
+    ]
+    assert warnings == [{
+        "code": "notes_deduplicated",
+        "message": "1 redundant raw MIDI duplicate note(s) were collapsed",
+    }]
+
+
 def test_raw_midi_allows_nonoverlapping_attacks_and_zero_velocity_closure(tmp_path):
     raw = tmp_path / "repeated.mid"
     _write_midi(raw, [
