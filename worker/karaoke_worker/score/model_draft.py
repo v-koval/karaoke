@@ -55,10 +55,17 @@ class TrackGroup:
     notes: list[dict]
 
 
-def _sorted_notes(members):
+def _sorted_unique_notes(members):
     notes = [dict(note) for member in members for note in member.notes]
     notes.sort(key=lambda note: (note["start_ms"], note["pitch"], note["duration_ms"], note["velocity"]))
-    return notes
+    unique_notes = []
+    seen = set()
+    for note in notes:
+        identity = (note["pitch"], note["start_ms"], note["duration_ms"], note["velocity"])
+        if identity not in seen:
+            seen.add(identity)
+            unique_notes.append(note)
+    return unique_notes, len(notes) - len(unique_notes)
 
 
 def group_sources(sources):
@@ -79,6 +86,7 @@ def group_sources(sources):
         selected = [(None, [source]) for source in pitched]
 
     groups = []
+    deduplicated = 0
     for index, (family, members) in enumerate(selected):
         if not merged:
             if len(members) != 1:
@@ -93,15 +101,24 @@ def group_sources(sources):
             role = f"family:{family}"
             name = GM_FAMILIES[family]
             program = members[0].program
-        groups.append(TrackGroup(role, name, program, AUDIBLE_CHANNELS[index], "pitched", _sorted_notes(members)))
+        notes, group_deduplicated = _sorted_unique_notes(members)
+        deduplicated += group_deduplicated
+        groups.append(TrackGroup(role, name, program, AUDIBLE_CHANNELS[index], "pitched", notes))
 
-    groups.append(TrackGroup("drums", "Drums", 0, 9, "drums", _sorted_notes(drums)))
+    drum_notes, drum_deduplicated = _sorted_unique_notes(drums)
+    deduplicated += drum_deduplicated
+    groups.append(TrackGroup("drums", "Drums", 0, 9, "drums", drum_notes))
     groups.sort(key=lambda group: group.channel)
     warnings = []
     if merged:
         warnings.append({
             "code": "instrument_tracks_merged",
-            "message": "MR-MT3 instrument tracks were merged by GM family; no notes were removed",
+            "message": "MR-MT3 instrument tracks were merged by GM family",
+        })
+    if deduplicated:
+        warnings.append({
+            "code": "notes_deduplicated",
+            "message": f"{deduplicated} redundant raw MIDI duplicate note(s) were collapsed",
         })
     return groups, warnings
 
@@ -184,20 +201,6 @@ def read_model_midi(path, *, duration_ms):
             continue
         notes, note_warnings = notes_from_midi_notes(raw_notes, duration_ms=duration_ms)
         warnings.extend(note_warnings)
-        unique_notes = []
-        seen = set()
-        for item in notes:
-            identity = (item["pitch"], item["start_ms"], item["duration_ms"], item["velocity"])
-            if identity not in seen:
-                seen.add(identity)
-                unique_notes.append(item)
-        deduplicated = len(notes) - len(unique_notes)
-        if deduplicated:
-            warnings.append({
-                "code": "notes_deduplicated",
-                "message": f"{deduplicated} redundant raw MIDI duplicate note(s) were collapsed",
-            })
-            notes = unique_notes
         if rejected:
             warnings.append({
                 "code": "notes_rejected",

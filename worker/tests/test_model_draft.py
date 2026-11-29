@@ -54,7 +54,7 @@ def test_sources_are_sorted_and_drums_merge_without_note_loss():
 
 def test_sixteen_sources_collapse_by_gm_family_and_warn():
     channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 0]
-    sources = [source(channel, 32 if index % 2 else 25, index)
+    sources = [source(channel, 32 if index % 2 else 25, index, [note(pitch=40 + index)])
                for index, channel in enumerate(channels)]
 
     groups, warnings = group_sources(sources)
@@ -66,10 +66,33 @@ def test_sixteen_sources_collapse_by_gm_family_and_warn():
     assert [warning["code"] for warning in warnings] == ["instrument_tracks_merged"]
 
 
+def test_merged_gm_family_deduplicates_across_sources_with_one_total_warning():
+    channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 0]
+    sources = [
+        source(channel, 32 if index % 2 else 25, index,
+               [note(pitch=60 if index in (0, 2) else 40 + index)])
+        for index, channel in enumerate(channels)
+    ]
+
+    groups, warnings = group_sources(sources)
+
+    guitar = next(group for group in groups if group.name == "Guitar")
+    assert len(guitar.notes) == 7
+    assert sum(len(group.notes) for group in groups) == 15
+    assert warnings == [
+        {
+            "code": "instrument_tracks_merged",
+            "message": "MR-MT3 instrument tracks were merged by GM family",
+        },
+        {"code": "notes_deduplicated", "message": "1 redundant raw MIDI duplicate note(s) were collapsed"},
+    ]
+
+
 def test_all_sixteen_families_overflow_to_other_without_losing_notes():
     channels = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 12, 13, 14, 15, 0]
     programs = [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120]
-    sources = [source(channel, program, index) for index, (channel, program) in enumerate(zip(channels, programs))]
+    sources = [source(channel, program, index, [note(pitch=40 + index)])
+               for index, (channel, program) in enumerate(zip(channels, programs))]
 
     groups, warnings = group_sources(sources)
     pitched = [group for group in groups if group.kind == "pitched"]
@@ -395,7 +418,7 @@ def test_model_score_rejects_ambiguous_same_pitch_raw_overlaps(tmp_path, message
     assert error.value.message == "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch"
 
 
-def test_raw_midi_collapses_exact_duplicate_triplet_with_accurate_warning(tmp_path):
+def test_exact_duplicate_triplet_deduplicates_at_group_boundary_with_accurate_warning(tmp_path):
     raw = tmp_path / "exact-duplicates.mid"
     _write_midi(raw, [
         mido.Message("program_change", channel=0, program=4, time=0),
@@ -407,11 +430,16 @@ def test_raw_midi_collapses_exact_duplicate_triplet_with_accurate_warning(tmp_pa
         mido.Message("note_off", channel=0, note=69, velocity=0, time=0),
     ])
     original_bytes = raw.read_bytes()
+    parsed_note = note(pitch=69, duration=500, velocity=127)
 
-    sources, warnings = read_model_midi(raw, duration_ms=2000)
+    sources, reader_warnings = read_model_midi(raw, duration_ms=2000)
+    groups, grouping_warnings = group_sources(sources)
 
-    assert sources == [SourceInstrument(0, 4, 0, [note(pitch=69, duration=500, velocity=127)])]
-    assert warnings == [{
+    assert sources == [SourceInstrument(0, 4, 0, [parsed_note, parsed_note, parsed_note])]
+    assert reader_warnings == []
+    assert len(groups[0].notes) == 1
+    assert groups[0].notes == [parsed_note]
+    assert grouping_warnings == [{
         "code": "notes_deduplicated",
         "message": "2 redundant raw MIDI duplicate note(s) were collapsed",
     }]
@@ -458,6 +486,39 @@ def test_model_score_real_shaped_duplicate_is_deterministic_and_exports(tmp_path
     assert raw.read_bytes() == original_bytes
 
 
+def test_model_score_deduplicates_separate_drum_sources_and_exports(tmp_path):
+    raw = tmp_path / "duplicate-drum-sources.mid"
+    mid = mido.MidiFile(ticks_per_beat=model_midi.PPQ)
+    for program in (0, 1):
+        track = mido.MidiTrack()
+        track.extend([
+            mido.Message("program_change", channel=9, program=program, time=0),
+            mido.Message("note_on", channel=9, note=38, velocity=90, time=0),
+            mido.Message("note_off", channel=9, note=38, velocity=0, time=220),
+        ])
+        mid.tracks.append(track)
+    mid.save(raw)
+    original_bytes = raw.read_bytes()
+
+    score, warnings = build_model_score(**model_score_kwargs(raw, [note(72)]))
+
+    validate_score(score)
+    drums = next(track for track in score["tracks"] if track["kind"] == "drums")
+    assert drums["notes"] == [{
+        "id": builder.note_id(f"{'ab' * 32}:mr_mt3:{'c' * 64}", "drums", 0),
+        "pitch": 38, "start_ms": 0, "duration_ms": 500, "velocity": 90,
+    }]
+    assert warnings == [{
+        "code": "notes_deduplicated",
+        "message": "1 redundant raw MIDI duplicate note(s) were collapsed",
+    }]
+    paths = builder.write_exports(score, tmp_path / "exports")
+    exported = midi_bytes_to_score(paths["midi"].read_bytes(), duration_ms=1000)
+    assert [(item["pitch"], item["start_ms"], item["duration_ms"], item["velocity"])
+            for track in exported["tracks"] for item in track["notes"]] == [(38, 0, 500, 90)]
+    assert raw.read_bytes() == original_bytes
+
+
 @pytest.mark.parametrize("messages", [
     [  # Same onset and offset, but a different velocity is not an exact duplicate.
         mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
@@ -489,7 +550,7 @@ def test_raw_midi_rejects_nonidentical_simultaneous_onsets(tmp_path, messages):
     assert error.value.message == "MR-MT3 raw MIDI has ambiguous overlapping notes on the same channel and pitch"
 
 
-def test_raw_midi_deduplication_preserves_touching_and_different_pitch_notes(tmp_path):
+def test_group_deduplication_preserves_touching_and_different_pitch_notes(tmp_path):
     raw = tmp_path / "duplicates-and-neighbors.mid"
     _write_midi(raw, [
         mido.Message("note_on", channel=0, note=60, velocity=80, time=0),
@@ -502,14 +563,17 @@ def test_raw_midi_deduplication_preserves_touching_and_different_pitch_notes(tmp
         mido.Message("note_off", channel=0, note=60, velocity=0, time=220),
     ])
 
-    sources, warnings = read_model_midi(raw, duration_ms=2000)
+    sources, reader_warnings = read_model_midi(raw, duration_ms=2000)
+    groups, grouping_warnings = group_sources(sources)
 
-    assert sources[0].notes == [
+    assert len(sources[0].notes) == 4
+    assert reader_warnings == []
+    assert groups[0].notes == [
         note(pitch=60, start=0, duration=500, velocity=80),
         note(pitch=64, start=0, duration=500, velocity=90),
         note(pitch=60, start=500, duration=500, velocity=70),
     ]
-    assert warnings == [{
+    assert grouping_warnings == [{
         "code": "notes_deduplicated",
         "message": "1 redundant raw MIDI duplicate note(s) were collapsed",
     }]
