@@ -209,7 +209,7 @@ internet once). The experimental MR-MT3 checkpoint is content-addressed at
 ```sh
 $C run --rm worker python -c "from faster_whisper import WhisperModel; WhisperModel('small', device='cpu', compute_type='int8')"
 $C run --rm worker python -c "from demucs.pretrained import get_model; get_model('htdemucs')"
-docker compose -f deploy/docker-compose.yml run --rm worker python -c \
+$C run --rm --no-deps worker python -c \
   "from pathlib import Path; from karaoke_worker.adapters.mr_mt3 import ensure_checkpoint; print(ensure_checkpoint(Path('/models/mr-mt3')))"
 ```
 

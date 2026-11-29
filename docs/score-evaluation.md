@@ -14,28 +14,48 @@ packages, and no external inference API. In particular,
 
 ## Reproduce the synthetic run
 
-Run from the repository root in the locked Linux CPU worker environment. The
-SoundFont and the pinned MR-MT3 checkpoint must already exist locally; no
-SoundFont or checkpoint is stored in git. For this evidence run the checkpoint
-was `/models/mr-mt3/b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f/mt3.pth`
-with that exact SHA-256. The SoundFont SHA-256 was
-`74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0`.
+An offline run needs all of these local prerequisites; a fresh cache containing
+only MR-MT3 is insufficient because every fixture is separated by Demucs
+before either score model runs:
+
+- The verified SoundFont, visible below the repository's ignored `.data/`
+  directory. This run used SHA-256
+  `74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0`.
+- A model cache with Demucs `htdemucs` already downloaded under `HF_HOME`
+  (`/models/hf` in the worker), **and** the pinned MR-MT3 checkpoint at
+  `/models/mr-mt3/b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f/mt3.pth`
+  with that exact SHA-256.
+- The locked Linux CPU worker image. No SoundFont or checkpoint is stored in
+  git.
+
+While networking is allowed, populate both model caches with the Demucs and
+MR-MT3 prefetch commands in [Operations: Model cache](operations.md#model-cache).
+Only then use the offline invocation below.
+
+This is the literal Task14 evidence-run container invocation on the Windows
+Git Bash host, formatted with shell continuations. The repository bind makes
+both the source and SoundFont visible under `/src`; the named cache volume
+already contained htdemucs and the pinned checkpoint. `UV_NO_SYNC=1` kept the
+already locked image environment unchanged:
 
 ```sh
-export KARAOKE_EVAL_SOUNDFONT=/absolute/path/to/FluidR3_GM.sf2
-export KARAOKE_MR_MT3_CACHE_DIR=/models/mr-mt3
-export HF_HUB_OFFLINE=1
-uv run --locked --directory worker python ../scripts/evaluate_score_models.py \
-  --soundfont "$KARAOKE_EVAL_SOUNDFONT" \
-  --models basic_pitch mr_mt3
+MSYS_NO_PATHCONV=1 docker run --rm --name karaoke-t14-eval --network none \
+  -v 'D:/Project/Karaoke:/src' \
+  -v karaoke-t13-mrmt3-20261128_model-cache:/models \
+  -e KARAOKE_EVAL_SOUNDFONT=/src/.data/score-evaluation/soundfont/FluidR3_GM.sf2 \
+  -e KARAOKE_MR_MT3_CACHE_DIR=/models/mr-mt3 \
+  -e HF_HUB_OFFLINE=1 \
+  -e UV_NO_SYNC=1 \
+  karaoke-t13-worker:local sh -lc \
+  'cd /src && uv run --locked --directory worker python ../scripts/evaluate_score_models.py --soundfont "$KARAOKE_EVAL_SOUNDFONT" --models basic_pitch mr_mt3'
 ```
 
-The actual run used the production Linux amd64 worker image with `--network
-none`, the verified local model-cache volume mounted at `/models`, and the
-repository mounted at `/src`. `UV_NO_SYNC=1` kept the already locked image
-environment unchanged. The evaluator command inside that environment was
-exactly the command above. Both `pop_backbeat` and `overlapping_ranges` were
-processed by both models, with no hidden Basic Pitch fallback.
+No `--entrypoint` override was used: the image had no custom entrypoint, and
+`sh -lc` replaced its default CMD. `cd /src` selected the working directory.
+For another host, substitute its repository path, populated cache volume and
+locally built worker image; retain the mounts, offline environment and inner
+evaluator command. Both `pop_backbeat` and `overlapping_ranges` were processed
+by both models with no hidden Basic Pitch fallback.
 
 Reports are local and ignored by git:
 
@@ -77,9 +97,15 @@ instrument-mapping errors, `manual_ab_confirmed` remains false.
 - **Families:** channel 9 is Drums; GM programs 32–39 are Bass, 24–31 Guitar,
   0–7 Keyboard, and everything else Other. A family without reference notes is
   not applicable to the family-loss gate.
-- **Resources:** wall time is model transcription time in milliseconds.
-  Candidate peak RSS is the bounded inference subprocess's peak resident set
-  in bytes. Baseline peak RSS is not collected and is reported as `n/a`.
+- **Resources:** wall times are milliseconds but have deliberately different
+  scopes. Basic Pitch `wall_ms` includes tempo estimation, all three Basic
+  Pitch stem transcriptions, drum onset analysis, canonical score construction
+  and exports. MR-MT3 `wall_ms` is only the adapter-reported MR-MT3 inference
+  elapsed time; it excludes shared Demucs separation, tempo/vocal processing,
+  canonical mapping and exports. The values are therefore **not equivalent
+  end-to-end timings** and are not used by a default gate. Candidate peak RSS
+  is the bounded inference subprocess's peak resident set in bytes. Baseline
+  peak RSS is not collected and is reported as `n/a`.
 
 ## Actual synthetic results
 
