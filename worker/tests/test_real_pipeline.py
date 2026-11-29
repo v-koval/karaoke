@@ -1,8 +1,9 @@
 """Real CPU acceptance against a running API + worker + PostgreSQL + MinIO.
 
 Nothing here is mocked: the fixture is uploaded through the API's presigned
-PUT, the worker container runs FFmpeg, Demucs, faster-whisper and Basic Pitch,
-and the published package is downloaded and checked byte for byte. The test
+PUT, the worker container runs FFmpeg, Demucs, faster-whisper and the selected
+Basic Pitch or pinned MR-MT3 score transcriber, and the published package is
+downloaded and checked byte for byte. The test
 plays the editor through the same revision API the UI uses (note, General
 MIDI program and word boundary edits), renders a preview and the package,
 and validates the package (schema, hashes, sizes, durations, streams) and
@@ -172,8 +173,10 @@ NOTE_PITCH, NEW_PROGRAM = 72, 40  # added C5; GM program 41 (Violin)
 
 
 def edited_track(score: dict) -> dict:
-    """The transcribed "Other" track the UI test edits (else the busiest audible pitched track)."""
-    pitched = [t for t in score["tracks"] if t["kind"] == "pitched" and not t["muted"]]
+    """An unmuted pitched track whose GM program can still change to the test target."""
+    pitched = [t for t in score["tracks"]
+               if t["kind"] == "pitched" and not t["muted"] and t["program"] != NEW_PROGRAM]
+    assert pitched, "No audible pitched track can demonstrate a GM program edit"
     return next((t for t in pitched if t["name"] == "Other"), None) or max(pitched, key=lambda t: len(t["notes"]))
 
 
@@ -260,6 +263,17 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     assert [j["kind"] for j in jobs] == PIPELINE and all(j["status"] == "succeeded" for j in jobs)
     for kind in PIPELINE:
         timings[kind] = seconds(by_kind[kind])
+    expected_transcriber = os.environ.get("KARAOKE_ACCEPT_SCORE_TRANSCRIBER", "basic_pitch")
+    score_output = by_kind["transcribe_score"]["output"]
+    assert score_output["score_transcriber"] == expected_transcriber
+    if expected_transcriber == "mr_mt3":
+        assert score_output["model"]["model_id"] == "mr_mt3"
+        assert score_output["model"]["device"] == "cpu"
+        assert len(score_output["model"]["checkpoint_sha256"]) == 64
+        assert score_output["model_midi"]["kind"] == "transcriber_midi"
+        assert score_output["model_midi"]["storage_key"].startswith(f"productions/{pid}/working/transcribe_score/")
+    else:
+        assert "model_midi" not in score_output
     lyrics_out = by_kind["transcribe_lyrics"]["output"]
     # The production language is the ASR hint and the configured tiny model ran.
     assert lyrics_out["language"] == language and lyrics_out["model"] == os.environ.get("KARAOKE_ACCEPT_WHISPER_MODEL", "tiny")
@@ -275,7 +289,7 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     assert rev["lyrics"]["language"] == language
     transcribed = [t for t in rev["score"]["tracks"] if t["kind"] == "pitched" and not t["muted"]]
     detected = sum(len(t["notes"]) for t in transcribed)
-    assert detected >= 1, "Basic Pitch found no note in the harmonic melody"
+    assert detected >= 1, "Score transcription found no audible pitched note"
     low = [w["text"] for line in rev["lyrics"]["lines"] for w in line["words"] if (w.get("confidence") or 1) < 0.5]
     words = [w["text"] for line in rev["lyrics"]["lines"] for w in line["words"]]
 
@@ -308,9 +322,9 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     noted = save(same, add_note(same["score"]), same["lyrics"], "acceptance: add a note")
     note_only = render_preview(noted, "note")
     lyrics, edited_word = edit_word(noted["lyrics"])
+    track_name = edited_track(noted["score"])["name"]
     child = save(noted, change_program(noted["score"]), lyrics, "acceptance: GM program and word boundary")
     edited = render_preview(child, "edited")
-    track_name = edited_track(child["score"])["name"]
     audio_diff = {"control": relative_difference(baseline, control), "note": relative_difference(baseline, note_only),
                   "program": relative_difference(note_only, edited), "edited": relative_difference(baseline, edited)}
     for name, rendered in (("baseline", baseline), ("note", note_only), ("edited", edited)):
@@ -333,6 +347,7 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     pkg_id = rjob["output"]["published_package_id"]
     pkg = api.json("GET", f"/v1/packages/{pkg_id}")
     manifest = pkg["manifest"]
+    assert "mr_mt3.mid" not in {Path(f["path"]).name for f in manifest["files"]}
     validate_contract("manifest", manifest)
     assert manifest["revision_id"] == child["id"] and manifest["language"] == language
     assert manifest["soundfont"]["sha256"] == soundfont["sha256"]

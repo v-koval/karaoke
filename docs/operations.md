@@ -281,7 +281,7 @@ KARAOKE_RECOVERY_DATABASE_URL=postgres://karaoke:…@127.0.0.1:15534/karaoke KAR
 KARAOKE_RECOVERY_S3_SECRET_KEY=… uv run --locked --directory worker pytest tests/test_recovery_real.py -m slow -q -s
 # API level: upload, real pipeline, edits with audio evidence, preview, render, package validation
 KARAOKE_ACCEPT_URL=http://localhost:18180 KARAOKE_ACCEPT_ADMIN_EMAIL=… KARAOKE_ACCEPT_ADMIN_PASSWORD=… \
-KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2 \
+KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2 KARAOKE_ACCEPT_SCORE_TRANSCRIBER=basic_pitch \
   uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
 # Browser: Chromium full pipeline through the UI, then Firefox and WebKit playback
 cd web && KARAOKE_REAL_URL=http://localhost:18180 KARAOKE_REAL_ADMIN_EMAIL=… KARAOKE_REAL_ADMIN_PASSWORD=… \
@@ -291,7 +291,27 @@ docker compose -p karaoke-accept -f deploy/docker-compose.yml down -v   # remove
 
 The same sequence runs unattended in `.github/workflows/acceptance.yml`
 (nightly 02:30 UTC and on manual dispatch: Actions → real-acceptance → Run
-workflow). It regenerates both fixtures, builds the images, writes masked
+workflow). Scheduled runs and the default manual input use `basic_pitch`. To
+exercise the candidate without changing the default, manually dispatch with
+`score_transcriber=mr_mt3`; the workflow sets both
+`KARAOKE_SCORE_TRANSCRIBER=mr_mt3` for the new pipeline jobs and
+`KARAOKE_ACCEPT_SCORE_TRANSCRIBER=mr_mt3` for the API-level assertions.
+
+For a local candidate run, create another isolated Compose project (for
+example `karaoke-accept-mr-mt3`) with its own env file and unused API, MinIO
+and PostgreSQL ports; the distinct project also gives it distinct storage and
+model-cache volumes. Set `KARAOKE_SCORE_TRANSCRIBER=mr_mt3` in that env file,
+rebuild and start that project, then run at least the full
+`test_real_cpu_pipeline_to_published_package[ru-audio.wav]` case with its URL,
+admin and SoundFont settings and `KARAOKE_ACCEPT_SCORE_TRANSCRIBER=mr_mt3`.
+The assertions require CPU MR-MT3 provenance, the pinned checkpoint hash and
+the raw `transcriber_midi` working asset. `mr_mt3.mid` is a local diagnostic
+under `productions/{id}/working/transcribe_score/`, not playback media: it
+must not appear in the nine-file publication manifest or ZIP. Do not reuse
+or mutate an existing user's Compose project. Stop only the isolated project
+after collecting its local evidence, without deleting its volumes.
+
+The workflow regenerates both fixtures, builds the images, writes masked
 per-run credentials outside the workspace (no repository secret is needed),
 fetches FluidR3_GM from Debian's `fluid-soundfont-gm` inside a pinned
 container at run time (never committed, cached or uploaded), runs the three

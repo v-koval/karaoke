@@ -12,6 +12,14 @@ on:
   schedule:
     - cron: '30 2 * * *'
   workflow_dispatch:
+    inputs:
+      score_transcriber:
+        description: Score model for this isolated acceptance run
+        type: choice
+        options:
+          - basic_pitch
+          - mr_mt3
+        default: basic_pitch
 permissions:
   contents: read
 concurrency:
@@ -59,6 +67,7 @@ jobs:
           KARAOKE_ADMIN_EMAIL=admin@acceptance.example.com
           KARAOKE_ADMIN_PASSWORD=$admin
           KARAOKE_ASR_WHISPER_MODEL=tiny
+          KARAOKE_SCORE_TRANSCRIBER=${{ inputs.score_transcriber || 'basic_pitch' }}
           EOF
           {
             echo "ACCEPT_DB=$db"; echo "ACCEPT_S3=$s3"; echo "ACCEPT_ADMIN=$admin"
@@ -100,6 +109,7 @@ jobs:
           KARAOKE_ACCEPT_ADMIN_EMAIL: admin@acceptance.example.com
           KARAOKE_ACCEPT_ADMIN_PASSWORD: ${{ env.ACCEPT_ADMIN }}
           KARAOKE_ACCEPT_SOUNDFONT: ${{ runner.temp }}/sf/FluidR3_GM.sf2
+          KARAOKE_ACCEPT_SCORE_TRANSCRIBER: ${{ inputs.score_transcriber || 'basic_pitch' }}
         run: uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
       - name: Real UI (Chromium flow, Firefox and WebKit playback)
         working-directory: web
