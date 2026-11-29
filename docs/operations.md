@@ -314,9 +314,13 @@ after collecting its local evidence, without deleting its volumes.
 The workflow regenerates both fixtures, builds the images, writes masked
 per-run credentials outside the workspace (no repository secret is needed),
 fetches FluidR3_GM from Debian's `fluid-soundfont-gm` inside a pinned
-container at run time (never committed, cached or uploaded), runs the three
-suites including WebKit, uploads traces and stack logs on failure and always
-removes the stack. Fast push/PR CI does not run it. The workflow was
+container at run time (never committed, cached or uploaded), and runs the
+real worker recovery and both API-level pipeline cases. The baseline also
+runs the real UI suite including WebKit. Manual `mr_mt3` dispatch deliberately
+skips the browser suite until candidate default rollout because its Chromium
+editor flow currently targets the baseline-specific "Other" track. The
+workflow uploads traces and stack logs on failure and always removes the
+stack. Fast push/PR CI does not run it. The workflow was
 validated with actionlint 1.7.7 but has not run on GitHub from this host.
 
 ### Results

@@ -217,22 +217,26 @@ def relative_difference(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.linalg.norm(a - b)) / scale
 
 
-def midi_track(mid_bytes: bytes, name: str) -> tuple[set[int], list[tuple[int, int]]]:
-    """Program changes and (absolute tick, pitch) note-ons of the named MIDI track."""
+def midi_track(mid_bytes: bytes, name: str, channel: int) -> tuple[set[int], list[tuple[int, int]]]:
+    """Program changes and (absolute tick, pitch) note-ons for one named MIDI track and channel."""
     import mido
 
     mid = mido.MidiFile(file=io.BytesIO(mid_bytes))
     for track in mid.tracks:
-        if any(m.type == "track_name" and m.name == name for m in track):
+        named = any(m.type == "track_name" and m.name == name for m in track)
+        on_channel = any(getattr(m, "channel", None) == channel for m in track)
+        if named and on_channel:
             tick, programs, notes = 0, set(), []
             for m in track:
                 tick += m.time
+                if getattr(m, "channel", None) != channel:
+                    continue
                 if m.type == "program_change":
                     programs.add(m.program)
                 elif m.type == "note_on" and m.velocity > 0:
                     notes.append((tick, m.note))
             return programs, notes
-    raise AssertionError(f"MIDI has no track named {name!r}")
+    raise AssertionError(f"MIDI has no track named {name!r} on channel {channel}")
 
 
 @pytest.mark.skipif(not URL, reason="KARAOKE_ACCEPT_URL not set: no running acceptance stack")
@@ -264,15 +268,18 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     for kind in PIPELINE:
         timings[kind] = seconds(by_kind[kind])
     expected_transcriber = os.environ.get("KARAOKE_ACCEPT_SCORE_TRANSCRIBER", "basic_pitch")
+    assert expected_transcriber in {"basic_pitch", "mr_mt3"}
     score_output = by_kind["transcribe_score"]["output"]
     assert score_output["score_transcriber"] == expected_transcriber
     if expected_transcriber == "mr_mt3":
         assert score_output["model"]["model_id"] == "mr_mt3"
         assert score_output["model"]["device"] == "cpu"
-        assert len(score_output["model"]["checkpoint_sha256"]) == 64
+        assert score_output["model"]["checkpoint_sha256"] == "b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f"
         assert score_output["model_midi"]["kind"] == "transcriber_midi"
+        assert score_output["model_midi"]["mime"] == "audio/midi"
         assert score_output["model_midi"]["storage_key"].startswith(f"productions/{pid}/working/transcribe_score/")
-    else:
+        assert score_output["model_midi"]["storage_key"].endswith("/mr_mt3.mid")
+    elif expected_transcriber == "basic_pitch":
         assert "model_midi" not in score_output
     lyrics_out = by_kind["transcribe_lyrics"]["output"]
     # The production language is the ASR hint and the configured tiny model ran.
@@ -322,7 +329,8 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     noted = save(same, add_note(same["score"]), same["lyrics"], "acceptance: add a note")
     note_only = render_preview(noted, "note")
     lyrics, edited_word = edit_word(noted["lyrics"])
-    track_name = edited_track(noted["score"])["name"]
+    track = edited_track(noted["score"])
+    track_name, track_channel = track["name"], track["channel"]
     child = save(noted, change_program(noted["score"]), lyrics, "acceptance: GM program and word boundary")
     edited = render_preview(child, "edited")
     audio_diff = {"control": relative_difference(baseline, control), "note": relative_difference(baseline, note_only),
@@ -333,7 +341,7 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     assert audio_diff["control"] < 0.02, audio_diff
     # ... while each edit changes it substantially.
     assert audio_diff["note"] > 0.1 and audio_diff["program"] > 0.1 and audio_diff["edited"] > 0.2, audio_diff
-    edits = {"track": track_name, "program": NEW_PROGRAM, "word": edited_word}
+    edits = {"track": track_name, "channel": track_channel, "program": NEW_PROGRAM, "word": edited_word}
 
     original = api.json("GET", f"/v1/productions/{pid}/source-url")["url"]
     assert httpx.get(original, timeout=60).content == body
@@ -371,7 +379,7 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
         # Empty recognition is allowed only with its visible warning; nothing is fabricated.
         assert not words and warnings["transcribe_lyrics"], warnings
     validate_contract("visualizer", json.loads(files["visualizer.json"]))
-    programs, notes = midi_track(files["score/score.mid"], edits["track"])
+    programs, notes = midi_track(files["score/score.mid"], edits["track"], edits["channel"])
     assert NEW_PROGRAM in programs, programs  # the GM program edit reached the MIDI
     assert (0, NOTE_PITCH) in notes, notes[:10]  # the added note reached the MIDI
 

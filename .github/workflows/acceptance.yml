@@ -2,8 +2,9 @@
 # Triggers: nightly schedule, or manually (Actions -> real-acceptance -> Run
 # workflow). It regenerates both legal fixtures, builds and starts the isolated
 # production Compose stack, and runs the real worker recovery tests, the real
-# CPU pipeline tests and the real UI suite (Chromium full flow, Firefox and
-# WebKit playback). Every credential is generated for the run and masked;
+# CPU pipeline tests and, for baseline selections, the real UI suite (Chromium
+# full flow, Firefox and WebKit playback). Every credential is generated for
+# the run and masked;
 # no repository secret is needed. The SoundFont (FluidR3_GM, MIT) is taken from
 # Debian's fluid-soundfont-gm package inside a container at run time and never
 # stored in git, an image or an artifact.
@@ -111,7 +112,8 @@ jobs:
           KARAOKE_ACCEPT_SOUNDFONT: ${{ runner.temp }}/sf/FluidR3_GM.sf2
           KARAOKE_ACCEPT_SCORE_TRANSCRIBER: ${{ inputs.score_transcriber || 'basic_pitch' }}
         run: uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
-      - name: Real UI (Chromium flow, Firefox and WebKit playback)
+      - name: Real UI baseline (Chromium flow, Firefox and WebKit playback)
+        if: ${{ inputs.score_transcriber != 'mr_mt3' }}
         working-directory: web
         env:
           KARAOKE_REAL_URL: http://localhost:18180
