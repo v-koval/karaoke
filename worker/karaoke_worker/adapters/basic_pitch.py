@@ -19,6 +19,10 @@ a note shorter than 1 ms after rounding becomes 1 ms, velocity is clamped to
 1..127 (``notes_clamped``). Notes that cannot be repaired honestly (start at
 or after the end, negative, inverted or nonfinite times, pitch outside
 0..127) are dropped with ``notes_rejected``; nothing is silently corrupted.
+Basic Pitch's already-paired note events can overlap at the same pitch. Its
+``read_notes`` boundary shortens each preceding note to the next same-pitch
+onset (``notes_overlap_clipped``), retaining every onset. Simultaneous
+same-pitch onsets remain invalid because no MIDI export can pair them safely.
 """
 
 from __future__ import annotations
@@ -95,10 +99,11 @@ def _finite(value: Any) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
 
 
-def notes_from_midi_notes(raw_notes: Iterable[Any], *, duration_ms: int) -> tuple[list[dict], list[dict]]:
+def notes_from_midi_notes(raw_notes: Iterable[Any], *, duration_ms: int,
+                          normalize_overlaps: bool = False) -> tuple[list[dict], list[dict]]:
     """Canonical note drafts (pitch, start_ms, duration_ms, velocity), sorted, and warnings."""
     notes: list[dict] = []
-    rejected = clamped = 0
+    rejected = clamped = overlap_clipped = 0
     for raw in raw_notes:
         pitch, start, end, velocity = raw.pitch, raw.start, raw.end, raw.velocity
         if (not isinstance(pitch, int) or isinstance(pitch, bool) or not 0 <= pitch <= 127 or not _finite(start)
@@ -120,11 +125,28 @@ def notes_from_midi_notes(raw_notes: Iterable[Any], *, duration_ms: int) -> tupl
         clamped += fixed
         notes.append({"pitch": pitch, "start_ms": start_ms, "duration_ms": end_ms - start_ms, "velocity": vel})
     notes.sort(key=lambda n: (n["start_ms"], n["pitch"], n["duration_ms"], n["velocity"]))
+    if normalize_overlaps:
+        previous_by_pitch = {}
+        for note in notes:
+            previous = previous_by_pitch.get(note["pitch"])
+            if previous is not None and previous["start_ms"] + previous["duration_ms"] > note["start_ms"]:
+                if note["start_ms"] <= previous["start_ms"]:
+                    raise StageError(
+                        "invalid_output",
+                        "Basic Pitch produced simultaneous same-pitch note onsets that cannot be exported unambiguously",
+                        False,
+                    )
+                previous["duration_ms"] = note["start_ms"] - previous["start_ms"]
+                overlap_clipped += 1
+            previous_by_pitch[note["pitch"]] = note
     warnings = []
     if clamped:
         warnings.append({"code": "notes_clamped", "message": f"{clamped} transcribed note(s) were clamped to the audio length or MIDI ranges"})
     if rejected:
         warnings.append({"code": "notes_rejected", "message": f"{rejected} transcribed note(s) had invalid timing or pitch and were dropped"})
+    if overlap_clipped:
+        warnings.append({"code": "notes_overlap_clipped",
+                         "message": f"{overlap_clipped} Basic Pitch note(s) were shortened at the next same-pitch onset"})
     return notes, warnings
 
 
@@ -138,7 +160,11 @@ def read_notes(midi: Path, *, duration_ms: int) -> tuple[list[dict], list[dict]]
         pm = pretty_midi.PrettyMIDI(str(midi))
     except Exception:
         raise StageError("invalid_output", "Basic Pitch wrote a MIDI file that cannot be read", False) from None
-    return notes_from_midi_notes((n for inst in pm.instruments for n in inst.notes), duration_ms=duration_ms)
+    return notes_from_midi_notes(
+        (n for inst in pm.instruments for n in inst.notes),
+        duration_ms=duration_ms,
+        normalize_overlaps=True,
+    )
 
 
 def transcribe_notes(stem: Path, out_dir: Path, *, duration_ms: int, timeout: float = 1800.0,

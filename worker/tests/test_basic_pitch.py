@@ -167,6 +167,91 @@ def test_notes_are_clamped_only_to_production_boundaries():
     assert warnings[0]["message"].startswith("2 ")
 
 
+@pytest.mark.parametrize("raw,expected", [
+    (  # Nested: the outer note ends at the inner note's onset.
+        [N(60, 0.0, 1.0, 80), N(60, 0.25, 0.5, 90)],
+        [{"pitch": 60, "start_ms": 0, "duration_ms": 250, "velocity": 80},
+         {"pitch": 60, "start_ms": 250, "duration_ms": 250, "velocity": 90}],
+    ),
+    (  # Crossing: both onsets and the second note's full duration survive.
+        [N(60, 0.0, 0.5, 80), N(60, 0.25, 0.75, 90)],
+        [{"pitch": 60, "start_ms": 0, "duration_ms": 250, "velocity": 80},
+         {"pitch": 60, "start_ms": 250, "duration_ms": 500, "velocity": 90}],
+    ),
+    (  # Clipping never reduces a positive-duration note below 1 ms.
+        [N(60, 0.0, 0.01, 80), N(60, 0.0006, 0.005, 90)],
+        [{"pitch": 60, "start_ms": 0, "duration_ms": 1, "velocity": 80},
+         {"pitch": 60, "start_ms": 1, "duration_ms": 4, "velocity": 90}],
+    ),
+])
+def test_basic_pitch_clips_same_pitch_overlaps_at_the_next_onset(raw, expected):
+    notes, warnings = basic_pitch.notes_from_midi_notes(
+        raw, duration_ms=2000, normalize_overlaps=True)
+
+    assert notes == expected
+    assert warnings == [{
+        "code": "notes_overlap_clipped",
+        "message": "1 Basic Pitch note(s) were shortened at the next same-pitch onset",
+    }]
+
+
+@pytest.mark.parametrize("raw,expected", [
+    (
+        [N(60, 0.0, 0.25, 80), N(60, 0.25, 0.5, 90)],
+        [{"pitch": 60, "start_ms": 0, "duration_ms": 250, "velocity": 80},
+         {"pitch": 60, "start_ms": 250, "duration_ms": 250, "velocity": 90}],
+    ),
+    (
+        [N(60, 0.0, 1.0, 80), N(61, 0.25, 0.5, 90)],
+        [{"pitch": 60, "start_ms": 0, "duration_ms": 1000, "velocity": 80},
+         {"pitch": 61, "start_ms": 250, "duration_ms": 250, "velocity": 90}],
+    ),
+])
+def test_basic_pitch_leaves_touching_and_different_pitch_notes_unchanged(raw, expected):
+    notes, warnings = basic_pitch.notes_from_midi_notes(
+        raw, duration_ms=2000, normalize_overlaps=True)
+
+    assert notes == expected
+    assert warnings == []
+
+
+def test_basic_pitch_overlap_clipping_is_deterministic_and_preserves_note_ids():
+    from karaoke_worker.score import builder
+
+    raw = [N(60, 0.0, 1.0, 80), N(60, 0.25, 0.75, 90), N(60, 0.5, 1.25, 100)]
+
+    def build(events):
+        notes, warnings = basic_pitch.notes_from_midi_notes(
+            events, duration_ms=2000, normalize_overlaps=True)
+        score, _ = builder.build_score(
+            seed="ab" * 32, duration_ms=2000, tempo_bpm=120.0,
+            stem_notes={"bass": notes, "other": [], "drums": [], "vocals": []})
+        return score, warnings
+
+    forward, forward_warnings = build(raw)
+    reverse, reverse_warnings = build(list(reversed(raw)))
+
+    assert forward == reverse
+    assert forward_warnings == reverse_warnings
+    assert forward_warnings == [{
+        "code": "notes_overlap_clipped",
+        "message": "2 Basic Pitch note(s) were shortened at the next same-pitch onset",
+    }]
+    bass = forward["tracks"][0]["notes"]
+    assert [(item["start_ms"], item["duration_ms"]) for item in bass] == [(0, 250), (250, 250), (500, 750)]
+    assert [item["id"] for item in bass] == [builder.note_id("ab" * 32, "bass", i) for i in range(3)]
+
+
+def test_basic_pitch_rejects_simultaneous_same_pitch_onsets_without_dropping_notes():
+    with pytest.raises(StageError) as error:
+        basic_pitch.notes_from_midi_notes(
+            [N(60, 0.0, 0.5, 80), N(60, 0.0, 0.25, 90)],
+            duration_ms=2000, normalize_overlaps=True)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+    assert error.value.message == "Basic Pitch produced simultaneous same-pitch note onsets that cannot be exported unambiguously"
+
+
 @pytest.mark.parametrize("bad", [
     N(40, 2.0, 2.5),          # starts at the end
     N(40, -0.1, 0.5),         # negative
@@ -196,6 +281,46 @@ def test_read_notes_parses_real_midi_with_pretty_midi(tmp_path):
     assert notes == [{"pitch": 47, "start_ms": 250, "duration_ms": 500, "velocity": 30},
                      {"pitch": 40, "start_ms": 500, "duration_ms": 500, "velocity": 90}]
     assert warnings == []
+
+
+def test_read_notes_normalizes_overlaps_before_baseline_exports(tmp_path):
+    from karaoke_worker.score import builder
+
+    path = tmp_path / "overlap.mid"
+    _write_midi(path, notes=((60, 0.0, 1.0, 80), (60, 0.25, 0.75, 90)))
+
+    notes, warnings = basic_pitch.read_notes(path, duration_ms=2000)
+    score, _ = builder.build_score(
+        seed="ab" * 32, duration_ms=2000, tempo_bpm=120.0,
+        stem_notes={"bass": notes, "other": [], "drums": [], "vocals": []})
+    paths = builder.write_exports(score, tmp_path / "exports")
+
+    assert paths["midi"].is_file()
+    assert [(item["start_ms"], item["duration_ms"]) for item in score["tracks"][0]["notes"]] == [(0, 250), (250, 500)]
+    assert warnings == [{
+        "code": "notes_overlap_clipped",
+        "message": "1 Basic Pitch note(s) were shortened at the next same-pitch onset",
+    }]
+
+
+def test_sub_tick_same_pitch_onsets_remain_an_explicit_export_error(tmp_path):
+    from karaoke_worker.score import builder
+
+    notes, warnings = basic_pitch.notes_from_midi_notes(
+        [N(60, 0.0, 0.01, 80), N(60, 0.001, 0.01, 90)],
+        duration_ms=2000, normalize_overlaps=True)
+    score, _ = builder.build_score(
+        seed="ab" * 32, duration_ms=2000, tempo_bpm=60.0,
+        stem_notes={"bass": notes, "other": [], "drums": [], "vocals": []})
+
+    # Both onsets survive in canonical milliseconds, but they share tick 0 at
+    # 60 BPM/PPQ 480. Shifting or dropping either onset would hide the loss.
+    assert [(item["start_ms"], item["duration_ms"]) for item in score["tracks"][0]["notes"]] == [(0, 1), (1, 9)]
+    assert [warning["code"] for warning in warnings] == ["notes_overlap_clipped"]
+    with pytest.raises(ValueError) as error:
+        builder.write_exports(score, tmp_path / "exports")
+
+    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def test_unreadable_midi_is_invalid_output(tmp_path):
