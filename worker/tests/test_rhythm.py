@@ -30,9 +30,60 @@ def test_onsets_become_kick_notes_on_channel_nine_inside_duration():
     assert notes == [
         {"pitch": 36, "start_ms": 0, "duration_ms": 80, "velocity": 32},
         {"pitch": 36, "start_ms": 500, "duration_ms": 80, "velocity": 127},
-        {"pitch": 36, "start_ms": 960, "duration_ms": 40, "velocity": 64},  # shortened at the end
-        {"pitch": 36, "start_ms": 990, "duration_ms": 10, "velocity": 1},
+        {"pitch": 36, "start_ms": 960, "duration_ms": 30, "velocity": 64},  # shortened at the next onset
+        {"pitch": 36, "start_ms": 990, "duration_ms": 10, "velocity": 1},  # shortened at the audio end
     ]  # 1.2 s starts after the end and is dropped; velocity scales with the strongest kept onset
+
+
+def test_close_kicks_stop_at_next_onset_and_export(tmp_path):
+    from karaoke_worker.score import builder
+
+    notes = rhythm.onsets_to_notes([2.461, 2.531], [1.0, 2.0], duration_ms=2600)
+
+    assert [(n["start_ms"], n["duration_ms"], n["velocity"]) for n in notes] == [(2461, 70, 64), (2531, 69, 127)]
+    score, _ = builder.build_score(
+        seed="ab" * 32, duration_ms=2600, tempo_bpm=117.454,
+        stem_notes={"bass": [], "other": [], "drums": notes, "vocals": []})
+    paths = builder.write_exports(score, tmp_path / "exports")
+
+    assert paths["midi"].is_file()
+
+
+def test_unsorted_duplicate_onsets_keep_first_strength_and_cap_after_sorting():
+    notes = rhythm.onsets_to_notes(
+        [0.17, 0.1, 0.17, 0.4, 0.1], [2.0, 1.0, 4.0, 4.0, 4.0], duration_ms=1000)
+
+    assert [(n["start_ms"], n["duration_ms"], n["velocity"]) for n in notes] == [
+        (100, 70, 32), (170, 80, 64), (400, 80, 127)]
+
+
+def test_onset_spacing_over_80ms_keeps_full_kick_duration():
+    notes = rhythm.onsets_to_notes([0.1, 0.181, 0.5], [1.0, 1.0, 1.0], duration_ms=1000)
+
+    assert [n["duration_ms"] for n in notes] == [80, 80, 80]
+
+
+def test_one_ms_onset_spacing_is_preserved_without_dropping_onsets():
+    notes = rhythm.onsets_to_notes([0.1, 0.101, 0.2], [1.0, 1.0, 1.0], duration_ms=1000)
+
+    assert [(n["start_ms"], n["duration_ms"]) for n in notes] == [(100, 1), (101, 80), (200, 80)]
+
+
+def test_sub_tick_distinct_kicks_keep_explicit_export_fail_fast(tmp_path):
+    from karaoke_worker.score import builder
+
+    notes = rhythm.onsets_to_notes([0.0, 0.001], [1.0, 1.0], duration_ms=2000)
+    assert [(n["start_ms"], n["duration_ms"]) for n in notes] == [(0, 1), (1, 80)]
+    score, _ = builder.build_score(
+        seed="ab" * 32, duration_ms=2000, tempo_bpm=60.0,
+        stem_notes={"bass": [], "other": [], "drums": notes, "vocals": []})
+
+    # Both onsets survive in canonical milliseconds, but they share tick 0 at
+    # 60 BPM/PPQ 480. Shifting or dropping either onset would hide the loss.
+    with pytest.raises(ValueError) as error:
+        builder.write_exports(score, tmp_path / "exports")
+
+    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def test_onsets_ignore_duplicates_and_nonfinite_values():

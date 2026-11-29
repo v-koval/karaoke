@@ -7,11 +7,12 @@
   clamped (``tempo_clamped``); an unusable estimate (silence, nonfinite,
   non-positive) becomes :data:`DEFAULT_BPM` (``tempo_default``).
 * :func:`drum_notes` runs ``onset_strength`` + ``onset_detect`` on the drums
-  stem. Each onset is a kick (GM pitch 36, channel 9 in the score) of 80 ms,
-  shortened at the audio end, with velocity ``127 * strength / max`` (half
-  up, clamped to 1..127; 64 when every strength is zero). Onsets at or after
-  the end, negative or nonfinite ones and duplicates (same millisecond) are
-  dropped.
+  stem. Each onset is a kick (GM pitch 36, channel 9 in the score) with a
+  synthetic percussive envelope of at most 80 ms, shortened at the next
+  distinct onset or the audio end; these are not transcribed sustained-note
+  durations. Velocity is ``127 * strength / max`` (half up, clamped to 1..127;
+  64 when every strength is zero). Onsets at or after the end, negative or
+  nonfinite ones and duplicates (same millisecond) are dropped.
 
 Unreadable audio is ``invalid_input``; a missing librosa install is
 ``tool_unavailable`` (both not retryable).
@@ -92,6 +93,7 @@ def _half_up(value: float) -> int:
 
 
 def onsets_to_notes(times_s: Sequence[float], strengths: Sequence[float], *, duration_ms: int) -> list[dict]:
+    """Build kicks whose synthetic envelopes stop at the next onset or audio end."""
     kept: list[tuple[int, float]] = []
     seen = set()
     for t, s in zip(times_s, strengths):
@@ -105,10 +107,12 @@ def onsets_to_notes(times_s: Sequence[float], strengths: Sequence[float], *, dur
         s = float(s)
         kept.append((start, s if math.isfinite(s) and s > 0 else 0.0))
     top = max((s for _, s in kept), default=0.0)
+    ordered = sorted(kept)
     notes = []
-    for start, s in sorted(kept):
+    for index, (start, s) in enumerate(ordered):
         velocity = 64 if top <= 0 else min(127, max(1, _half_up(127 * s / top)))
-        notes.append({"pitch": KICK_PITCH, "start_ms": start, "duration_ms": min(DRUM_NOTE_MS, duration_ms - start), "velocity": velocity})
+        end = ordered[index + 1][0] if index + 1 < len(ordered) else duration_ms
+        notes.append({"pitch": KICK_PITCH, "start_ms": start, "duration_ms": min(DRUM_NOTE_MS, end - start), "velocity": velocity})
     return notes
 
 
