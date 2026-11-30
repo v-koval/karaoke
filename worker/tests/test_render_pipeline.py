@@ -1,13 +1,19 @@
 import copy
 import hashlib
+import io
 import json
+import shutil
+import subprocess
+import wave
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 
 from karaoke_worker import manifest as mf
-from karaoke_worker import pipeline
+from karaoke_worker import pipeline, render, separated
+from karaoke_worker.adapters import ffmpeg
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.api_client import ApiClient, ClientConfig, Job, StorageError
 from karaoke_worker.contracts import validate_contract
@@ -29,6 +35,8 @@ SRC_SHA = hashlib.sha256(SRC_BYTES).hexdigest()
 SRC_KEY = f"sources/{PROD}/{SRC_SHA}"
 CONFIG = "c0" * 32
 PREVIEW_HASH = "d1" * 32
+SEPARATION_HASH = "12" * 32
+STEM_BYTES = {name: f"RIFF {name} fixture".encode() for name in separated.STEM_NAMES}
 VIS = {"schema_version": 1, "theme": "dark", "background": "#101828", "foreground": "#F4F4F5", "show_wave": True}
 LYRICS = {"schema_version": 1, "duration_ms": 4000, "language": "ru", "lines": [
     {"id": "219f3c3b-99b0-4970-a1ed-315f1630bb6b", "text": "Привет <мир>", "start_ms": 0, "end_ms": 500, "confidence": 0.9,
@@ -108,11 +116,58 @@ def preview_job(start=500, end=2500):
                parameters={}, attempt=1, lease_token="lease")
 
 
+def separated_preview_job(api, start=1000, end=2500, stem_bytes=None):
+    stem_bytes = STEM_BYTES if stem_bytes is None else stem_bytes
+    assert set(stem_bytes) == set(separated.STEM_NAMES)
+    stems = {}
+    for name in separated.STEM_NAMES:
+        content = stem_bytes[name]
+        key = f"productions/{PROD}/working/separate/{SEPARATION_HASH}/{name}.wav"
+        api.objects[key] = content
+        stems[name] = {
+            "kind": f"stem_{name}",
+            "storage_key": key,
+            "mime": "audio/wav",
+            "size_bytes": len(content),
+            "sha256": sha(content),
+        }
+    inp = {
+        "revision_id": REV,
+        "start_ms": start,
+        "end_ms": end,
+        "renderer_version": "karaoke-separated-render-1",
+        "accompaniment_mode": "demucs_no_vocals",
+        "source_sha256": SRC_SHA,
+        "demucs_model": "htdemucs",
+        "mix_version": separated.MIX_VERSION,
+        "stems": stems,
+    }
+    return Job(id=JOB_ID, kind="render_preview", production_id=PROD, revision_id=REV, input_hash=PREVIEW_HASH, input=inp,
+               parameters={}, attempt=1, lease_token="lease")
+
+
+def forbid_synth_revision_source_and_demucs(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("separated preview invoked a forbidden synth, revision, or Demucs operation")
+
+    for target in (
+        "karaoke_worker.render.renderer_versions",
+        "karaoke_worker.render._Render.revision",
+        "karaoke_worker.render._Render.soundfont",
+        "karaoke_worker.package.clip_score",
+        "karaoke_worker.package.render_accompaniment",
+        "karaoke_worker.adapters.fluidsynth.version",
+        "karaoke_worker.adapters.fluidsynth.render",
+        "karaoke_worker.adapters.demucs.separate",
+    ):
+        monkeypatch.setattr(target, forbidden)
+
+
 class Media:
     """Stands in for FluidSynth/FFmpeg at the module boundaries; records calls."""
 
     def __init__(self):
-        self.renders, self.commands = [], []
+        self.renders, self.mixes, self.commands = [], [], []
         self.source_video = {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
                              "height": 720, "avg_frame_rate": "30/1"}
         self.source_streams = None
@@ -123,6 +178,20 @@ class Media:
         Path(workdir).mkdir(parents=True, exist_ok=True)
         out = Path(workdir) / "accompaniment.wav"
         out.write_bytes(b"RIFF synthesized")
+        return out
+
+    def mix(self, stems, workdir, *, start_ms, duration_ms, timeout, cancel_event):
+        self.mixes.append({
+            "names": tuple(stems),
+            "contents": {name: Path(path).read_bytes() for name, path in stems.items()},
+            "start_ms": start_ms,
+            "duration_ms": duration_ms,
+            "timeout": timeout,
+            "cancel_event": cancel_event,
+        })
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        out = Path(workdir) / "accompaniment.wav"
+        out.write_bytes(b"RIFF separated")
         return out
 
     def encode_audio(self, wav, flac, m4a, *, timeout, cancel_event):
@@ -140,7 +209,7 @@ class Media:
 
     def probe(self, path, *, timeout, cancel_event):
         name = Path(path).name
-        ms = self.renders[-1][1] if self.renders else 4000
+        ms = self.renders[-1][1] if self.renders else self.mixes[-1]["duration_ms"] if self.mixes else 4000
         dur = f"{ms / 1000:.3f}"
         if name == "final.mp4":
             return {"streams": [dict(self.source_video, duration=dur), {"codec_type": "audio", "codec_name": "aac", "duration": dur}], "format": {}}
@@ -158,6 +227,7 @@ def media(monkeypatch):
     monkeypatch.setattr("karaoke_worker.package.render_accompaniment", m.render)
     monkeypatch.setattr("karaoke_worker.package.encode_audio", m.encode_audio)
     monkeypatch.setattr("karaoke_worker.package.encode_aac", m.encode_aac)
+    monkeypatch.setattr("karaoke_worker.separated.mix_no_vocals", m.mix)
     monkeypatch.setattr("karaoke_worker.render.run_bounded", m.run)
     monkeypatch.setattr("karaoke_worker.adapters.ffmpeg.probe", m.probe)
     monkeypatch.setattr("karaoke_worker.adapters.fluidsynth.version", lambda *a, **k: "2.3.1")
@@ -382,6 +452,162 @@ def test_render_preview_rejects_bad_ranges(api, client, settings, media, start, 
     with pytest.raises(StageError) as err:
         run("render_preview", preview_job(start, end), client, settings)
     assert err.value.code == "invalid_input"
+
+
+def test_separated_preview_downloads_exact_stems_and_bypasses_synth_score_source_and_demucs(
+    api, client, settings, media, monkeypatch
+):
+    job = separated_preview_job(api)
+    forbid_synth_revision_source_and_demucs(monkeypatch)
+    downloads = []
+    original_download = render._Render.download_verified
+
+    def record_download(renderer, key, sha256, dest, what, *, expected_size=None):
+        downloads.append((key, sha256, expected_size, Path(dest).name))
+        return original_download(renderer, key, sha256, dest, what, expected_size=expected_size)
+
+    monkeypatch.setattr(render._Render, "download_verified", record_download)
+    result = run("render_preview", job, client, settings)
+
+    expected_downloads = [
+        (job.input["stems"][name]["storage_key"], job.input["stems"][name]["sha256"],
+         job.input["stems"][name]["size_bytes"], f"{name}.wav")
+        for name in separated.STEM_NAMES
+    ]
+    assert downloads == expected_downloads
+    assert api.gets == [call[0] for call in expected_downloads]
+    assert SF_KEY not in api.gets and SRC_KEY not in api.gets
+    assert media.renders == []
+    assert len(media.mixes) == 1
+    mixed = media.mixes[0]
+    assert mixed["names"] == separated.STEM_NAMES
+    assert mixed["contents"] == STEM_BYTES
+    assert (mixed["start_ms"], mixed["duration_ms"], mixed["timeout"]) == (1000, 1500, settings.ffmpeg_timeout)
+
+    key = f"productions/{PROD}/working/render_preview/{PREVIEW_HASH}/preview.m4a"
+    assert api.puts == [key]
+    out = result.output
+    assert out["preview"]["storage_key"] == key
+    assert (out["revision_id"], out["start_ms"], out["end_ms"], out["duration_ms"]) == (REV, 1000, 2500, 1500)
+    assert out["accompaniment_mode"] == "demucs_no_vocals"
+    assert out["mix_version"] == separated.MIX_VERSION
+    assert "soundfont" not in out
+    assert out["renderer_versions"]["worker_format"] == "2"
+    assert out["renderer_versions"]["mix"] == separated.MIX_VERSION
+    assert out["renderer_versions"]["renderer"] == "karaoke-separated-render-1"
+    assert "fluidsynth" not in out["renderer_versions"]
+    assert result.assets == [out["preview"]]
+    assert list(settings.workspace_root.iterdir()) == []
+
+
+def test_separated_renderer_provenance_does_not_call_fluidsynth(monkeypatch):
+    job = separated_preview_job(Api())
+    spec = separated.parse_separated_input(job.input, production_id=PROD)
+    monkeypatch.setattr("karaoke_worker.adapters.video.ffmpeg_version", lambda: "6.1.1")
+    monkeypatch.setattr("karaoke_worker.adapters.fluidsynth.version", lambda: pytest.fail("FluidSynth must not be called"))
+    monkeypatch.setattr(render, "worker_version", lambda: "9.9.9")
+
+    assert render.separated_renderer_versions(job.input, spec) == {
+        "ffmpeg": "6.1.1",
+        "worker_format": "2",
+        "worker": "9.9.9",
+        "mix": separated.MIX_VERSION,
+        "renderer": "karaoke-separated-render-1",
+    }
+
+
+@pytest.mark.parametrize("failure", ["size", "hash", "mix", "probe"])
+def test_separated_preview_failures_have_no_fallback_or_upload(api, client, settings, media, monkeypatch, failure):
+    job = separated_preview_job(api)
+    forbid_synth_revision_source_and_demucs(monkeypatch)
+    drums_key = job.input["stems"]["drums"]["storage_key"]
+    expected_code = "input_integrity"
+    if failure == "size":
+        api.objects[drums_key] += b"unexpected"
+    elif failure == "hash":
+        corrupted = bytearray(api.objects[drums_key])
+        corrupted[0] ^= 1
+        api.objects[drums_key] = bytes(corrupted)
+    elif failure == "mix":
+        expected_code = "invalid_output"
+
+        def fail_mix(*args, **kwargs):
+            raise StageError("invalid_output", "mix failed", False)
+
+        monkeypatch.setattr(separated, "mix_no_vocals", fail_mix)
+    else:
+        expected_code = "invalid_probe"
+
+        def fail_probe(*args, **kwargs):
+            raise StageError("invalid_probe", "probe failed", False)
+
+        monkeypatch.setattr(ffmpeg, "probe", fail_probe)
+
+    with pytest.raises(StageError) as error:
+        run("render_preview", job, client, settings)
+
+    assert (error.value.code, error.value.retryable) == (expected_code, False)
+    assert api.puts == []
+    assert media.renders == []
+    assert SRC_KEY not in api.gets and SF_KEY not in api.gets
+    assert list(settings.workspace_root.iterdir()) == []
+
+
+def test_unknown_accompaniment_mode_is_invalid_input(api, client, settings, media):
+    job = preview_job()
+    job.input["accompaniment_mode"] = "unknown"
+    with pytest.raises(StageError) as error:
+        run("render_preview", job, client, settings)
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert api.gets == [] and api.puts == [] and media.renders == [] and media.mixes == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg not installed")
+def test_real_ffmpeg_separated_preview_uses_absolute_offsets_and_clip_relative_aac(api, client, settings, monkeypatch):
+    rate = 44100
+    time = np.arange(3 * rate) / rate
+    envelope = np.repeat(np.array([0.05, 0.2, 0.4]), rate)
+    samples = {
+        "drums": np.sin(2 * np.pi * 440 * time) * envelope,
+        "bass": np.zeros(3 * rate),
+        "other": np.zeros(3 * rate),
+    }
+
+    def wav_bytes(values):
+        stereo = np.repeat(np.asarray(values)[:, None], 2, axis=1)
+        pcm = np.rint(np.clip(stereo, -1.0, 1.0) * 32767).astype("<i2")
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes(pcm.tobytes())
+        return buffer.getvalue()
+
+    job = separated_preview_job(api, stem_bytes={name: wav_bytes(values) for name, values in samples.items()})
+    forbid_synth_revision_source_and_demucs(monkeypatch)
+    result = run("render_preview", job, client, settings)
+
+    uploaded = settings.workspace_root.parent / "uploaded-separated-preview.m4a"
+    uploaded.write_bytes(api.objects[result.output["preview"]["storage_key"]])
+    body = ffmpeg.probe(uploaded, timeout=60, cancel_event=None)
+    stream = body["streams"][0]
+    assert stream["codec_name"] == "aac"
+    assert abs(float(stream["duration"]) * 1000 - 1500) <= 40
+    assert abs(float(stream.get("start_time", 0))) <= 0.001
+
+    decoded = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(uploaded), "-map", "0:a:0",
+         "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"],
+        check=True, capture_output=True, timeout=60,
+    ).stdout
+    pcm = np.frombuffer(decoded, dtype="<f4")
+    early = pcm[rate // 10:4 * rate // 10]
+    late = pcm[11 * rate // 10:14 * rate // 10]
+    early_rms = np.sqrt(np.mean(early ** 2))
+    late_rms = np.sqrt(np.mean(late ** 2))
+    assert 1.7 < late_rms / early_rms < 2.3
+    assert list(settings.workspace_root.iterdir()) == []
 
 
 def test_fluidsynth_timeout_setting():

@@ -41,6 +41,7 @@ from typing import Any, Mapping
 
 from . import manifest as mf
 from . import package
+from . import separated
 from .adapters import ffmpeg, fluidsynth, video
 from .adapters.base import StageError, run_bounded
 from .contracts import ContractError
@@ -92,6 +93,17 @@ def renderer_versions(job_input: Mapping[str, Any]) -> dict[str, str]:
         for name, value in sorted(models.items()):
             if isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", name) and isinstance(value, (str, int)) and str(value):
                 versions[f"model_{name}"] = str(value)
+    return versions
+
+
+def separated_renderer_versions(job_input: Mapping[str, Any], spec: separated.SeparatedSpec) -> dict[str, str]:
+    ff = video.ffmpeg_version()
+    if not ff:
+        raise StageError("tool_unavailable", "FFmpeg must be installed to render", False)
+    versions = {"ffmpeg": ff, "worker_format": "2", "worker": worker_version(), "mix": spec.mix_version}
+    renderer = job_input.get("renderer_version")
+    if isinstance(renderer, str) and renderer:
+        versions["renderer"] = renderer
     return versions
 
 
@@ -177,11 +189,42 @@ def preview_key(production_id: str, input_hash: str) -> str:
     return f"productions/{production_id}/working/render_preview/{input_hash}/{PREVIEW_NAME}"
 
 
+def _render_separated_preview(r: _Render, start: int, end: int) -> HandlerResult:
+    job, settings = r.job, r.settings
+    spec = separated.parse_separated_input(job.input, production_id=job.production_id)
+    versions = separated_renderer_versions(job.input, spec)
+    stems = {}
+    for descriptor in spec.stems:
+        stems[descriptor.name] = r.download_verified(
+            descriptor.storage_key,
+            descriptor.sha256,
+            r.ws / f"{descriptor.name}.wav",
+            f"{descriptor.name} stem",
+            expected_size=descriptor.size_bytes,
+        )
+    r.checkpoint(20)
+    duration = end - start
+    wav = separated.mix_no_vocals(stems, r.ws / "mix", start_ms=start, duration_ms=duration,
+                                  timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
+    r.check()
+    out = r.ws / PREVIEW_NAME
+    package.encode_aac(wav, out, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
+    video.check_audio(ffmpeg.probe(out, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "aac")
+    asset = r.upload(preview_key(job.production_id, job.input_hash), out, "audio/mp4", "preview")
+    r.checkpoint(90, [asset])
+    output = {"preview": asset, "revision_id": job.input["revision_id"], "start_ms": start, "end_ms": end,
+              "duration_ms": duration, "accompaniment_mode": "demucs_no_vocals", "mix_version": spec.mix_version,
+              "renderer_versions": versions}
+    return HandlerResult(output=output, assets=[asset])
+
+
 def render_preview(r: _Render) -> HandlerResult:
     job, settings = r.job, r.settings
     start, end = job.input.get("start_ms"), job.input.get("end_ms")
     if not (_int(start) and _int(end) and 0 <= start < end and end - start <= package.MAX_PREVIEW_MS):
         raise _invalid("preview range must be 0 <= start_ms < end_ms with at most 30 s")
+    if separated.accompaniment_mode(job.input) == "demucs_no_vocals":
+        return _render_separated_preview(r, start, end)
     versions = renderer_versions(job.input)
     rev = r.revision()
     try:
