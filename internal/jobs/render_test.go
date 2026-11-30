@@ -144,6 +144,192 @@ func TestRenderPackageSignScope(t *testing.T) {
 	}
 }
 
+type separatedRenderFixture struct {
+	id    string
+	hash  string
+	input map[string]any
+	stems map[string]string
+}
+
+// enqueueSeparatedRender stores a separated render input on a real leased-job
+// row. Legacy fields are deliberately retained to prove that the mode, rather
+// than their mere presence, controls the signing scope.
+func (e *env) enqueueSeparatedRender(t *testing.T, p prod, rev, kind string) separatedRenderFixture {
+	t.Helper()
+	id, hash := e.enqueueRender(t, p, rev, kind)
+	separationHash := randHex(32)
+	descriptors := map[string]any{}
+	stems := map[string]string{}
+	for i, name := range []string{"drums", "bass", "other"} {
+		key := WorkingPrefix(p.ID) + "separate/" + separationHash + "/" + name + ".wav"
+		stems[name] = key
+		descriptors[name] = map[string]any{
+			"kind": "stem_" + name, "storage_key": key, "mime": "audio/wav",
+			"size_bytes": i + 1, "sha256": strings.Repeat(string(rune('a'+i)), 64),
+		}
+	}
+	input := map[string]any{
+		"revision_id": rev, "accompaniment_mode": "demucs_no_vocals", "stems": descriptors,
+		"source_key": p.SourceKey, "soundfont": map[string]any{"storage_key": testSoundFontKey},
+	}
+	if kind == "render_package" {
+		input["package_id"] = id
+		input["cover"] = map[string]any{"storage_key": "productions/" + p.ID + "/covers/cover.png"}
+	} else {
+		input["start_ms"], input["end_ms"] = 0, 1000
+	}
+	e.updateRenderInput(t, id, input)
+	return separatedRenderFixture{id: id, hash: hash, input: input, stems: stems}
+}
+
+func (e *env) updateRenderInput(t *testing.T, id string, input any) {
+	t.Helper()
+	raw, err := json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.exec(t, `UPDATE jobs SET input = $2 WHERE id = $1::uuid`, id, raw)
+}
+
+func (f separatedRenderFixture) malformedInput(t *testing.T, mutate func(map[string]any)) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(f.input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var input map[string]any
+	if err := json.Unmarshal(raw, &input); err != nil {
+		t.Fatal(err)
+	}
+	mutate(input)
+	raw, err = json.Marshal(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func assertSeparatedSignScope(t *testing.T, e *env, f separatedRenderFixture, allowed, denied []SignInput) {
+	t.Helper()
+	tok := e.lease(t, f.id)
+	ctx := context.Background()
+	for _, in := range allowed {
+		in.JobID, in.LeaseToken = f.id, tok
+		if _, err := e.svc.Sign(ctx, in); err != nil {
+			t.Errorf("allowed %s %s: %v", in.Operation, in.Key, err)
+		}
+	}
+	for _, in := range denied {
+		in.JobID, in.LeaseToken = f.id, tok
+		if _, err := e.svc.Sign(ctx, in); !errors.Is(err, ErrForbidden) {
+			t.Errorf("denied %s %s: want forbidden, got %v", in.Operation, in.Key, err)
+		}
+	}
+}
+
+func TestSeparatedRenderPreviewSignScope(t *testing.T) {
+	e := newEnv(t)
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	rev := e.revision(t, p, ed, 1)
+	f := e.enqueueSeparatedRender(t, p, rev, "render_preview")
+	preview := PreviewPrefix(p.ID, f.hash) + PreviewName
+	vocals := strings.TrimSuffix(f.stems["drums"], "drums.wav") + "vocals.wav"
+	sibling := WorkingPrefix(p.ID) + "separate/" + randHex(32) + "/drums.wav"
+	allowed := []SignInput{
+		{Key: preview, Operation: "PUT", ContentType: "audio/mp4", Size: 10},
+		{Key: preview, Operation: "GET"},
+		{Key: f.stems["drums"], Operation: "GET"},
+		{Key: f.stems["bass"], Operation: "GET"},
+		{Key: f.stems["other"], Operation: "GET"},
+	}
+	denied := []SignInput{
+		{Key: vocals, Operation: "GET"},
+		{Key: WorkingPrefix(p.ID) + "ingest/arbitrary.wav", Operation: "GET"},
+		{Key: sibling, Operation: "GET"},
+		{Key: testSoundFontKey, Operation: "GET"},
+		{Key: p.SourceKey, Operation: "GET"},
+		{Key: f.stems["drums"], Operation: "PUT", ContentType: "audio/wav", Size: 1},
+		{Key: PackagePrefix(p.ID, f.id) + "manifest.json", Operation: "PUT", ContentType: "application/json", Size: 1},
+	}
+	assertSeparatedSignScope(t, e, f, allowed, denied)
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"missing descriptor", func(in map[string]any) { delete(in["stems"].(map[string]any), "bass") }},
+		{"empty descriptor", func(in map[string]any) {
+			in["stems"].(map[string]any)["bass"].(map[string]any)["storage_key"] = ""
+		}},
+		{"duplicate descriptor", func(in map[string]any) {
+			in["stems"].(map[string]any)["bass"] = in["stems"].(map[string]any)["drums"]
+		}},
+		{"extra descriptor", func(in map[string]any) {
+			in["stems"].(map[string]any)["vocals"] = in["stems"].(map[string]any)["drums"]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := leased{ProductionID: p.ID, Kind: "render_preview", InputHash: f.hash, Input: f.malformedInput(t, tc.mutate)}
+			if _, get := allowedKeys(l, f.stems["drums"]); get {
+				t.Fatal("malformed separated input widened preview stem access")
+			}
+		})
+	}
+}
+
+func TestSeparatedRenderPackageSignScope(t *testing.T) {
+	e := newEnv(t)
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	rev := e.revision(t, p, ed, 1)
+	f := e.enqueueSeparatedRender(t, p, rev, "render_package")
+	staging := StagingPrefix(p.ID, f.id)
+	vocals := strings.TrimSuffix(f.stems["drums"], "drums.wav") + "vocals.wav"
+	sibling := WorkingPrefix(p.ID) + "separate/" + randHex(32) + "/drums.wav"
+	cover := "productions/" + p.ID + "/covers/cover.png"
+	allowed := []SignInput{
+		{Key: staging + "video/final.mp4", Operation: "PUT", ContentType: "video/mp4", Size: 10},
+		{Key: staging + "manifest.json", Operation: "GET"},
+		{Key: p.SourceKey, Operation: "GET"},
+		{Key: cover, Operation: "GET"},
+		{Key: f.stems["drums"], Operation: "GET"},
+		{Key: f.stems["bass"], Operation: "GET"},
+		{Key: f.stems["other"], Operation: "GET"},
+	}
+	denied := []SignInput{
+		{Key: vocals, Operation: "GET"},
+		{Key: WorkingPrefix(p.ID) + "ingest/arbitrary.wav", Operation: "GET"},
+		{Key: WorkingPrefix(p.ID) + "render_preview/" + f.hash + "/preview.m4a", Operation: "GET"},
+		{Key: sibling, Operation: "GET"},
+		{Key: testSoundFontKey, Operation: "GET"},
+		{Key: f.stems["drums"], Operation: "PUT", ContentType: "audio/wav", Size: 1},
+		{Key: PackagePrefix(p.ID, f.id) + "manifest.json", Operation: "PUT", ContentType: "application/json", Size: 1},
+		{Key: PackagePrefix(p.ID, f.id) + "manifest.json", Operation: "GET"},
+	}
+	assertSeparatedSignScope(t, e, f, allowed, denied)
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(map[string]any)
+	}{
+		{"missing descriptor", func(in map[string]any) { delete(in["stems"].(map[string]any), "other") }},
+		{"empty descriptor", func(in map[string]any) {
+			in["stems"].(map[string]any)["other"].(map[string]any)["storage_key"] = ""
+		}},
+		{"duplicate descriptor", func(in map[string]any) {
+			in["stems"].(map[string]any)["other"] = in["stems"].(map[string]any)["drums"]
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l := leased{ID: f.id, ProductionID: p.ID, Kind: "render_package", Input: f.malformedInput(t, tc.mutate)}
+			if _, get := allowedKeys(l, f.stems["drums"]); get {
+				t.Fatal("malformed separated input widened package stem access")
+			}
+		})
+	}
+}
+
 func TestRevisionEndpointReturnsTheJobsExactRevision(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

@@ -685,17 +685,21 @@ func (s *Service) Sign(ctx context.Context, in SignInput) (storage.PresignedRequ
 //   - pipeline kinds: PUT and GET under the production's working prefix, GET
 //     of the job input's immutable source key;
 //   - render_preview: PUT only under its own preview prefix
-//     (working/render_preview/{input_hash}/), GET under the working prefix and
-//     of the input's immutable SoundFont key;
+//     (working/render_preview/{input_hash}/). Synth previews retain GET under
+//     the working prefix and of the input's immutable SoundFont key. Separated
+//     previews instead GET only their own preview and exact three stem keys.
 //   - render_package: PUT only under its own staging prefix
 //     working/render_package/{job id}/ (and only when the input names this
-//     job as the package), GET of that prefix and of the input's source,
-//     SoundFont and cover keys. The final packages/ prefix is never signed.
+//     job as the package), GET of that prefix and of the input's source and
+//     cover keys. Synth packages also GET the immutable SoundFont; separated
+//     packages instead GET the exact three stem keys. The final packages/
+//     prefix is never signed.
 func allowedKeys(l leased, key string) (putOK, getOK bool) {
 	var input struct {
-		SourceKey string `json:"source_key"`
-		PackageID string `json:"package_id"`
-		SoundFont *struct {
+		SourceKey         string `json:"source_key"`
+		PackageID         string `json:"package_id"`
+		AccompanimentMode string `json:"accompaniment_mode"`
+		SoundFont         *struct {
 			StorageKey string `json:"storage_key"`
 		} `json:"soundfont"`
 		Cover *struct {
@@ -708,15 +712,52 @@ func allowedKeys(l leased, key string) (putOK, getOK bool) {
 		strings.HasPrefix(key, storage.SourcePrefix(l.ProductionID))
 	isSoundFont := input.SoundFont != nil && key == input.SoundFont.StorageKey && SoundFontKeyRe.MatchString(key)
 	isCover := input.Cover != nil && key == input.Cover.StorageKey && underPrefix(key, "productions/"+l.ProductionID+"/")
+	separated := input.AccompanimentMode == "demucs_no_vocals"
 	switch l.Kind {
 	case "render_preview":
-		return underPrefix(key, PreviewPrefix(l.ProductionID, l.InputHash)), working || isSoundFont
+		own := underPrefix(key, PreviewPrefix(l.ProductionID, l.InputHash))
+		if separated {
+			return own, own || separatedStemAllowed(l, key)
+		}
+		return own, working || isSoundFont
 	case "render_package":
 		own := input.PackageID == l.ID && underPrefix(key, StagingPrefix(l.ProductionID, l.ID))
+		if separated {
+			return own, own || isSource || isCover || separatedStemAllowed(l, key)
+		}
 		return own, own || isSource || isSoundFont || isCover
 	default:
 		return working, working || isSource
 	}
+}
+
+// separatedStemAllowed permits only the three distinct, non-empty immutable
+// stem descriptors. The whole descriptor set must be well formed so missing,
+// extra, or duplicated descriptors cannot accidentally widen access.
+func separatedStemAllowed(l leased, key string) bool {
+	prefix := WorkingPrefix(l.ProductionID) + "separate/"
+	if !underPrefix(key, prefix) {
+		return false
+	}
+	var input struct {
+		Stems map[string]struct {
+			StorageKey string `json:"storage_key"`
+		} `json:"stems"`
+	}
+	if json.Unmarshal(l.Input, &input) != nil || len(input.Stems) != 3 {
+		return false
+	}
+	seen := make(map[string]bool, 3)
+	matched := false
+	for _, name := range []string{"drums", "bass", "other"} {
+		stem, ok := input.Stems[name]
+		if !ok || stem.StorageKey == "" || seen[stem.StorageKey] || !underPrefix(stem.StorageKey, prefix) {
+			return false
+		}
+		seen[stem.StorageKey] = true
+		matched = matched || stem.StorageKey == key
+	}
+	return matched
 }
 
 var errKeyNotAllowed = &Error{Kind: KindForbidden, Code: "key_not_allowed", Message: "This job may not access that object"}
