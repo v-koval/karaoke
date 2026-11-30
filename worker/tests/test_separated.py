@@ -101,6 +101,13 @@ def test_parser_rejects_any_soundfont_snapshot(soundfont):
     assert_invalid_input(job_input)
 
 
+@pytest.mark.parametrize("field", ["vocals", "Vocals", "VOCALS"])
+def test_parser_rejects_top_level_vocals_descriptors(field):
+    job_input = valid_separated_input()
+    job_input[field] = copy.deepcopy(job_input["stems"]["drums"])
+    assert_invalid_input(job_input)
+
+
 @pytest.mark.parametrize("value", [None, "", "A" * 64, "a" * 63, "g" * 64, 1, True])
 def test_parser_rejects_invalid_source_sha256(value):
     job_input = valid_separated_input()
@@ -308,6 +315,52 @@ def test_mix_rejects_a_different_decoded_frame_count(tmp_path, monkeypatch):
     assert (error.value.code, error.value.retryable) == ("invalid_output", False)
 
 
+def test_mix_converts_injected_probe_failure_to_invalid_output(tmp_path, monkeypatch):
+    paths = {name: tmp_path / f"{name}.wav" for name in STEM_NAMES}
+    monkeypatch.setattr(
+        separated,
+        "run_bounded",
+        lambda command, *args, **kwargs: Path(command[-1]).write_bytes(b"RIFF"),
+    )
+
+    def invalid_probe(*args, **kwargs):
+        raise StageError("invalid_probe", "FFprobe did not return valid JSON", False)
+
+    monkeypatch.setattr(separated.ffmpeg, "probe", invalid_probe)
+    with pytest.raises(StageError) as error:
+        mix_no_vocals(paths, tmp_path / "mix", start_ms=0, duration_ms=1000, timeout=1, cancel_event=None)
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+
+
+@pytest.mark.parametrize("code,retryable", [("process_cancelled", True), ("process_timeout", True), ("tool_unavailable", False)])
+def test_mix_preserves_bounded_process_cancellation_timeout_and_tool_errors(tmp_path, monkeypatch, code, retryable):
+    paths = {name: tmp_path / f"{name}.wav" for name in STEM_NAMES}
+    failure = StageError(code, "bounded process failure", retryable)
+
+    def fail(command, *args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(separated, "run_bounded", fail)
+    with pytest.raises(StageError) as error:
+        mix_no_vocals(paths, tmp_path / "mix", start_ms=0, duration_ms=1000, timeout=1, cancel_event=None)
+    assert error.value is failure
+
+
+def test_mix_does_not_hide_programming_errors(tmp_path, monkeypatch):
+    paths = {name: tmp_path / f"{name}.wav" for name in STEM_NAMES}
+    monkeypatch.setattr(
+        separated,
+        "run_bounded",
+        lambda command, *args, **kwargs: Path(command[-1]).write_bytes(b"RIFF"),
+    )
+    def broken_probe(*args, **kwargs):
+        raise RuntimeError("programming error")
+
+    monkeypatch.setattr(separated.ffmpeg, "probe", broken_probe)
+    with pytest.raises(RuntimeError, match="programming error"):
+        mix_no_vocals(paths, tmp_path / "mix", start_ms=0, duration_ms=1000, timeout=1, cancel_event=None)
+
+
 class DownloadClient:
     def __init__(self, content):
         self.content = content
@@ -393,6 +446,29 @@ def local_stems(tmp_path, values):
 
 def mix(stems, workdir, *, start_ms=0, duration_ms=1000):
     return mix_no_vocals(stems, workdir, start_ms=start_ms, duration_ms=duration_ms, timeout=60, cancel_event=None)
+
+
+@needs_ffmpeg
+def test_real_ffmpeg_rejects_a_malformed_local_stem_as_invalid_output(tmp_path):
+    stems = local_stems(tmp_path, {name: np.zeros(441, dtype=np.int16) for name in STEM_NAMES})
+    stems["drums"].write_bytes(b"not a WAV stem")
+    with pytest.raises(StageError) as error:
+        mix(stems, tmp_path / "mix", duration_ms=10)
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
+
+
+@needs_ffmpeg
+def test_real_ffprobe_rejects_malformed_output_after_a_successful_command(tmp_path, monkeypatch):
+    stems = local_stems(tmp_path, {name: np.zeros(441, dtype=np.int16) for name in STEM_NAMES})
+
+    def malformed_output(command, *args, **kwargs):
+        Path(command[-1]).write_bytes(b"not a PCM WAV")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(separated, "run_bounded", malformed_output)
+    with pytest.raises(StageError) as error:
+        mix(stems, tmp_path / "mix", duration_ms=10)
+    assert (error.value.code, error.value.retryable) == ("invalid_output", False)
 
 
 @needs_ffmpeg

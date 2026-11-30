@@ -60,8 +60,8 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
     """Validate and copy an exact server snapshot in canonical stem order."""
     if accompaniment_mode(job_input) != "demucs_no_vocals":
         raise _invalid("The separated mixer requires demucs_no_vocals accompaniment")
-    if any(isinstance(key, str) and key.casefold() == "soundfont" for key in job_input):
-        raise _invalid("Separated accompaniment must not contain a SoundFont")
+    if any(isinstance(key, str) and key.casefold() in ("soundfont", "vocals") for key in job_input):
+        raise _invalid("Separated accompaniment must not contain a SoundFont or vocals")
     source_sha256 = job_input.get("source_sha256")
     demucs_model = job_input.get("demucs_model")
     if not _hex64(source_sha256):
@@ -149,8 +149,13 @@ def mix_no_vocals(
         "-c:a", "pcm_s16le",
         str(out),
     ])
-    run_bounded(command, timeout, cancel_event, failure_code="mix_failed")
-    body = ffmpeg.probe(out, timeout=timeout, cancel_event=cancel_event)
+    try:
+        run_bounded(command, timeout, cancel_event, failure_code="mix_failed")
+        body = ffmpeg.probe(out, timeout=timeout, cancel_event=cancel_event)
+    except StageError as exc:
+        if exc.code not in ("mix_failed", "unsupported_media", "invalid_probe"):
+            raise
+        raise StageError("invalid_output", "FFmpeg could not produce a valid mixed accompaniment", False) from None
     if ffmpeg.decoded_pcm_frames(body) != frames:
         raise StageError("invalid_output", "The mixed accompaniment has an unexpected PCM sample count", False)
     return out
