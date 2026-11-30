@@ -265,13 +265,23 @@ WHERE production_id = $1::uuid AND revision_id = $2::uuid AND kind = $3::job_kin
 	return j, false, err
 }
 
-func (r *Repository) enqueuePreview(ctx context.Context, id, productionID, revisionID, hash string, input []byte) (JobRef, bool, error) {
+type separationResolver func() (separationSnapshot, error)
+type previewPlan func(resolve separationResolver) (hash string, input []byte, err error)
+
+func (r *Repository) enqueuePreview(ctx context.Context, id, productionID, revisionID string, plan previewPlan) (JobRef, bool, error) {
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
 		return JobRef{}, false, err
 	}
 	defer func() { _ = tx.Rollback(context.Background()) }()
 	if _, err := tx.Exec(ctx, `SELECT 1 FROM productions WHERE id = $1::uuid FOR NO KEY UPDATE`, productionID); err != nil {
+		return JobRef{}, false, err
+	}
+	resolve := func() (separationSnapshot, error) {
+		return resolveSeparation(ctx, tx, revisionID, productionID)
+	}
+	hash, input, err := plan(resolve)
+	if err != nil {
 		return JobRef{}, false, err
 	}
 	j, created, err := enqueue(ctx, tx, id, productionID, revisionID, "render_preview", hash, input)
@@ -302,8 +312,9 @@ type coverAsset struct {
 }
 
 // renderPlan computes the job from the locked context; it returns either a
-// job to insert (id, hash, input) or an error.
-type renderPlan func(rc renderContext, cover func(id string) (*coverAsset, error)) (id, hash string, input []byte, err error)
+// job to insert (id, hash, input) or an error. Separation resolution uses the
+// same transaction and therefore the same production lock.
+type renderPlan func(rc renderContext, cover func(id string) (*coverAsset, error), resolve separationResolver) (id, hash string, input []byte, err error)
 
 // requestRender, in one transaction holding the production row lock: loads the
 // render context, lets plan validate it and compute the configuration, returns
@@ -366,7 +377,10 @@ WHERE id = $1::uuid AND production_id = $2::uuid AND mime IN ('image/jpeg', 'ima
 		}
 		return &c, err
 	}
-	id, hash, input, err := plan(rc, cover)
+	resolve := func() (separationSnapshot, error) {
+		return resolveSeparation(ctx, tx, revisionID, productionID)
+	}
+	id, hash, input, err := plan(rc, cover, resolve)
 	if err != nil {
 		return RenderResult{}, err
 	}

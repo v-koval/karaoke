@@ -49,18 +49,34 @@ type SoundFontResult struct {
 	Created   bool      `json:"created"`
 }
 
+// Canonical accompaniment modes and separated-stem mix version.
+const (
+	AccompanimentSynth          = "synth"
+	AccompanimentDemucsNoVocals = "demucs_no_vocals"
+	DemucsNoVocalsMixVersion    = "demucs-no-vocals-f32sum-alimiter-1db-v1"
+)
+
 // PreviewRequest is the body of POST /v1/revisions/{id}/previews.
 type PreviewRequest struct {
-	StartMS     *int64 `json:"start_ms"`
-	EndMS       *int64 `json:"end_ms"`
-	SoundFontID string `json:"soundfont_id"`
+	StartMS           *int64  `json:"start_ms"`
+	EndMS             *int64  `json:"end_ms"`
+	SoundFontID       *string `json:"soundfont_id"`
+	AccompanimentMode string  `json:"accompaniment_mode"`
 }
 
 // RenderRequest is the body of POST /v1/revisions/{id}/render.
 type RenderRequest struct {
-	SoundFontID     string `json:"soundfont_id"`
-	Reviewed        bool   `json:"reviewed"`
-	AllowEmptyScore bool   `json:"allow_empty_score"`
+	SoundFontID       *string `json:"soundfont_id"`
+	Reviewed          bool    `json:"reviewed"`
+	AllowEmptyScore   bool    `json:"allow_empty_score"`
+	AccompanimentMode string  `json:"accompaniment_mode"`
+}
+
+func accompanimentMode(raw string) (string, bool) {
+	if raw == "" {
+		return AccompanimentSynth, true
+	}
+	return raw, raw == AccompanimentSynth || raw == AccompanimentDemucsNoVocals
 }
 
 // JobRef is a render job as returned by request routes.
@@ -141,6 +157,7 @@ const (
 	KindConflict
 	KindTooLarge
 	KindForbidden
+	KindBadRequest
 )
 
 // Error is a client-facing error with a stable code and a safe message.
@@ -170,3 +187,6 @@ var (
 
 func invalid(code, msg string) error  { return &Error{Kind: KindInvalid, Code: code, Message: msg} }
 func conflict(code, msg string) error { return &Error{Kind: KindConflict, Code: code, Message: msg} }
+func badRequest(code, msg string) error {
+	return &Error{Kind: KindBadRequest, Code: code, Message: msg}
+}

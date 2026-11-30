@@ -167,6 +167,19 @@ func decodeBody[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 	return v
 }
 
+func compactJSON(t *testing.T, raw []byte) []byte {
+	t.Helper()
+	var value any
+	if err := json.Unmarshal(raw, &value); err != nil {
+		t.Fatal(err)
+	}
+	canonical, err := json.Marshal(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return canonical
+}
+
 func code(t *testing.T, rec *httptest.ResponseRecorder) string {
 	t.Helper()
 	return decodeBody[map[string]any](t, rec)["code"].(string)
@@ -441,6 +454,41 @@ func (e *env) requestRender(t *testing.T, u auth.User, revision string, body map
 
 func renderBody(sf SoundFont) map[string]any {
 	return map[string]any{"soundfont_id": sf.ID, "reviewed": true, "allow_empty_score": false}
+}
+
+func separatedRenderBody() map[string]any {
+	return map[string]any{"accompaniment_mode": AccompanimentDemucsNoVocals, "reviewed": true, "allow_empty_score": false}
+}
+
+func separatedPreviewBody() map[string]any {
+	return map[string]any{"accompaniment_mode": AccompanimentDemucsNoVocals, "start_ms": 0, "end_ms": 2000}
+}
+
+func (e *env) bindRevisionSource(t *testing.T, p prod) {
+	t.Helper()
+	e.exec(t, `UPDATE revisions SET source_sha256=$2 WHERE id=$1::uuid`, p.Revision, p.SourceSHA)
+}
+
+type separationFixture struct {
+	InputHash string
+	Output    map[string]any
+}
+
+func (e *env) insertSeparation(t *testing.T, p prod, inputHash, sourceKey, model string, output map[string]any, completedAt time.Time) separationFixture {
+	t.Helper()
+	input, _ := json.Marshal(map[string]any{"source_key": sourceKey})
+	parameters, _ := json.Marshal(map[string]any{"demucs_model": model})
+	rawOutput, _ := json.Marshal(output)
+	e.exec(t, `INSERT INTO jobs (production_id, kind, status, input_hash, input, parameters, output, created_at, completed_at)
+VALUES ($1::uuid, 'separate', 'succeeded', $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $6)`,
+		p.ID, inputHash, input, parameters, rawOutput, completedAt)
+	return separationFixture{InputHash: inputHash, Output: output}
+}
+
+func (e *env) validSeparation(t *testing.T, p prod, stemSHA string, completedAt time.Time) separationFixture {
+	t.Helper()
+	inputHash := randHex(32)
+	return e.insertSeparation(t, p, inputHash, p.SourceKey, "htdemucs", separationOutput(p.ID, inputHash, stemSHA), completedAt)
 }
 
 func TestAccompanimentModeMigrationAndDownGuard(t *testing.T) {
@@ -893,6 +941,341 @@ func TestZeroAudibleNotesNeedExplicitConfirmation(t *testing.T) {
 	rec, res := e.requestRender(t, owner, p.Revision, body)
 	if rec.Code != http.StatusAccepted || e.jobInput(t, res.Job.ID)["allow_empty_score"] != true {
 		t.Fatalf("confirmed silence %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAbsentAccompanimentModePreservesLegacySynthMaps(t *testing.T) {
+	e := newEnv(t)
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("legacy-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	legacySF := map[string]any{"id": sf.ID, "version": sf.Version, "sha256": sf.SHA256, "storage_key": "soundfonts/" + sf.ID + "/" + sf.SHA256 + ".sf2"}
+
+	previewBody := map[string]any{"start_ms": 1000, "end_ms": 4000, "soundfont_id": sf.ID}
+	rec := e.do(t, &owner, "POST", "/v1/revisions/"+p.Revision+"/previews", previewBody)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("preview %d %s", rec.Code, rec.Body)
+	}
+	preview := decodeBody[PreviewResult](t, rec)
+	expectedPreview := map[string]any{"revision_id": p.Revision, "soundfont": legacySF, "start_ms": int64(1000), "end_ms": int64(4000),
+		"renderer_version": "test-renderer-1"}
+	wantRaw, _ := json.Marshal(expectedPreview)
+	var gotRaw []byte
+	var gotHash string
+	if err := e.pool.QueryRow(context.Background(), `SELECT input, input_hash FROM jobs WHERE id=$1::uuid`, preview.Job.ID).Scan(&gotRaw, &gotHash); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(compactJSON(t, gotRaw), wantRaw) {
+		t.Fatalf("legacy preview input changed\n got %s\nwant %s", gotRaw, wantRaw)
+	}
+	hashed, _ := json.Marshal(map[string]any{"kind": "render_preview", "input": expectedPreview})
+	if gotHash != sha(hashed) {
+		t.Fatalf("legacy preview hash %s, want %s", gotHash, sha(hashed))
+	}
+	previewBody["accompaniment_mode"] = AccompanimentSynth
+	rec = e.do(t, &owner, "POST", "/v1/revisions/"+p.Revision+"/previews", previewBody)
+	if rec.Code != http.StatusOK || decodeBody[PreviewResult](t, rec).Job.ID != preview.Job.ID {
+		t.Fatalf("explicit synth changed legacy preview %d %s", rec.Code, rec.Body)
+	}
+
+	rec, render := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("render %d %s", rec.Code, rec.Body)
+	}
+	revisionSHA := e.scalar(t, `SELECT encode(sha256(convert_to(jsonb_build_object('score', score, 'lyrics', lyrics, 'visualizer', visualizer, 'settings', settings)::text, 'UTF8')), 'hex') FROM revisions WHERE id=$1::uuid`, p.Revision)
+	production := map[string]any{"title": "Песня", "artist": "Артист", "language": "ru", "duration_ms": int64(5000)}
+	config := map[string]any{"revision_id": p.Revision, "revision_sha256": revisionSHA, "source_sha256": p.SourceSHA,
+		"soundfont": map[string]any{"id": sf.ID, "version": sf.Version, "sha256": sf.SHA256}, "production": production,
+		"cover_sha256": nil, "renderer_version": "test-renderer-1"}
+	configRaw, _ := json.Marshal(config)
+	if render.RenderConfigHash != sha(configRaw) {
+		t.Fatalf("legacy config hash %s, want %s", render.RenderConfigHash, sha(configRaw))
+	}
+	expectedInput := map[string]any{
+		"package_id": render.Job.ID, "revision_id": p.Revision, "revision_sha256": revisionSHA, "render_config_hash": render.RenderConfigHash,
+		"renderer_version": "test-renderer-1", "source_key": p.SourceKey,
+		"source":    map[string]any{"key": p.SourceKey, "sha256": p.SourceSHA, "media_kind": "audio", "duration_ms": int64(5000)},
+		"soundfont": legacySF, "production": production, "cover": nil, "allow_empty_score": false,
+		"model_versions": map[string]string{}, "requested_by": owner.ID,
+	}
+	wantRaw, _ = json.Marshal(expectedInput)
+	if err := e.pool.QueryRow(context.Background(), `SELECT input FROM jobs WHERE id=$1::uuid`, render.Job.ID).Scan(&gotRaw); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(compactJSON(t, gotRaw), wantRaw) {
+		t.Fatalf("legacy package input changed\n got %s\nwant %s", gotRaw, wantRaw)
+	}
+	body := renderBody(sf)
+	body["accompaniment_mode"] = AccompanimentSynth
+	rec, again := e.requestRender(t, owner, p.Revision, body)
+	if rec.Code != http.StatusOK || again.Job == nil || again.Job.ID != render.Job.ID {
+		t.Fatalf("explicit synth changed legacy render %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestAccompanimentRequestValidation(t *testing.T) {
+	e := newEnv(t)
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("modes-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	previewCases := map[string]map[string]any{
+		"unknown mode":            {"start_ms": 0, "end_ms": 1000, "soundfont_id": sf.ID, "accompaniment_mode": "other"},
+		"missing synth soundfont": {"start_ms": 0, "end_ms": 1000},
+		"empty synth soundfont":   {"start_ms": 0, "end_ms": 1000, "soundfont_id": ""},
+		"explicit synth missing":  {"start_ms": 0, "end_ms": 1000, "accompaniment_mode": "synth"},
+		"separated soundfont":     {"start_ms": 0, "end_ms": 1000, "soundfont_id": sf.ID, "accompaniment_mode": "demucs_no_vocals"},
+		"separated empty font":    {"start_ms": 0, "end_ms": 1000, "soundfont_id": "", "accompaniment_mode": "demucs_no_vocals"},
+		"browser object keys":     {"start_ms": 0, "end_ms": 1000, "accompaniment_mode": "demucs_no_vocals", "stems": map[string]any{"drums": map[string]any{"storage_key": "foreign"}}},
+	}
+	for name, body := range previewCases {
+		if rec := e.do(t, &owner, "POST", "/v1/revisions/"+p.Revision+"/previews", body); rec.Code != http.StatusBadRequest {
+			t.Errorf("preview %s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	renderCases := map[string]map[string]any{
+		"unknown mode":            {"reviewed": true, "soundfont_id": sf.ID, "accompaniment_mode": "other"},
+		"missing synth soundfont": {"reviewed": true},
+		"empty synth soundfont":   {"reviewed": true, "soundfont_id": ""},
+		"explicit synth missing":  {"reviewed": true, "accompaniment_mode": "synth"},
+		"separated soundfont":     {"reviewed": true, "soundfont_id": sf.ID, "accompaniment_mode": "demucs_no_vocals"},
+		"separated empty font":    {"reviewed": true, "soundfont_id": "", "accompaniment_mode": "demucs_no_vocals"},
+	}
+	for name, body := range renderCases {
+		if rec, _ := e.requestRender(t, owner, p.Revision, body); rec.Code != http.StatusBadRequest {
+			t.Errorf("render %s: %d %s", name, rec.Code, rec.Body)
+		}
+	}
+	rec, _ := e.requestRender(t, owner, p.Revision, map[string]any{"accompaniment_mode": "demucs_no_vocals", "reviewed": false})
+	if rec.Code != http.StatusUnprocessableEntity || code(t, rec) != "review_required" {
+		t.Fatalf("separated review: %d %s", rec.Code, rec.Body)
+	}
+	if n := e.scalar(t, `SELECT count(*)::text FROM jobs WHERE production_id=$1::uuid AND kind IN ('render_preview','render_package')`, p.ID); n != "0" {
+		t.Fatalf("invalid requests inserted %s jobs", n)
+	}
+}
+
+func TestSeparatedRequestsRejectUnavailableSourceBoundSnapshots(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	for _, name := range []string{"legacy null", "wrong source", "foreign separation", "missing separation", "missing stem", "foreign stem", "deleted source"} {
+		t.Run(name, func(t *testing.T) {
+			p := e.production(t, owner, 2)
+			switch name {
+			case "legacy null":
+				e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+			case "wrong source":
+				e.bindRevisionSource(t, p)
+				e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+				e.exec(t, `UPDATE revisions SET source_sha256=$2 WHERE id=$1::uuid`, p.Revision, randHex(32))
+			case "foreign separation":
+				e.bindRevisionSource(t, p)
+				hash := randHex(32)
+				e.insertSeparation(t, p, hash, p.SourceKey+"/other", "htdemucs", separationOutput(p.ID, hash, strings.Repeat("c", 64)), time.Now())
+			case "missing separation":
+				e.bindRevisionSource(t, p)
+			case "missing stem", "foreign stem":
+				e.bindRevisionSource(t, p)
+				hash := randHex(32)
+				out := separationOutput(p.ID, hash, strings.Repeat("c", 64))
+				if name == "missing stem" {
+					delete(out, "bass")
+				} else {
+					out["drums"].(map[string]any)["storage_key"] = "productions/foreign/drums.wav"
+				}
+				e.insertSeparation(t, p, hash, p.SourceKey, "htdemucs", out, time.Now())
+			case "deleted source":
+				e.bindRevisionSource(t, p)
+				e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+				e.exec(t, `UPDATE sources SET deleted_at=now() WHERE production_id=$1::uuid`, p.ID)
+			}
+			rec := e.do(t, &owner, "POST", "/v1/revisions/"+p.Revision+"/previews", separatedPreviewBody())
+			if rec.Code != http.StatusConflict || code(t, rec) != "separation_unavailable" {
+				t.Fatalf("preview %d %s", rec.Code, rec.Body)
+			}
+			renderRec, _ := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+			if renderRec.Code != http.StatusConflict || code(t, renderRec) != "separation_unavailable" {
+				t.Fatalf("render %d %s", renderRec.Code, renderRec.Body)
+			}
+			if n := e.scalar(t, `SELECT count(*)::text FROM jobs WHERE production_id=$1::uuid AND kind IN ('render_preview','render_package')`, p.ID); n != "0" {
+				t.Fatalf("unavailable separation inserted %s jobs", n)
+			}
+		})
+	}
+}
+
+func TestSeparatedPreviewSnapshotsExactStemsAndCoalesces(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 0)
+	e.bindRevisionSource(t, p)
+	stemSHA := strings.Repeat("c", 64)
+	fixture := e.validSeparation(t, p, stemSHA, time.Now())
+	rec := e.do(t, &owner, "POST", "/v1/revisions/"+p.Revision+"/previews", separatedPreviewBody())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("preview %d %s", rec.Code, rec.Body)
+	}
+	res := decodeBody[PreviewResult](t, rec)
+	in := e.jobInput(t, res.Job.ID)
+	if len(in) != 9 || in["revision_id"] != p.Revision || in["start_ms"].(float64) != 0 || in["end_ms"].(float64) != 2000 ||
+		in["renderer_version"] != "test-renderer-1" || in["accompaniment_mode"] != AccompanimentDemucsNoVocals ||
+		in["source_sha256"] != p.SourceSHA || in["demucs_model"] != "htdemucs" || in["mix_version"] != DemucsNoVocalsMixVersion {
+		t.Fatalf("input %#v", in)
+	}
+	if _, ok := in["soundfont"]; ok {
+		t.Fatalf("separated preview contains SoundFont: %#v", in)
+	}
+	stems := in["stems"].(map[string]any)
+	if len(stems) != 3 {
+		t.Fatalf("stems %#v", stems)
+	}
+	for _, name := range []string{"drums", "bass", "other"} {
+		stem := stems[name].(map[string]any)
+		wantKey := "productions/" + p.ID + "/working/separate/" + fixture.InputHash + "/" + name + ".wav"
+		if len(stem) != 5 || stem["kind"] != "stem_"+name || stem["storage_key"] != wantKey || stem["mime"] != "audio/wav" ||
+			stem["size_bytes"].(float64) != 1 || stem["sha256"] != stemSHA {
+			t.Errorf("%s: %#v", name, stem)
+		}
+	}
+	if _, ok := stems["vocals"]; ok {
+		t.Fatal("vocals entered preview snapshot")
+	}
+	again := e.do(t, &owner, "POST", "/v1/revisions/"+p.Revision+"/previews", separatedPreviewBody())
+	if again.Code != http.StatusOK || decodeBody[PreviewResult](t, again).Job.ID != res.Job.ID {
+		t.Fatalf("coalescing %d %s", again.Code, again.Body)
+	}
+}
+
+func TestSeparatedRenderAllowsEmptyScoreWithoutSoundFont(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 0)
+	e.bindRevisionSource(t, p)
+	stemSHA := strings.Repeat("c", 64)
+	fixture := e.validSeparation(t, p, stemSHA, time.Now())
+	rec, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusAccepted || res.Job == nil {
+		t.Fatalf("render %d %s", rec.Code, rec.Body)
+	}
+	in := e.jobInput(t, res.Job.ID)
+	if len(in) != 17 || in["accompaniment_mode"] != AccompanimentDemucsNoVocals || in["source_sha256"] != p.SourceSHA ||
+		in["demucs_model"] != "htdemucs" || in["mix_version"] != DemucsNoVocalsMixVersion || in["allow_empty_score"] != false {
+		t.Fatalf("input %#v", in)
+	}
+	if _, ok := in["soundfont"]; ok {
+		t.Fatalf("separated package contains SoundFont: %#v", in)
+	}
+	stems := in["stems"].(map[string]any)
+	if len(stems) != 3 || stems["drums"].(map[string]any)["storage_key"] != "productions/"+p.ID+"/working/separate/"+fixture.InputHash+"/drums.wav" {
+		t.Fatalf("stems %#v", stems)
+	}
+	revisionSHA := e.scalar(t, `SELECT encode(sha256(convert_to(jsonb_build_object('score', score, 'lyrics', lyrics, 'visualizer', visualizer, 'settings', settings)::text, 'UTF8')), 'hex') FROM revisions WHERE id=$1::uuid`, p.Revision)
+	expectedStems := map[string]stemDescriptor{}
+	for _, name := range []string{"drums", "bass", "other"} {
+		expectedStems[name] = stemDescriptor{Kind: "stem_" + name,
+			StorageKey: "productions/" + p.ID + "/working/separate/" + fixture.InputHash + "/" + name + ".wav",
+			MIME:       "audio/wav", SizeBytes: 1, SHA256: stemSHA}
+	}
+	config := map[string]any{
+		"revision_id": p.Revision, "revision_sha256": revisionSHA, "source_sha256": p.SourceSHA,
+		"production":   map[string]any{"title": "Песня", "artist": "Артист", "language": "ru", "duration_ms": int64(5000)},
+		"cover_sha256": nil, "renderer_version": "test-renderer-1", "accompaniment_mode": AccompanimentDemucsNoVocals,
+		"demucs_model": "htdemucs", "mix_version": DemucsNoVocalsMixVersion, "stems": expectedStems,
+	}
+	raw, _ := json.Marshal(config)
+	if res.RenderConfigHash != sha(raw) {
+		t.Fatalf("separated config hash %s, want %s", res.RenderConfigHash, sha(raw))
+	}
+}
+
+func TestSeparatedSnapshotFieldsChangeInputAndConfigHashes(t *testing.T) {
+	newStems := func() map[string]any {
+		out := map[string]any{}
+		for _, name := range []string{"drums", "bass", "other"} {
+			out[name] = map[string]any{"kind": "stem_" + name, "storage_key": "productions/p/working/separate/h/" + name + ".wav",
+				"mime": "audio/wav", "size_bytes": int64(1), "sha256": strings.Repeat("c", 64)}
+		}
+		return out
+	}
+	base := map[string]any{"accompaniment_mode": AccompanimentDemucsNoVocals, "source_sha256": strings.Repeat("b", 64),
+		"demucs_model": "htdemucs", "mix_version": DemucsNoVocalsMixVersion, "stems": newStems()}
+	baseHash, _, err := inputHash("render_preview", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseConfigRaw, _ := json.Marshal(base)
+	baseConfigHash := sha(baseConfigRaw)
+	tests := map[string]func(map[string]any){
+		"mode":   func(v map[string]any) { v["accompaniment_mode"] = AccompanimentSynth },
+		"source": func(v map[string]any) { v["source_sha256"] = strings.Repeat("d", 64) },
+		"model":  func(v map[string]any) { v["demucs_model"] = "other-model" },
+		"mix":    func(v map[string]any) { v["mix_version"] = "other-mix" },
+	}
+	for _, name := range []string{"drums", "bass", "other"} {
+		stemName := name
+		tests[name+" key"] = func(v map[string]any) {
+			v["stems"].(map[string]any)[stemName].(map[string]any)["storage_key"] = "other-key"
+		}
+		tests[name+" sha"] = func(v map[string]any) {
+			v["stems"].(map[string]any)[stemName].(map[string]any)["sha256"] = strings.Repeat("e", 64)
+		}
+		tests[name+" size"] = func(v map[string]any) {
+			v["stems"].(map[string]any)[stemName].(map[string]any)["size_bytes"] = int64(2)
+		}
+	}
+	for name, mutate := range tests {
+		t.Run(name, func(t *testing.T) {
+			raw, _ := json.Marshal(base)
+			var changed map[string]any
+			_ = json.Unmarshal(raw, &changed)
+			mutate(changed)
+			gotHash, _, err := inputHash("render_preview", changed)
+			if err != nil {
+				t.Fatal(err)
+			}
+			changedRaw, _ := json.Marshal(changed)
+			if gotHash == baseHash || sha(changedRaw) == baseConfigHash {
+				t.Fatal("snapshot change did not change hashes")
+			}
+		})
+	}
+}
+
+func TestSeparatedRetryKeepsSnapshotAndNewRequestUsesLatest(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 2)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+	rec, first := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("first render %d %s", rec.Code, rec.Body)
+	}
+	originalInput := e.scalar(t, `SELECT input::text FROM jobs WHERE id=$1::uuid`, first.Job.ID)
+	tok := e.lease(t, first.Job.ID)
+	if _, err := e.jobs.Fail(ctx, first.Job.ID, jobs.FailInput{LeaseToken: tok, Code: "render_failed", Message: "boom"}); err != nil {
+		t.Fatal(err)
+	}
+	newSHA := strings.Repeat("d", 64)
+	newer := e.validSeparation(t, p, newSHA, time.Now().Add(time.Minute))
+	if _, err := e.jobs.Retry(ctx, owner, first.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.scalar(t, `SELECT input::text FROM jobs WHERE id=$1::uuid`, first.Job.ID); got != originalInput {
+		t.Fatalf("retry changed immutable input\n got %s\nwant %s", got, originalInput)
+	}
+	rec, second := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusAccepted || second.Job == nil || second.Job.ID == first.Job.ID || second.Job.InputHash == first.Job.InputHash {
+		t.Fatalf("new snapshot request %d %s", rec.Code, rec.Body)
+	}
+	newInput := e.jobInput(t, second.Job.ID)
+	stems := newInput["stems"].(map[string]any)
+	if stems["drums"].(map[string]any)["sha256"] != newSHA ||
+		stems["drums"].(map[string]any)["storage_key"] != "productions/"+p.ID+"/working/separate/"+newer.InputHash+"/drums.wav" {
+		t.Fatalf("new request did not select latest snapshot: %#v", stems)
+	}
+	if got := e.scalar(t, `SELECT input::text FROM jobs WHERE id=$1::uuid`, first.Job.ID); got != originalInput {
+		t.Fatal("new request changed failed retried row")
 	}
 }
 

@@ -53,11 +53,12 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 }
 
 var kindStatus = map[Kind]int{
-	KindInvalid:   http.StatusUnprocessableEntity,
-	KindNotFound:  http.StatusNotFound,
-	KindConflict:  http.StatusConflict,
-	KindTooLarge:  http.StatusRequestEntityTooLarge,
-	KindForbidden: http.StatusForbidden,
+	KindInvalid:    http.StatusUnprocessableEntity,
+	KindNotFound:   http.StatusNotFound,
+	KindConflict:   http.StatusConflict,
+	KindTooLarge:   http.StatusRequestEntityTooLarge,
+	KindForbidden:  http.StatusForbidden,
+	KindBadRequest: http.StatusBadRequest,
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, err error) {

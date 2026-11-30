@@ -359,6 +359,21 @@ func invalidSoundFontRef(string) error {
 	return invalid("invalid_soundfont", "soundfont_id must name an existing SoundFont")
 }
 
+func validateAccompanimentRequest(rawMode string, soundFontID *string) (string, error) {
+	mode, ok := accompanimentMode(rawMode)
+	if !ok {
+		return "", badRequest("invalid_accompaniment_mode", "accompaniment_mode must be synth or demucs_no_vocals")
+	}
+	if mode == AccompanimentSynth {
+		if soundFontID == nil || *soundFontID == "" {
+			return "", badRequest("soundfont_required", "soundfont_id is required for synth accompaniment")
+		}
+	} else if soundFontID != nil {
+		return "", badRequest("soundfont_not_allowed", "soundfont_id must be omitted for demucs_no_vocals accompaniment")
+	}
+	return mode, nil
+}
+
 func soundFontInput(sf SoundFont) map[string]any {
 	return map[string]any{"id": sf.ID, "version": sf.Version, "sha256": sf.SHA256, "storage_key": sf.storageKey}
 }
@@ -405,9 +420,17 @@ func inputHash(kind string, input map[string]any) (string, []byte, error) {
 	return hex.EncodeToString(sum[:]), in, nil
 }
 
+func addSeparationFields(input map[string]any, snapshot separationSnapshot) {
+	input["accompaniment_mode"] = AccompanimentDemucsNoVocals
+	input["source_sha256"] = snapshot.SourceSHA256
+	input["demucs_model"] = snapshot.DemucsModel
+	input["mix_version"] = DemucsNoVocalsMixVersion
+	input["stems"] = snapshot.Stems
+}
+
 // RequestPreview queues a render_preview job of the exact revision for the
-// range [start_ms, end_ms) (at most 30 s, inside the score) with the given
-// SoundFont. Identical active requests return the same job. The production
+// range [start_ms, end_ms) (at most 30 s, inside the score) with the requested
+// accompaniment. Identical active requests return the same job. The production
 // status is never changed.
 func (s *Service) RequestPreview(ctx context.Context, actor auth.User, revisionID string, in PreviewRequest) (PreviewResult, error) {
 	ri, err := s.authorizeRevision(ctx, actor, revisionID)
@@ -427,21 +450,33 @@ func (s *Service) RequestPreview(ctx context.Context, actor auth.User, revisionI
 	if start < 0 || start >= end || end > score.DurationMS || end-start > MaxPreviewMS {
 		return PreviewResult{}, invalid("invalid_range", "The preview range must satisfy 0 <= start_ms < end_ms <= duration and last at most 30 s")
 	}
-	sf, err := s.soundFont(ctx, in.SoundFontID, invalidSoundFontRef)
+	mode, err := validateAccompanimentRequest(in.AccompanimentMode, in.SoundFontID)
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	input := map[string]any{"revision_id": ri.ID, "soundfont": soundFontInput(sf), "start_ms": start, "end_ms": end,
-		"renderer_version": s.opts.RendererVersion}
-	hash, raw, err := inputHash("render_preview", input)
-	if err != nil {
-		return PreviewResult{}, err
+	input := map[string]any{"revision_id": ri.ID, "start_ms": start, "end_ms": end, "renderer_version": s.opts.RendererVersion}
+	if mode == AccompanimentSynth {
+		sf, err := s.soundFont(ctx, *in.SoundFontID, invalidSoundFontRef)
+		if err != nil {
+			return PreviewResult{}, err
+		}
+		input["soundfont"] = soundFontInput(sf)
 	}
 	id, err := newUUID()
 	if err != nil {
 		return PreviewResult{}, err
 	}
-	j, created, err := s.repo.enqueuePreview(ctx, id, ri.ProductionID, ri.ID, hash, raw)
+	plan := func(resolve separationResolver) (string, []byte, error) {
+		if mode == AccompanimentDemucsNoVocals {
+			snapshot, err := resolve()
+			if err != nil {
+				return "", nil, err
+			}
+			addSeparationFields(input, snapshot)
+		}
+		return inputHash("render_preview", input)
+	}
+	j, created, err := s.repo.enqueuePreview(ctx, id, ri.ProductionID, ri.ID, plan)
 	if err != nil {
 		return PreviewResult{}, err
 	}
@@ -543,13 +578,20 @@ func (s *Service) RequestRender(ctx context.Context, actor auth.User, revisionID
 	if !in.Reviewed {
 		return RenderResult{}, invalid("review_required", "Confirm that the score and lyrics were reviewed (reviewed: true)")
 	}
-	sf, err := s.soundFont(ctx, in.SoundFontID, invalidSoundFontRef)
+	mode, err := validateAccompanimentRequest(in.AccompanimentMode, in.SoundFontID)
 	if err != nil {
 		return RenderResult{}, err
 	}
+	var sf SoundFont
+	if mode == AccompanimentSynth {
+		sf, err = s.soundFont(ctx, *in.SoundFontID, invalidSoundFontRef)
+		if err != nil {
+			return RenderResult{}, err
+		}
+	}
 	res, err := s.repo.requestRender(ctx, ri.ID, func(owner string) bool { return canAccess(actor, owner) },
-		func(rc renderContext, cover func(string) (*coverAsset, error)) (string, string, []byte, error) {
-			return s.plan(actor, ri.ID, sf, in.AllowEmptyScore, rc, cover)
+		func(rc renderContext, cover func(string) (*coverAsset, error), resolve separationResolver) (string, string, []byte, error) {
+			return s.plan(actor, ri.ID, mode, sf, in.AllowEmptyScore, rc, cover, resolve)
 		})
 	if errors.Is(err, errNoRows) {
 		return RenderResult{}, ErrNotFound
@@ -561,14 +603,14 @@ func (s *Service) RequestRender(ctx context.Context, actor auth.User, revisionID
 //   - the revision must be the production's current revision (historical
 //     revisions are 409 stale_revision) and the production renderable
 //     (needs_editing, published or rendering) with a live source and duration;
-//   - a score without audible notes needs allow_empty_score (422 empty_score);
+//   - a synth score without audible notes needs allow_empty_score (422 empty_score);
 //   - a visualizer cover_asset must be an image asset of this production.
 //
 // render_config_hash = SHA-256 of the canonical JSON of the revision ID and
-// content hash, the source hash, the SoundFont (id, version, hash), the
+// content hash, the source hash, the SoundFont or separated-stem snapshot, the
 // production metadata, the cover hash and the renderer version.
-func (s *Service) plan(actor auth.User, revisionID string, sf SoundFont, allowEmpty bool, rc renderContext,
-	coverOf func(string) (*coverAsset, error)) (string, string, []byte, error) {
+func (s *Service) plan(actor auth.User, revisionID, mode string, sf SoundFont, allowEmpty bool, rc renderContext,
+	coverOf func(string) (*coverAsset, error), resolve separationResolver) (string, string, []byte, error) {
 	if rc.CurrentRevision == nil || *rc.CurrentRevision != revisionID {
 		return "", "", nil, conflict("stale_revision", "Only the production's current revision can be rendered")
 	}
@@ -576,20 +618,27 @@ func (s *Service) plan(actor auth.User, revisionID string, sf SoundFont, allowEm
 		return "", "", nil, conflict("invalid_production_state", "The production cannot be rendered while it is "+rc.Status)
 	}
 	if rc.SourceKey == nil || rc.SourceSHA == nil || rc.MediaKind == nil || rc.DurationMS == nil {
+		if mode == AccompanimentDemucsNoVocals {
+			_, err := separationUnavailable()
+			return "", "", nil, err
+		}
 		return "", "", nil, conflict("source_missing", "The production has no ingested source")
 	}
-	n, err := audibleNotes(rc.Score)
-	if err != nil {
-		return "", "", nil, err
-	}
-	if n == 0 && !allowEmpty {
-		return "", "", nil, invalid("empty_score", "The score has no audible notes; confirm intentional silence with allow_empty_score")
+	if mode == AccompanimentSynth {
+		n, err := audibleNotes(rc.Score)
+		if err != nil {
+			return "", "", nil, err
+		}
+		if n == 0 && !allowEmpty {
+			return "", "", nil, invalid("empty_score", "The score has no audible notes; confirm intentional silence with allow_empty_score")
+		}
 	}
 	var vis struct {
 		CoverAsset string `json:"cover_asset"`
 	}
 	_ = json.Unmarshal(rc.Visualizer, &vis)
 	var cover *coverAsset
+	var err error
 	if vis.CoverAsset != "" {
 		if cover, err = coverOf(vis.CoverAsset); err != nil {
 			return "", "", nil, err
@@ -598,14 +647,26 @@ func (s *Service) plan(actor auth.User, revisionID string, sf SoundFont, allowEm
 			return "", "", nil, invalid("invalid_cover", "The visualizer cover_asset is not an image asset of this production")
 		}
 	}
+	var snapshot separationSnapshot
+	if mode == AccompanimentDemucsNoVocals {
+		snapshot, err = resolve()
+		if err != nil {
+			return "", "", nil, err
+		}
+	}
 	production := map[string]any{"title": rc.Title, "artist": rc.Artist, "language": rc.Language, "duration_ms": *rc.DurationMS}
-	sfMeta := map[string]any{"id": sf.ID, "version": sf.Version, "sha256": sf.SHA256}
 	var coverSHA any
 	if cover != nil {
 		coverSHA = cover.SHA256
 	}
-	config, err := json.Marshal(map[string]any{"revision_id": revisionID, "revision_sha256": rc.RevisionSHA, "source_sha256": *rc.SourceSHA,
-		"soundfont": sfMeta, "production": production, "cover_sha256": coverSHA, "renderer_version": s.opts.RendererVersion})
+	configInput := map[string]any{"revision_id": revisionID, "revision_sha256": rc.RevisionSHA, "source_sha256": *rc.SourceSHA,
+		"production": production, "cover_sha256": coverSHA, "renderer_version": s.opts.RendererVersion}
+	if mode == AccompanimentSynth {
+		configInput["soundfont"] = map[string]any{"id": sf.ID, "version": sf.Version, "sha256": sf.SHA256}
+	} else {
+		addSeparationFields(configInput, snapshot)
+	}
+	config, err := json.Marshal(configInput)
 	if err != nil {
 		return "", "", nil, err
 	}
@@ -615,13 +676,19 @@ func (s *Service) plan(actor auth.User, revisionID string, sf SoundFont, allowEm
 	if err != nil {
 		return "", "", nil, err
 	}
-	input, err := json.Marshal(map[string]any{
+	jobInput := map[string]any{
 		"package_id": id, "revision_id": revisionID, "revision_sha256": rc.RevisionSHA, "render_config_hash": hash,
 		"renderer_version": s.opts.RendererVersion, "source_key": *rc.SourceKey,
-		"source":    map[string]any{"key": *rc.SourceKey, "sha256": *rc.SourceSHA, "media_kind": *rc.MediaKind, "duration_ms": *rc.DurationMS},
-		"soundfont": soundFontInput(sf), "production": production, "cover": cover, "allow_empty_score": allowEmpty,
+		"source":     map[string]any{"key": *rc.SourceKey, "sha256": *rc.SourceSHA, "media_kind": *rc.MediaKind, "duration_ms": *rc.DurationMS},
+		"production": production, "cover": cover, "allow_empty_score": allowEmpty,
 		"model_versions": modelVersions(rc.ScoreModel, rc.LyricsModel), "requested_by": actor.ID,
-	})
+	}
+	if mode == AccompanimentSynth {
+		jobInput["soundfont"] = soundFontInput(sf)
+	} else {
+		addSeparationFields(jobInput, snapshot)
+	}
+	input, err := json.Marshal(jobInput)
 	return id, hash, input, err
 }
 
