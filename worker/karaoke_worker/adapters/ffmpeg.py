@@ -156,13 +156,8 @@ def ingest(source: Path, workdir: Path, *, max_duration_ms: int, max_source_byte
     return IngestResult(path=working, duration_ms=ms, media_kind=media_kind, technical=technical)
 
 
-def decoded_duration_ms(body: dict) -> int:
-    """Authoritative duration of the decoded working WAV.
-
-    The stream must be one 44.1 kHz stereo ``pcm_s16le`` stream with time base
-    1/44100, so ``duration_ts`` is its exact number of sample frames.
-    Milliseconds are rounded half up: ``(frames * 1000 + 22050) // 44100``.
-    """
+def decoded_pcm_frames(body: dict) -> int:
+    """Exact sample-frame count of one decoded 44.1 kHz stereo PCM stream."""
     streams = audio_streams(body)
     ok = (len(streams) == 1 and streams[0].get("codec_name") == "pcm_s16le" and _int(streams[0].get("sample_rate")) == SAMPLE_RATE
           and _int(streams[0].get("channels")) == CHANNELS)
@@ -171,6 +166,12 @@ def decoded_duration_ms(body: dict) -> int:
     frames = streams[0].get("duration_ts")
     if streams[0].get("time_base") != f"1/{SAMPLE_RATE}" or not isinstance(frames, int) or isinstance(frames, bool) or frames < 0:
         raise StageError("invalid_output", "The working audio has no exact PCM sample count", False)
+    return frames
+
+
+def decoded_duration_ms(body: dict) -> int:
+    """Authoritative duration of decoded PCM, rounded half up to milliseconds."""
+    frames = decoded_pcm_frames(body)
     ms = (frames * 1000 + SAMPLE_RATE // 2) // SAMPLE_RATE
     if ms <= 0:
         raise StageError("invalid_duration", "The decoded audio is empty", False)

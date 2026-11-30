@@ -107,9 +107,11 @@ class _Render:
         self.check()
         self.ctx.client.checkpoint(self.job, progress, assets=list(assets))
 
-    def download_verified(self, key: str, sha256: str, dest: Path, what: str) -> Path:
+    def download_verified(self, key: str, sha256: str, dest: Path, what: str, *, expected_size: int | None = None) -> Path:
         self.check()
         self.ctx.client.download(self.job, key, dest)
+        if expected_size is not None and dest.stat().st_size != expected_size:
+            raise StageError("input_integrity", f"The {what} does not match its recorded size", False)
         if _digest(dest) != sha256:
             raise StageError("input_integrity", f"The {what} does not match its recorded SHA-256", False)
         return dest
