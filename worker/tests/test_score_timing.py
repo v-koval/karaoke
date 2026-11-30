@@ -13,6 +13,14 @@ def test_tempo_map_converts_across_tempo_change():
     assert tick_to_ms(1440, tempos, 480) == 2000
 
 
+def test_integral_float_tempo_and_position_values_use_exact_integer_arithmetic():
+    tempos = [Tempo(0.0, 120.0), Tempo(1000.0, 60.0)]
+    assert tempo_ticks(tempos, 480) == [0, 960]
+    assert ms_to_tick(1500.0, tempos, 480) == 1200
+    assert tick_to_ms(1200.0, tempos, 480) == 1500
+    assert tempos == [Tempo(0.0, 120.0), Tempo(1000.0, 60.0)]
+
+
 def test_single_tempo_zero_interior_and_end():
     tempos = [Tempo(0, 120.0)]
     assert ms_to_tick(0, tempos, 480) == 0

@@ -140,19 +140,23 @@ def _random_case(rng, max_notes, duration_ms):
     tracks = []
     for t in range(3):
         count = rng.randint(0, max_notes)
-        if t == 2:
-            choices = [36, 38, 42, 45, 46]
-        else:
-            choices = list(range(21, 109))
-        count = min(count, len(choices))
-        # Shared revision validation permits overlapping different pitches but
-        # rejects ambiguous same-pitch MIDI intervals.
-        pitches = rng.sample(choices, count)
+        choices = (36, 38, 42, 45, 46) if t == 2 else tuple(range(21, 109))
+        next_free = {}
         notes = []
-        for i in range(count):
-            start = rng.randrange(0, duration_ms - 1)
+        attempts = 0
+        while len(notes) < count and attempts < count * 20:
+            attempts += 1
+            pitch = rng.choice(choices)
+            earliest = next_free.get(pitch, 0)
+            if earliest >= duration_ms - 1:
+                continue
+            start = rng.randrange(earliest, duration_ms - 1)
             dur = rng.randint(1, min(duration_ms - start, rng.choice((5, 60, 400, 3000))))
-            notes.append(note(f"r{t}-{i}-{start}-{dur}", pitches[i], start, dur, rng.randint(1, 127)))
+            i = len(notes)
+            notes.append(note(f"r{t}-{i}-{start}-{dur}", pitch, start, dur, rng.randint(1, 127)))
+            # At 20 BPM one PPQ480 tick is 6.25 ms. A 10 ms gap keeps repeated
+            # pitches unambiguous after rounding without removing repetitions.
+            next_free[pitch] = start + dur + 10
         tracks.append(notes)
     return _score(duration_ms, tempos, tracks)
 
@@ -165,4 +169,8 @@ def test_property_random_scores_export_with_timing_within_one_ms(seed):
 
 def test_property_dense_bounded_case():
     rng = random.Random(9001)
-    _check_timing(_random_case(rng, max_notes=60, duration_ms=30000))
+    score = _random_case(rng, max_notes=60, duration_ms=30000)
+    drum_pitches = [item["pitch"] for item in score["tracks"][2]["notes"]]
+    assert len(drum_pitches) > 5
+    assert len(set(drum_pitches)) < len(drum_pitches)
+    _check_timing(score)

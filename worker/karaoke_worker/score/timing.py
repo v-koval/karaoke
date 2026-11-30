@@ -25,14 +25,21 @@ MIN_BPM = 20.0
 MAX_BPM = 400.0
 
 
+def _is_int(value: Any) -> bool:
+    return ((isinstance(value, int) and not isinstance(value, bool)) or
+            (isinstance(value, float) and math.isfinite(value) and value.is_integer()))
+
+
 @dataclass(frozen=True)
 class Tempo:
     time_ms: int
     bpm: float
 
-
-def _is_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool)
+    def __post_init__(self):
+        # JSON Schema integers include integral-valued JSON floats. Normalize
+        # only this internal timing value, never the stored score document.
+        if _is_int(self.time_ms) and not isinstance(self.time_ms, int):
+            object.__setattr__(self, "time_ms", int(self.time_ms))
 
 
 def _round_half_up(value: Fraction) -> int:
@@ -64,9 +71,10 @@ def _check_ppq(ppq: Any) -> None:
         raise ValueError("ppq must be a positive integer")
 
 
-def _check_position(value: Any, what: str) -> None:
+def _check_position(value: Any, what: str) -> int:
     if not _is_int(value) or value < 0:
         raise ValueError(f"{what} must be a non-negative integer")
+    return int(value)
 
 
 def _rate(tempo: Tempo, ppq: int) -> Fraction:
@@ -85,7 +93,7 @@ def tempo_ticks(tempos: Sequence[Tempo], ppq: int) -> list[int]:
 
 
 def ms_to_tick(ms: int, tempos: Sequence[Tempo], ppq: int) -> int:
-    _check_position(ms, "ms")
+    ms = _check_position(ms, "ms")
     starts = tempo_ticks(tempos, ppq)
     index = max(i for i, t in enumerate(tempos) if t.time_ms <= ms)
     tempo = tempos[index]
@@ -93,7 +101,7 @@ def ms_to_tick(ms: int, tempos: Sequence[Tempo], ppq: int) -> int:
 
 
 def tick_to_ms(tick: int, tempos: Sequence[Tempo], ppq: int) -> int:
-    _check_position(tick, "tick")
+    tick = _check_position(tick, "tick")
     starts = tempo_ticks(tempos, ppq)
     index = max(i for i, start in enumerate(starts) if start <= tick)
     tempo = tempos[index]
@@ -110,7 +118,7 @@ def _quarter_starts(tempos: Sequence[Tempo]) -> list[Fraction]:
 
 def ms_to_quarters(ms: int, tempos: Sequence[Tempo]) -> Fraction:
     """Exact quarter-note position of ``ms``: no tick, grid or float rounding."""
-    _check_position(ms, "ms")
+    ms = _check_position(ms, "ms")
     validate_tempos(tempos)
     starts = _quarter_starts(tempos)
     index = max(i for i, t in enumerate(tempos) if t.time_ms <= ms)

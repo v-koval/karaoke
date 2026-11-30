@@ -182,7 +182,10 @@ def render_preview(r: _Render) -> HandlerResult:
         raise _invalid("preview range must be 0 <= start_ms < end_ms with at most 30 s")
     versions = renderer_versions(job.input)
     rev = r.revision()
-    clipped = package.clip_score(rev["score"], start, end)
+    try:
+        clipped = package.clip_score(rev["score"], start, end)
+    except ValueError as exc:
+        raise _invalid(str(exc)) from None
     soundfont, sf_meta = r.soundfont()
     r.checkpoint(20)
     duration = end - start

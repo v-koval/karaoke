@@ -12,10 +12,17 @@ import {
   type ScoreHistory,
 } from './scoreReducer'
 import { BASS, D1, DRUMS, makeScore, N1, N2, NEW1, NEW2 } from './testFixtures'
+import type { Score } from './types'
 
 const initial = () => createHistory(makeScore())
 const bass = (h: ScoreHistory) => h.present.tracks[0]
 const note = (h: ScoreHistory, id = N1) => bass(h).notes.find((n) => n.id === id)!
+
+const INTEGRAL_SCORE_JSON = '{"schema_version":1,"duration_ms":4000.0,"ppq":480,"tempos":[{"time_ms":0.0,"bpm":120.0}],' +
+  '"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1,"program":33,' +
+  '"volume":100,"pan":64,"muted":false,"notes":[' +
+  '{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48,"start_ms":0.0,"duration_ms":1.0,"velocity":90},' +
+  '{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48,"start_ms":1.0,"duration_ms":1.0,"velocity":90}]}]}'
 
 describe('scoreReducer notes', () => {
   it('moves a note and supports undo', () => {
@@ -268,6 +275,40 @@ describe('validateScore', () => {
 
   it('accepts the fixture', () => {
     expect(validateScore(makeScore())).toEqual([])
+  })
+
+  it('accepts integral-valued raw JSON numbers without mutating the score', () => {
+    const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
+    const before = structuredClone(score)
+    expect(validateScore(score)).toEqual([])
+    expect(score).toEqual(before)
+  })
+
+  it('keeps exact tick collision parity for integral-valued raw JSON numbers', () => {
+    const raw = INTEGRAL_SCORE_JSON.replace('"bpm":120.0', '"bpm":20.7')
+      .replace('"start_ms":0.0', '"start_ms":624.0')
+      .replace('"start_ms":1.0', '"start_ms":625.0')
+    expect(validateScore(JSON.parse(raw) as Score)).toContainEqual({
+      document: 'score', path: '$.tracks[0].notes[1].start_ms', message: overlapMessage,
+    })
+  })
+
+  it('reports canonical paths for nonintegral, nonfinite, and boolean note times', () => {
+    const cases = [
+      { field: 'start_ms', value: 1.5, path: '$.tracks[0].notes[0].start_ms' },
+      { field: 'start_ms', value: Number.NaN, path: '$.tracks[0].notes[0].start_ms' },
+      { field: 'start_ms', value: true, path: '$.tracks[0].notes[0].start_ms' },
+      { field: 'duration_ms', value: 1.5, path: '$.tracks[0].notes[0].duration_ms' },
+      { field: 'duration_ms', value: Number.POSITIVE_INFINITY, path: '$.tracks[0].notes[0].duration_ms' },
+    ] as const
+    for (const tc of cases) {
+      const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
+      score.tracks[0].notes[0][tc.field] = tc.value as number
+      expect(validateScore(score)).toContainEqual(expect.objectContaining({ document: 'score', path: tc.path }))
+    }
+    const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
+    score.duration_ms = 4000.5
+    expect(validateScore(score)).toContainEqual(expect.objectContaining({ document: 'score', path: '$.duration_ms' }))
   })
 
   it('reports Russian messages for invalid documents', () => {

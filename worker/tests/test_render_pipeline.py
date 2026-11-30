@@ -11,6 +11,7 @@ from karaoke_worker import pipeline
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.api_client import ApiClient, ClientConfig, Job, StorageError
 from karaoke_worker.contracts import validate_contract
+from karaoke_worker.domain import validate_score
 from karaoke_worker.main import JobContext
 from karaoke_worker.pipeline import Settings
 from tests.score_fixtures import note, sample_score, track
@@ -328,6 +329,21 @@ def test_package_score_midi_value_error_is_structured_invalid_input(api, client,
         run("render_package", package_job(), client, settings)
 
     assert (error.value.code, error.value.retryable, error.value.message) == ("invalid_input", False, message)
+
+
+def test_preview_clip_tick_collision_is_structured_invalid_input(api, client, settings, media):
+    score = api.revision["score"]
+    score["tempos"] = [{"time_ms": 0, "bpm": 60.0}]
+    score["tracks"] = [track("Lead", [note("clip-a", 60, 0, 101), note("clip-b", 60, 101, 1)])]
+    validate_score(score)  # The full revision touches at tick 48 and is valid.
+
+    with pytest.raises(StageError) as error:
+        run("render_preview", preview_job(100, 1000), client, settings)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert "$.tracks[0].notes[1].start_ms" in error.value.message
+    assert "Same-pitch overlapping notes cannot be exported unambiguously to MIDI" in error.value.message
+    assert media.renders == [] and api.puts == []
 
 
 def test_score_duration_must_match_production(api, client, settings, media):

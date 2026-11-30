@@ -33,6 +33,55 @@ def test_midi_invariants_allow_touching_different_pitch_and_muted_tracks():
     validate_score(score)
 
 
+def test_integral_valued_json_numbers_validate_and_export_without_mutation():
+    from karaoke_worker.score.midi import score_to_midi_bytes
+
+    score = json.loads(INTEGRAL_SCORE_JSON)
+    before = copy.deepcopy(score)
+    validate_score(score)
+    assert score_to_midi_bytes(score)
+    assert score == before
+    assert isinstance(score["duration_ms"], float)
+    assert isinstance(score["tempos"][0]["time_ms"], float)
+    assert all(isinstance(note[field], float) for note in score["tracks"][0]["notes"]
+               for field in ("start_ms", "duration_ms"))
+
+
+def test_integral_valued_json_numbers_keep_exact_tick_collision_parity():
+    from karaoke_worker.contracts import ContractError
+
+    with pytest.raises(ContractError) as error:
+        validate_score(json.loads(INTEGRAL_COLLISION_JSON))
+    assert error.value.path == "$.tracks[0].notes[1].start_ms"
+    assert error.value.message == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+
+
+@pytest.mark.parametrize("old,new,path", [
+    ('"time_ms":0.0', '"time_ms":0.5', "$.tempos[0].time_ms"),
+    ('"start_ms":0.0', '"start_ms":1.5', "$.tracks[0].notes[0].start_ms"),
+    ('"duration_ms":1.0', '"duration_ms":1.5', "$.tracks[0].notes[0].duration_ms"),
+    ('"duration_ms":4000.0', '"duration_ms":4000.5', "$.duration_ms"),
+    ('"start_ms":0.0', '"start_ms":true', "$.tracks[0].notes[0].start_ms"),
+])
+def test_nonintegral_json_numbers_keep_canonical_field_errors(old, new, path):
+    from karaoke_worker.contracts import ContractError
+
+    with pytest.raises(ContractError) as error:
+        validate_score(json.loads(INTEGRAL_SCORE_JSON.replace(old, new, 1)))
+    assert error.value.path == path
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_note_positions_keep_canonical_field_errors(bad):
+    from karaoke_worker.contracts import ContractError
+
+    score = json.loads(INTEGRAL_SCORE_JSON)
+    score["tracks"][0]["notes"][0]["start_ms"] = bad
+    with pytest.raises(ContractError) as error:
+        validate_score(score)
+    assert error.value.path == "$.tracks[0].notes[0].start_ms"
+
+
 def test_rejects_word_outside_its_line():
     lyrics = json.loads((FIXTURES / "lyrics_valid.json").read_text(encoding="utf-8"))
     lyrics["lines"][0]["words"][0]["end_ms"] = 2000
@@ -50,6 +99,14 @@ def load(name):
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 ROOT = Path(__file__).resolve().parents[2] / "contracts"
+
+INTEGRAL_SCORE_JSON = """{"schema_version":1,"duration_ms":4000.0,"ppq":480,"tempos":[{"time_ms":0.0,"bpm":120.0}],
+"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1,"program":33,
+"volume":100,"pan":64,"muted":false,"notes":[
+{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48,"start_ms":0.0,"duration_ms":1.0,"velocity":90},
+{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48,"start_ms":1.0,"duration_ms":1.0,"velocity":90}]}]}"""
+INTEGRAL_COLLISION_JSON = INTEGRAL_SCORE_JSON.replace('"bpm":120.0', '"bpm":20.7').replace(
+    '"start_ms":0.0', '"start_ms":624.0').replace('"start_ms":1.0', '"start_ms":625.0')
 
 @pytest.mark.parametrize("name", ["score", "lyrics", "visualizer"])
 def test_schema_is_valid_draft_2020_12(name):

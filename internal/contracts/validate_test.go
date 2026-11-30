@@ -53,6 +53,45 @@ func readFixture(t *testing.T, name string) []byte {
 
 const visualizerOK = `{"schema_version":1,"theme":"dark","background":"#000000","foreground":"#FFFFFF","show_wave":true}`
 
+const integralScoreJSON = `{"schema_version":1,"duration_ms":4000.0,"ppq":480,"tempos":[{"time_ms":0.0,"bpm":120.0}],"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1,"program":33,"volume":100,"pan":64,"muted":false,"notes":[{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48,"start_ms":0.0,"duration_ms":1.0,"velocity":90},{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48,"start_ms":1.0,"duration_ms":1.0,"velocity":90}]}]}`
+
+func TestIntegralValuedJSONNumbersValidateWithoutCanonicalizingLiterals(t *testing.T) {
+	canonical, err := validator(t).Validate("score", []byte(integralScoreJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, literal := range []string{`"duration_ms":4000.0`, `"time_ms":0.0`, `"start_ms":0.0`, `"start_ms":1.0`, `"duration_ms":1.0`} {
+		if !bytes.Contains(canonical, []byte(literal)) {
+			t.Errorf("canonical score lost %s: %s", literal, canonical)
+		}
+	}
+}
+
+func TestIntegralValuedJSONNumbersKeepExactTickCollisionParity(t *testing.T) {
+	raw := strings.Replace(integralScoreJSON, `"bpm":120.0`, `"bpm":20.7`, 1)
+	raw = strings.Replace(raw, `"start_ms":0.0`, `"start_ms":624.0`, 1)
+	raw = strings.Replace(raw, `"start_ms":1.0`, `"start_ms":625.0`, 1)
+	field := firstField(t, func() error { _, err := validator(t).Validate("score", []byte(raw)); return err }())
+	if field.Path != "$.tracks[0].notes[1].start_ms" || field.Message != "Same-pitch overlapping notes cannot be exported unambiguously to MIDI" {
+		t.Fatalf("field %+v", field)
+	}
+}
+
+func TestNonintegralJSONNumbersKeepCanonicalFieldErrors(t *testing.T) {
+	for _, tc := range []struct{ old, new, path string }{
+		{`"time_ms":0.0`, `"time_ms":0.5`, "$.tempos[0].time_ms"},
+		{`"start_ms":0.0`, `"start_ms":1.5`, "$.tracks[0].notes[0].start_ms"},
+		{`"duration_ms":1.0`, `"duration_ms":1.5`, "$.tracks[0].notes[0].duration_ms"},
+		{`"duration_ms":4000.0`, `"duration_ms":4000.5`, "$.duration_ms"},
+		{`"start_ms":0.0`, `"start_ms":true`, "$.tracks[0].notes[0].start_ms"},
+	} {
+		raw := strings.Replace(integralScoreJSON, tc.old, tc.new, 1)
+		if field := firstField(t, func() error { _, err := validator(t).Validate("score", []byte(raw)); return err }()); field.Path != tc.path {
+			t.Errorf("%s -> %s: field %+v, want %s", tc.old, tc.new, field, tc.path)
+		}
+	}
+}
+
 func TestValidWorkerFixturesPass(t *testing.T) {
 	v := validator(t)
 	if err := v.ValidateDraft(readFixture(t, "score_valid.json"), readFixture(t, "lyrics_valid.json")); err != nil {
