@@ -411,7 +411,7 @@ ON CONFLICT DO NOTHING`, l.ProductionID, l.RevisionID, n.Kind, n.InputHash, []by
 			if draft == nil {
 				return errInvalidScoreOutput
 			}
-			if err := attachDraftRevision(ctx, tx, l.ProductionID, *draft); err != nil {
+			if err := attachDraftRevision(ctx, tx, l, *draft); err != nil {
 				return err
 			}
 			_, err = tx.Exec(ctx, `UPDATE productions SET status = 'needs_editing', last_error = NULL, updated_at = now()
@@ -559,15 +559,29 @@ func draftWriteError(err error) error {
 // attachDraftRevision makes the score/lyrics draft the production's current
 // revision inside the completion transaction (the production row is locked):
 //   - no current revision: revision 1 (number 1, version 1, no parent/base);
-//   - the current revision already holds the same score and lyrics (jsonb
-//     equality, e.g. identical media re-attached): nothing changes;
+//   - the current revision already holds the same score, lyrics and source
+//     SHA-256 (jsonb equality, e.g. identical media re-attached): nothing
+//     changes;
 //   - otherwise: a new child of the current revision with the next number and
 //     version and base_version = the parent's version. Existing revisions,
 //     edits included, are never modified.
 //
 // Draft revisions are authored by the production's creator, with the default
 // visualizer and empty settings.
-func attachDraftRevision(ctx context.Context, tx pgx.Tx, productionID string, d revisionDraft) error {
+func attachDraftRevision(ctx context.Context, tx pgx.Tx, l leased, d revisionDraft) error {
+	productionID := l.ProductionID
+	var in struct {
+		SourceKey string `json:"source_key"`
+	}
+	_ = json.Unmarshal(l.Input, &in)
+	if err := tx.QueryRow(ctx, `
+SELECT s.sha256 FROM productions p JOIN sources s ON s.id = p.source_id AND s.deleted_at IS NULL
+WHERE p.id = $1::uuid AND s.storage_key = $2`, productionID, in.SourceKey).Scan(&d.SourceSHA256); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errSourceChanged
+		}
+		return err
+	}
 	var owner string
 	var current *string
 	if err := tx.QueryRow(ctx, `SELECT created_by::text, current_revision_id::text FROM productions WHERE id = $1::uuid`, productionID).
@@ -577,27 +591,27 @@ func attachDraftRevision(ctx context.Context, tx pgx.Tx, productionID string, d 
 	var id string
 	if current == nil {
 		if err := tx.QueryRow(ctx, `
-INSERT INTO revisions (production_id, number, version, score, lyrics, visualizer, settings, change_summary, created_by)
-VALUES ($1::uuid, 1, 1, $2::jsonb, $3::jsonb, $4::jsonb, '{}'::jsonb, $5, $6::uuid)
-RETURNING id::text`, productionID, string(d.Score), string(d.Lyrics), DefaultVisualizer, initialDraftSummary, owner).Scan(&id); err != nil {
+INSERT INTO revisions (production_id, number, version, score, lyrics, visualizer, settings, change_summary, created_by, source_sha256)
+VALUES ($1::uuid, 1, 1, $2::jsonb, $3::jsonb, $4::jsonb, '{}'::jsonb, $5, $6::uuid, $7)
+RETURNING id::text`, productionID, string(d.Score), string(d.Lyrics), DefaultVisualizer, initialDraftSummary, owner, d.SourceSHA256).Scan(&id); err != nil {
 			return draftWriteError(err)
 		}
 	} else {
 		var same bool
-		if err := tx.QueryRow(ctx, `SELECT score = $2::jsonb AND lyrics = $3::jsonb FROM revisions WHERE id = $1::uuid`,
-			*current, string(d.Score), string(d.Lyrics)).Scan(&same); err != nil {
+		if err := tx.QueryRow(ctx, `SELECT score = $2::jsonb AND lyrics = $3::jsonb AND source_sha256 IS NOT DISTINCT FROM $4 FROM revisions WHERE id = $1::uuid`,
+			*current, string(d.Score), string(d.Lyrics), d.SourceSHA256).Scan(&same); err != nil {
 			return draftWriteError(err)
 		}
 		if same {
 			return nil
 		}
 		if err := tx.QueryRow(ctx, `
-INSERT INTO revisions (production_id, parent_id, number, version, base_version, score, lyrics, visualizer, settings, change_summary, created_by)
-SELECT $1::uuid, p.id, m.number + 1, m.version + 1, p.version, $3::jsonb, $4::jsonb, $5::jsonb, '{}'::jsonb, $6, $7::uuid
+INSERT INTO revisions (production_id, parent_id, number, version, base_version, score, lyrics, visualizer, settings, change_summary, created_by, source_sha256)
+SELECT $1::uuid, p.id, m.number + 1, m.version + 1, p.version, $3::jsonb, $4::jsonb, $5::jsonb, '{}'::jsonb, $6, $7::uuid, $8
 FROM revisions p,
      (SELECT max(number) AS number, max(version) AS version FROM revisions WHERE production_id = $1::uuid) m
 WHERE p.id = $2::uuid
-RETURNING id::text`, productionID, *current, string(d.Score), string(d.Lyrics), DefaultVisualizer, newSourceSummary, owner).Scan(&id); err != nil {
+RETURNING id::text`, productionID, *current, string(d.Score), string(d.Lyrics), DefaultVisualizer, newSourceSummary, owner, d.SourceSHA256).Scan(&id); err != nil {
 			return draftWriteError(err)
 		}
 	}

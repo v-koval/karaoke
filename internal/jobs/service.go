@@ -461,8 +461,9 @@ func (s *Service) Revision(ctx context.Context, id, leaseToken string) (Revision
 // revisionDraft is the score and lyrics a transcribe_score completion turns
 // into a draft revision.
 type revisionDraft struct {
-	Score  json.RawMessage
-	Lyrics json.RawMessage
+	Score        json.RawMessage
+	Lyrics       json.RawMessage
+	SourceSHA256 string
 }
 
 var errInvalidScoreOutput = invalid("invalid_output",

@@ -157,9 +157,15 @@ func (r *Repository) createChild(ctx context.Context, parentID string, base int6
 	var rev Revision
 	var score, lyrics, vis, settings []byte
 	err = tx.QueryRow(ctx, `
-INSERT INTO revisions (production_id, parent_id, number, version, base_version, score, lyrics, visualizer, settings, change_summary, created_by)
-SELECT $1::uuid, p.id, m.number + 1, m.version + 1, $3, $4::jsonb, $5::jsonb, $6::jsonb, p.settings, $7, $8::uuid
-FROM revisions p, (SELECT max(number) AS number, max(version) AS version FROM revisions WHERE production_id = $1::uuid) m
+INSERT INTO revisions (
+  production_id, parent_id, number, version, base_version,
+  score, lyrics, visualizer, settings, change_summary, created_by, source_sha256
+)
+SELECT $1::uuid, p.id, m.number + 1, m.version + 1, $3,
+       $4::jsonb, $5::jsonb, $6::jsonb, p.settings, $7, $8::uuid, p.source_sha256
+FROM revisions p,
+  (SELECT max(number) AS number, max(version) AS version
+   FROM revisions WHERE production_id = $1::uuid) m
 WHERE p.id = $2::uuid
 RETURNING id::text, number, version, score, lyrics, visualizer, settings, created_at`,
 		productionID, parentID, base, string(docs.Score), string(docs.Lyrics), string(docs.Visualizer), summary, actorID).

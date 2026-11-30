@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"sort"
 	"strings"
@@ -18,13 +21,17 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
 
 	"karaoke/internal/auth"
 	"karaoke/internal/contracts"
 	"karaoke/internal/jobs"
 	"karaoke/internal/productions"
 	"karaoke/internal/storage"
+	"karaoke/migrations"
 )
 
 type sessionStore struct {
@@ -434,6 +441,117 @@ func (e *env) requestRender(t *testing.T, u auth.User, revision string, body map
 
 func renderBody(sf SoundFont) map[string]any {
 	return map[string]any{"soundfont_id": sf.ID, "reviewed": true, "allow_empty_score": false}
+}
+
+func TestAccompanimentModeMigrationAndDownGuard(t *testing.T) {
+	base := os.Getenv("KARAOKE_TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("KARAOKE_TEST_DATABASE_URL not set; skipping migration integration test")
+	}
+	ctx := context.Background()
+	admin, err := sql.Open("pgx", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	name := "karaoke_migration_test_" + randHex(6)
+	if _, err := admin.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
+		admin.Close()
+		t.Fatal(err)
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	var db *sql.DB
+	t.Cleanup(func() {
+		if db != nil {
+			db.Close()
+		}
+		_, _ = admin.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
+		admin.Close()
+	})
+	db, err = sql.Open("pgx", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	goose.SetBaseFS(migrations.FS)
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpToContext(ctx, db, ".", 6); err != nil {
+		t.Fatal(err)
+	}
+
+	var owner, production, revision, manifestAsset, soundfont, legacyPackage string
+	if err := db.QueryRowContext(ctx, `INSERT INTO users (email, password_hash, role)
+VALUES ('migration@example.com', 'x', 'editor') RETURNING id::text`).Scan(&owner); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO productions (title, language, created_by, status)
+VALUES ('Song', 'en', $1::uuid, 'published') RETURNING id::text`, owner).Scan(&production); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO revisions (production_id, number, version, score, lyrics, visualizer, created_by)
+VALUES ($1::uuid, 1, 1, '{}', '{}', '{}', $2::uuid) RETURNING id::text`, production, owner).Scan(&revision); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO assets (production_id, revision_id, kind, storage_key, mime, size_bytes, sha256)
+VALUES ($1::uuid, $2::uuid, 'package_manifest', $3, 'application/json', 2, $4) RETURNING id::text`,
+		production, revision, "packages/"+production+"/legacy/manifest.json", strings.Repeat("aa", 32)).Scan(&manifestAsset); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO soundfonts (name, version, license_text, storage_key, sha256, size_bytes, created_by)
+VALUES ('Font', '1', 'MIT', $1, $2, 100, $3::uuid) RETURNING id::text`,
+		"soundfonts/"+production+"/font.sf2", strings.Repeat("ef", 32), owner).Scan(&soundfont); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO packages (production_id, revision_id, version, render_config_hash,
+  manifest_asset_id, created_by, soundfont_id, duration_ms, manifest)
+VALUES ($1::uuid, $2::uuid, 1, $3, $4::uuid, $5::uuid, $6::uuid, 2000, '{"format_version":1}') RETURNING id::text`,
+		production, revision, strings.Repeat("10", 32), manifestAsset, owner, soundfont).Scan(&legacyPackage); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := goose.UpContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	var mode string
+	if err := db.QueryRowContext(ctx, `SELECT accompaniment_mode FROM packages WHERE id=$1::uuid`, legacyPackage).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "synth" {
+		t.Fatalf("legacy package mode=%q, want synth", mode)
+	}
+
+	insert := `INSERT INTO packages (production_id, revision_id, version, render_config_hash,
+  manifest_asset_id, created_by, soundfont_id, duration_ms, manifest, accompaniment_mode)
+VALUES ($1::uuid, $2::uuid, $3, $4, $5::uuid, $6::uuid, $7::uuid, 2000, '{"format_version":1}', $8)`
+	if _, err := db.ExecContext(ctx, insert, production, revision, 2, strings.Repeat("11", 32), manifestAsset, owner, nil, "demucs_no_vocals"); err != nil {
+		t.Fatalf("separated package without SoundFont rejected: %v", err)
+	}
+	for _, tc := range []struct {
+		name      string
+		version   int
+		hash      string
+		soundfont any
+		mode      string
+	}{
+		{"synth without SoundFont", 3, strings.Repeat("12", 32), nil, "synth"},
+		{"separated with SoundFont", 4, strings.Repeat("13", 32), soundfont, "demucs_no_vocals"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := db.ExecContext(ctx, insert, production, revision, tc.version, tc.hash, manifestAsset, owner, tc.soundfont, tc.mode)
+			if err == nil || !strings.Contains(err.Error(), "packages_mode_soundfont") {
+				t.Fatalf("want packages_mode_soundfont violation, got %v", err)
+			}
+		})
+	}
+	err = goose.DownContext(ctx, db, ".")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "cannot downgrade while separated packages exist" {
+		t.Fatalf("down migration with separated package: %v", err)
+	}
 }
 
 // ---- SoundFonts ----

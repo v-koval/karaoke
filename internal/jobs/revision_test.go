@@ -147,6 +147,24 @@ func (e *env) completeScore(t *testing.T, p prod, id string, score []byte) error
 	return e.svc.Complete(context.Background(), id, CompleteInput{LeaseToken: c.LeaseToken, Output: out, Assets: scoreAssets(out)})
 }
 
+func TestScoreCompletionPersistsSourceIdentity(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	p := e.production(t, owner)
+	id := e.enqueueScore(t, p, testLyrics("Hello"))
+	if err := e.completeScore(t, p, id, testScore(60)); err != nil {
+		t.Fatal(err)
+	}
+	var got *string
+	if err := e.pool.QueryRow(context.Background(),
+		`SELECT source_sha256 FROM revisions WHERE production_id=$1::uuid`, p.ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || *got != p.SHA {
+		t.Fatalf("source_sha256=%v, want %s", got, p.SHA)
+	}
+}
+
 func TestScoreCompletionCreatesInitialRevision(t *testing.T) {
 	e := newEnv(t)
 	owner := e.user(t, "editor")
@@ -207,6 +225,27 @@ func TestIdenticalScoreDraftKeepsCurrentRevision(t *testing.T) {
 	if st, _ := e.productionStatus(t, p.ID); st != "needs_editing" {
 		t.Fatalf("production %s", st)
 	}
+
+	// The same documents from a different immutable source are a distinct
+	// source-bound child, not a duplicate of the current revision.
+	p.SHA = strings.Repeat("cd", 32)
+	p.SourceKey = "sources/" + p.ID + "/" + p.SHA
+	e.exec(t, `UPDATE sources SET storage_key=$2, sha256=$3 WHERE production_id=$1::uuid`, p.ID, p.SourceKey, p.SHA)
+	e.exec(t, `UPDATE productions SET status='processing' WHERE id=$1::uuid`, p.ID)
+	if err := e.completeScore(t, p, e.enqueueScore(t, p, testLyrics("Hello")), testScore(60)); err != nil {
+		t.Fatal(err)
+	}
+	revs := e.revisions(t, p.ID)
+	if len(revs) != 2 || revs[1].Parent != first || e.currentRevision(t, p.ID) != revs[1].ID {
+		t.Fatalf("new source revisions %+v", revs)
+	}
+	var got *string
+	if err := e.pool.QueryRow(context.Background(), `SELECT source_sha256 FROM revisions WHERE id=$1::uuid`, revs[1].ID).Scan(&got); err != nil {
+		t.Fatal(err)
+	}
+	if got == nil || *got != p.SHA {
+		t.Fatalf("new source_sha256=%v, want %s", got, p.SHA)
+	}
 }
 
 // A genuinely new source becomes a child of the current (possibly edited)
@@ -252,6 +291,27 @@ RETURNING id::text`, initial).Scan(&edited); err != nil {
 	}
 	if st, _ := e.productionStatus(t, p.ID); st != "needs_editing" {
 		t.Fatalf("production %s", st)
+	}
+}
+
+func TestScoreCompletionRejectsReplacedSource(t *testing.T) {
+	e := newEnv(t)
+	p := e.production(t, e.user(t, "editor"))
+	id := e.enqueueScore(t, p, testLyrics("Hello"))
+	c := e.claim(t)
+	out := e.scoreOutput(p.ID, c.InputHash, testScore(60))
+	newSHA := strings.Repeat("cd", 32)
+	e.exec(t, `UPDATE sources SET storage_key=$2, sha256=$3 WHERE production_id=$1::uuid`, p.ID,
+		"sources/"+p.ID+"/"+newSHA, newSHA)
+	err := e.svc.Complete(context.Background(), id, CompleteInput{LeaseToken: c.LeaseToken, Output: out, Assets: scoreAssets(out)})
+	if !errors.Is(err, ErrConflict) || codeOf(err) != "source_changed" {
+		t.Fatalf("want source_changed, got %v", err)
+	}
+	if n := e.count(t, `SELECT count(*) FROM revisions WHERE production_id=$1::uuid`, p.ID); n != 0 {
+		t.Fatalf("revisions %d", n)
+	}
+	if j := e.job(t, id); j.Status != "leased" {
+		t.Fatalf("job %+v", j)
 	}
 }
 

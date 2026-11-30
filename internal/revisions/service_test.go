@@ -326,6 +326,23 @@ func TestCreateChildMakesNewCurrentRevision(t *testing.T) {
 	}
 }
 
+func TestCreateChildInheritsParentSourceIdentity(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	p := e.production(t, owner)
+	want := strings.Repeat("ab", 32)
+	e.exec(t, `UPDATE revisions SET source_sha256=$2 WHERE id=$1::uuid`, p.Initial, want)
+	child, err := e.svc.CreateChild(context.Background(), owner, p.Initial, childInput(1, baseScore(), baseLyrics()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got *string
+	e.scan(t, `SELECT source_sha256 FROM revisions WHERE id=$1::uuid`, []any{child.ID}, &got)
+	if got == nil || *got != want {
+		t.Fatalf("source_sha256=%v, want %s", got, want)
+	}
+}
+
 func TestConcurrentSavesFromSameVersionExactlyOneWins(t *testing.T) {
 	e := newEnv(t)
 	owner := e.user(t, "editor")
