@@ -154,6 +154,10 @@ func (h *Handler) preview(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &in) {
 		return
 	}
+	if err := validateRequestJSONNulls(in.AccompanimentMode, in.accompanimentModeNull, in.soundFontIDNull); err != nil {
+		writeError(w, r, err)
+		return
+	}
 	res, err := h.api.RequestPreview(r.Context(), actor(r), r.PathValue("id"), in)
 	if err != nil {
 		writeError(w, r, err)
@@ -182,6 +186,10 @@ func (h *Handler) render(w http.ResponseWriter, r *http.Request) {
 	}
 	var in RenderRequest
 	if !decode(w, r, &in) {
+		return
+	}
+	if err := validateRequestJSONNulls(in.AccompanimentMode, in.accompanimentModeNull, in.soundFontIDNull); err != nil {
+		writeError(w, r, err)
 		return
 	}
 	res, err := h.api.RequestRender(r.Context(), actor(r), r.PathValue("id"), in)

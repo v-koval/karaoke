@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -29,8 +28,6 @@ type separationSnapshot struct {
 	MixVersion   string                    `json:"mix_version"`
 	Stems        map[string]stemDescriptor `json:"stems"`
 }
-
-var lowercaseSHA256 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func parseStemDescriptor(name, productionID, inputHash string, value any) (stemDescriptor, error) {
 	var d stemDescriptor
@@ -69,7 +66,7 @@ func parseStemDescriptor(name, productionID, inputHash string, value any) (stemD
 		}
 	}
 	wantKey := "productions/" + productionID + "/working/separate/" + inputHash + "/" + name + ".wav"
-	if d.Kind != "stem_"+name || d.StorageKey != wantKey || d.MIME != "audio/wav" || d.SizeBytes <= 0 || !lowercaseSHA256.MatchString(d.SHA256) {
+	if d.Kind != "stem_"+name || d.StorageKey != wantKey || d.MIME != "audio/wav" || d.SizeBytes <= 0 || !hex64.MatchString(d.SHA256) {
 		return stemDescriptor{}, fmt.Errorf("%s descriptor does not match the separated source stem", name)
 	}
 	return d, nil

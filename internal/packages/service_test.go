@@ -471,7 +471,6 @@ func (e *env) bindRevisionSource(t *testing.T, p prod) {
 
 type separationFixture struct {
 	InputHash string
-	Output    map[string]any
 }
 
 func (e *env) insertSeparation(t *testing.T, p prod, inputHash, sourceKey, model string, output map[string]any, completedAt time.Time) separationFixture {
@@ -482,7 +481,7 @@ func (e *env) insertSeparation(t *testing.T, p prod, inputHash, sourceKey, model
 	e.exec(t, `INSERT INTO jobs (production_id, kind, status, input_hash, input, parameters, output, created_at, completed_at)
 VALUES ($1::uuid, 'separate', 'succeeded', $2, $3::jsonb, $4::jsonb, $5::jsonb, $6, $6)`,
 		p.ID, inputHash, input, parameters, rawOutput, completedAt)
-	return separationFixture{InputHash: inputHash, Output: output}
+	return separationFixture{InputHash: inputHash}
 }
 
 func (e *env) validSeparation(t *testing.T, p prod, stemSHA string, completedAt time.Time) separationFixture {
@@ -1051,6 +1050,42 @@ func TestAccompanimentRequestValidation(t *testing.T) {
 	}
 	if n := e.scalar(t, `SELECT count(*)::text FROM jobs WHERE production_id=$1::uuid AND kind IN ('render_preview','render_package')`, p.ID); n != "0" {
 		t.Fatalf("invalid requests inserted %s jobs", n)
+	}
+}
+
+func TestAccompanimentRequestRejectsExplicitJSONNulls(t *testing.T) {
+	e := newEnv(t)
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("nulls-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+	const jobsForRequest = `SELECT count(*)::text FROM jobs WHERE production_id=$1::uuid AND kind IN ('render_preview','render_package')`
+	tests := []struct {
+		name, path, body, wantCode string
+	}{
+		{"preview null separated soundfont", "/v1/revisions/" + p.Revision + "/previews",
+			`{"start_ms":0,"end_ms":1000,"accompaniment_mode":"demucs_no_vocals","soundfont_id":null}`, "soundfont_not_allowed"},
+		{"render null separated soundfont", "/v1/revisions/" + p.Revision + "/render",
+			`{"reviewed":true,"accompaniment_mode":"demucs_no_vocals","soundfont_id":null}`, "soundfont_not_allowed"},
+		{"preview null mode", "/v1/revisions/" + p.Revision + "/previews",
+			`{"start_ms":0,"end_ms":1000,"accompaniment_mode":null,"soundfont_id":"` + sf.ID + `"}`, "invalid_accompaniment_mode"},
+		{"render null mode", "/v1/revisions/" + p.Revision + "/render",
+			`{"reviewed":true,"accompaniment_mode":null,"soundfont_id":"` + sf.ID + `"}`, "invalid_accompaniment_mode"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			before := e.scalar(t, jobsForRequest, p.ID)
+			rec := e.do(t, &owner, "POST", tc.path, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status %d, want 400: %s", rec.Code, rec.Body)
+			} else if got := code(t, rec); got != tc.wantCode {
+				t.Errorf("code %q, want %q", got, tc.wantCode)
+			}
+			if after := e.scalar(t, jobsForRequest, p.ID); after != before {
+				t.Errorf("job count changed from %s to %s", before, after)
+			}
+		})
 	}
 }
 

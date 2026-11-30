@@ -4,6 +4,7 @@
 package packages
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -62,6 +63,9 @@ type PreviewRequest struct {
 	EndMS             *int64  `json:"end_ms"`
 	SoundFontID       *string `json:"soundfont_id"`
 	AccompanimentMode string  `json:"accompaniment_mode"`
+
+	soundFontIDNull       bool
+	accompanimentModeNull bool
 }
 
 // RenderRequest is the body of POST /v1/revisions/{id}/render.
@@ -70,6 +74,70 @@ type RenderRequest struct {
 	Reviewed          bool    `json:"reviewed"`
 	AllowEmptyScore   bool    `json:"allow_empty_score"`
 	AccompanimentMode string  `json:"accompaniment_mode"`
+
+	soundFontIDNull       bool
+	accompanimentModeNull bool
+}
+
+type requestJSONNulls struct {
+	soundFontID       bool
+	accompanimentMode bool
+}
+
+// decodeRequestJSON retains encoding/json's unknown-field behavior while also
+// recording explicit nulls, which pointers alone cannot distinguish from an
+// omitted field.
+func decodeRequestJSON(data []byte, dst any) (requestJSONNulls, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return requestJSONNulls{}, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return requestJSONNulls{}, err
+	}
+	isNull := func(name string) bool {
+		raw, present := fields[name]
+		return present && bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	}
+	return requestJSONNulls{soundFontID: isNull("soundfont_id"), accompanimentMode: isNull("accompaniment_mode")}, nil
+}
+
+func (in *PreviewRequest) UnmarshalJSON(data []byte) error {
+	type plain PreviewRequest
+	var decoded plain
+	nulls, err := decodeRequestJSON(data, &decoded)
+	if err != nil {
+		return err
+	}
+	*in = PreviewRequest(decoded)
+	in.soundFontIDNull = nulls.soundFontID
+	in.accompanimentModeNull = nulls.accompanimentMode
+	return nil
+}
+
+func (in *RenderRequest) UnmarshalJSON(data []byte) error {
+	type plain RenderRequest
+	var decoded plain
+	nulls, err := decodeRequestJSON(data, &decoded)
+	if err != nil {
+		return err
+	}
+	*in = RenderRequest(decoded)
+	in.soundFontIDNull = nulls.soundFontID
+	in.accompanimentModeNull = nulls.accompanimentMode
+	return nil
+}
+
+func validateRequestJSONNulls(mode string, modeNull, soundFontNull bool) error {
+	if modeNull {
+		return badRequest("invalid_accompaniment_mode", "accompaniment_mode must be synth or demucs_no_vocals")
+	}
+	if soundFontNull && mode == AccompanimentDemucsNoVocals {
+		return badRequest("soundfont_not_allowed", "soundfont_id must be omitted for demucs_no_vocals accompaniment")
+	}
+	return nil
 }
 
 func accompanimentMode(raw string) (string, bool) {
