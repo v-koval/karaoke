@@ -18,11 +18,11 @@ const initial = () => createHistory(makeScore())
 const bass = (h: ScoreHistory) => h.present.tracks[0]
 const note = (h: ScoreHistory, id = N1) => bass(h).notes.find((n) => n.id === id)!
 
-const INTEGRAL_SCORE_JSON = '{"schema_version":1,"duration_ms":4000.0,"ppq":480,"tempos":[{"time_ms":0.0,"bpm":120.0}],' +
-  '"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1,"program":33,' +
-  '"volume":100,"pan":64,"muted":false,"notes":[' +
-  '{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48,"start_ms":0.0,"duration_ms":1.0,"velocity":90},' +
-  '{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48,"start_ms":1.0,"duration_ms":1.0,"velocity":90}]}]}'
+const INTEGRAL_SCORE_JSON = '{"schema_version":1.0,"duration_ms":4000.0,"ppq":480.0,"tempos":[{"time_ms":0.0,"bpm":120.0}],' +
+  '"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1.0,"program":33.0,' +
+  '"volume":100.0,"pan":64.0,"muted":false,"notes":[' +
+  '{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48.0,"start_ms":0.0,"duration_ms":1.0,"velocity":90.0},' +
+  '{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48.0,"start_ms":1.0,"duration_ms":1.0,"velocity":90.0}]}]}'
 
 describe('scoreReducer notes', () => {
   it('moves a note and supports undo', () => {
@@ -300,6 +300,12 @@ describe('validateScore', () => {
       { field: 'start_ms', value: true, path: '$.tracks[0].notes[0].start_ms' },
       { field: 'duration_ms', value: 1.5, path: '$.tracks[0].notes[0].duration_ms' },
       { field: 'duration_ms', value: Number.POSITIVE_INFINITY, path: '$.tracks[0].notes[0].duration_ms' },
+      { field: 'pitch', value: 48.5, path: '$.tracks[0].notes[0].pitch' },
+      { field: 'pitch', value: Number.NaN, path: '$.tracks[0].notes[0].pitch' },
+      { field: 'pitch', value: true, path: '$.tracks[0].notes[0].pitch' },
+      { field: 'velocity', value: 90.5, path: '$.tracks[0].notes[0].velocity' },
+      { field: 'velocity', value: Number.POSITIVE_INFINITY, path: '$.tracks[0].notes[0].velocity' },
+      { field: 'velocity', value: true, path: '$.tracks[0].notes[0].velocity' },
     ] as const
     for (const tc of cases) {
       const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
@@ -309,6 +315,35 @@ describe('validateScore', () => {
     const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
     score.duration_ms = 4000.5
     expect(validateScore(score)).toContainEqual(expect.objectContaining({ document: 'score', path: '$.duration_ms' }))
+    score.duration_ms = 0
+    expect(validateScore(score)).toContainEqual(expect.objectContaining({ document: 'score', path: '$.duration_ms' }))
+  })
+
+  it('keeps pitch and velocity inside their schema ranges', () => {
+    for (const tc of [
+      { field: 'pitch', value: -1, path: '$.tracks[0].notes[0].pitch' },
+      { field: 'pitch', value: 128, path: '$.tracks[0].notes[0].pitch' },
+      { field: 'velocity', value: 0, path: '$.tracks[0].notes[0].velocity' },
+      { field: 'velocity', value: 128, path: '$.tracks[0].notes[0].velocity' },
+    ] as const) {
+      const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
+      score.tracks[0].notes[0][tc.field] = tc.value
+      expect(validateScore(score)).toContainEqual(expect.objectContaining({ document: 'score', path: tc.path }))
+    }
+  })
+
+  it('returns a duration field error instead of throwing for unsafe note-end arithmetic', () => {
+    for (const [start, duration] of [
+      [Number.MAX_VALUE, Number.MAX_VALUE],
+      [Number.MAX_SAFE_INTEGER, 2],
+    ]) {
+      const score = JSON.parse(INTEGRAL_SCORE_JSON) as Score
+      score.tracks[0].notes[0].start_ms = start
+      score.tracks[0].notes[0].duration_ms = duration
+      let errors: ReturnType<typeof validateScore>
+      expect(() => { errors = validateScore(score) }).not.toThrow()
+      expect(errors!).toContainEqual(expect.objectContaining({ document: 'score', path: '$.tracks[0].notes[0].duration_ms' }))
+    }
   })
 
   it('reports Russian messages for invalid documents', () => {

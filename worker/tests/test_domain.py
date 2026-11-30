@@ -41,10 +41,13 @@ def test_integral_valued_json_numbers_validate_and_export_without_mutation():
     validate_score(score)
     assert score_to_midi_bytes(score)
     assert score == before
+    assert isinstance(score["schema_version"], float) and isinstance(score["ppq"], float)
     assert isinstance(score["duration_ms"], float)
     assert isinstance(score["tempos"][0]["time_ms"], float)
-    assert all(isinstance(note[field], float) for note in score["tracks"][0]["notes"]
-               for field in ("start_ms", "duration_ms"))
+    track = score["tracks"][0]
+    assert all(isinstance(track[field], float) for field in ("channel", "program", "volume", "pan"))
+    assert all(isinstance(note[field], float) for note in track["notes"]
+               for field in ("pitch", "start_ms", "duration_ms", "velocity"))
 
 
 def test_integral_valued_json_numbers_keep_exact_tick_collision_parity():
@@ -62,6 +65,12 @@ def test_integral_valued_json_numbers_keep_exact_tick_collision_parity():
     ('"duration_ms":1.0', '"duration_ms":1.5', "$.tracks[0].notes[0].duration_ms"),
     ('"duration_ms":4000.0', '"duration_ms":4000.5', "$.duration_ms"),
     ('"start_ms":0.0', '"start_ms":true', "$.tracks[0].notes[0].start_ms"),
+    ('"channel":1.0', '"channel":1.5', "$.tracks[0].channel"),
+    ('"program":33.0', '"program":true', "$.tracks[0].program"),
+    ('"volume":100.0', '"volume":100.5', "$.tracks[0].volume"),
+    ('"pan":64.0', '"pan":true', "$.tracks[0].pan"),
+    ('"pitch":48.0', '"pitch":48.5', "$.tracks[0].notes[0].pitch"),
+    ('"velocity":90.0', '"velocity":true', "$.tracks[0].notes[0].velocity"),
 ])
 def test_nonintegral_json_numbers_keep_canonical_field_errors(old, new, path):
     from karaoke_worker.contracts import ContractError
@@ -71,15 +80,16 @@ def test_nonintegral_json_numbers_keep_canonical_field_errors(old, new, path):
     assert error.value.path == path
 
 
+@pytest.mark.parametrize("field", ["start_ms", "pitch", "velocity"])
 @pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
-def test_nonfinite_note_positions_keep_canonical_field_errors(bad):
+def test_nonfinite_note_positions_keep_canonical_field_errors(field, bad):
     from karaoke_worker.contracts import ContractError
 
     score = json.loads(INTEGRAL_SCORE_JSON)
-    score["tracks"][0]["notes"][0]["start_ms"] = bad
+    score["tracks"][0]["notes"][0][field] = bad
     with pytest.raises(ContractError) as error:
         validate_score(score)
-    assert error.value.path == "$.tracks[0].notes[0].start_ms"
+    assert error.value.path == f"$.tracks[0].notes[0].{field}"
 
 
 def test_rejects_word_outside_its_line():
@@ -100,11 +110,11 @@ def load(name):
 
 ROOT = Path(__file__).resolve().parents[2] / "contracts"
 
-INTEGRAL_SCORE_JSON = """{"schema_version":1,"duration_ms":4000.0,"ppq":480,"tempos":[{"time_ms":0.0,"bpm":120.0}],
-"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1,"program":33,
-"volume":100,"pan":64,"muted":false,"notes":[
-{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48,"start_ms":0.0,"duration_ms":1.0,"velocity":90},
-{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48,"start_ms":1.0,"duration_ms":1.0,"velocity":90}]}]}"""
+INTEGRAL_SCORE_JSON = """{"schema_version":1.0,"duration_ms":4000.0,"ppq":480.0,"tempos":[{"time_ms":0.0,"bpm":120.0}],
+"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1.0,"program":33.0,
+"volume":100.0,"pan":64.0,"muted":false,"notes":[
+{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48.0,"start_ms":0.0,"duration_ms":1.0,"velocity":90.0},
+{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48.0,"start_ms":1.0,"duration_ms":1.0,"velocity":90.0}]}]}"""
 INTEGRAL_COLLISION_JSON = INTEGRAL_SCORE_JSON.replace('"bpm":120.0', '"bpm":20.7').replace(
     '"start_ms":0.0', '"start_ms":624.0').replace('"start_ms":1.0', '"start_ms":625.0')
 

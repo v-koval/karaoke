@@ -53,14 +53,18 @@ func readFixture(t *testing.T, name string) []byte {
 
 const visualizerOK = `{"schema_version":1,"theme":"dark","background":"#000000","foreground":"#FFFFFF","show_wave":true}`
 
-const integralScoreJSON = `{"schema_version":1,"duration_ms":4000.0,"ppq":480,"tempos":[{"time_ms":0.0,"bpm":120.0}],"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1,"program":33,"volume":100,"pan":64,"muted":false,"notes":[{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48,"start_ms":0.0,"duration_ms":1.0,"velocity":90},{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48,"start_ms":1.0,"duration_ms":1.0,"velocity":90}]}]}`
+const integralScoreJSON = `{"schema_version":1.0,"duration_ms":4000.0,"ppq":480.0,"tempos":[{"time_ms":0.0,"bpm":120.0}],"tracks":[{"id":"d0f43cf6-fb6c-4f17-b5fd-366084c2a502","name":"Bass","kind":"pitched","channel":1.0,"program":33.0,"volume":100.0,"pan":64.0,"muted":false,"notes":[{"id":"8b2c7048-23ef-45aa-9767-efabf17fbf55","pitch":48.0,"start_ms":0.0,"duration_ms":1.0,"velocity":90.0},{"id":"1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93","pitch":48.0,"start_ms":1.0,"duration_ms":1.0,"velocity":90.0}]}]}`
 
 func TestIntegralValuedJSONNumbersValidateWithoutCanonicalizingLiterals(t *testing.T) {
 	canonical, err := validator(t).Validate("score", []byte(integralScoreJSON))
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, literal := range []string{`"duration_ms":4000.0`, `"time_ms":0.0`, `"start_ms":0.0`, `"start_ms":1.0`, `"duration_ms":1.0`} {
+	for _, literal := range []string{
+		`"schema_version":1.0`, `"ppq":480.0`, `"duration_ms":4000.0`, `"time_ms":0.0`,
+		`"channel":1.0`, `"program":33.0`, `"volume":100.0`, `"pan":64.0`,
+		`"pitch":48.0`, `"start_ms":0.0`, `"start_ms":1.0`, `"duration_ms":1.0`, `"velocity":90.0`,
+	} {
 		if !bytes.Contains(canonical, []byte(literal)) {
 			t.Errorf("canonical score lost %s: %s", literal, canonical)
 		}
@@ -84,6 +88,12 @@ func TestNonintegralJSONNumbersKeepCanonicalFieldErrors(t *testing.T) {
 		{`"duration_ms":1.0`, `"duration_ms":1.5`, "$.tracks[0].notes[0].duration_ms"},
 		{`"duration_ms":4000.0`, `"duration_ms":4000.5`, "$.duration_ms"},
 		{`"start_ms":0.0`, `"start_ms":true`, "$.tracks[0].notes[0].start_ms"},
+		{`"channel":1.0`, `"channel":1.5`, "$.tracks[0].channel"},
+		{`"program":33.0`, `"program":true`, "$.tracks[0].program"},
+		{`"volume":100.0`, `"volume":100.5`, "$.tracks[0].volume"},
+		{`"pan":64.0`, `"pan":true`, "$.tracks[0].pan"},
+		{`"pitch":48.0`, `"pitch":48.5`, "$.tracks[0].notes[0].pitch"},
+		{`"velocity":90.0`, `"velocity":true`, "$.tracks[0].notes[0].velocity"},
 	} {
 		raw := strings.Replace(integralScoreJSON, tc.old, tc.new, 1)
 		if field := firstField(t, func() error { _, err := validator(t).Validate("score", []byte(raw)); return err }()); field.Path != tc.path {

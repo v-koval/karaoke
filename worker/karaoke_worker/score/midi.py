@@ -77,7 +77,7 @@ def score_to_midi_bytes(score: Mapping[str, Any]) -> bytes:
     for track in score["tracks"]:
         if track["muted"]:
             continue
-        ch = track["channel"]
+        ch = int(track["channel"])
         if ch in channels:
             raise ValueError("Unmuted tracks with duplicate MIDI channels cannot be exported safely")
         channels.add(ch)
@@ -101,16 +101,19 @@ def score_to_midi_bytes(score: Mapping[str, Any]) -> bytes:
     mid.tracks.append(_to_track(tempo_events, end_tick))
 
     for track, timed_notes in prepared_tracks:
-        ch = track["channel"]
+        # Integral JSON floats are valid contract integers, but mido requires
+        # Python ints for channel/program/controller/pitch/velocity bytes.
+        ch = int(track["channel"])
         events: list[tuple] = [
             (0, _HEADER, -3, mido.MetaMessage("track_name", name=track["name"])),
-            (0, _HEADER, -2, mido.Message("program_change", channel=ch, program=track["program"])),
-            (0, _HEADER, -1, mido.Message("control_change", channel=ch, control=7, value=track["volume"])),
-            (0, _HEADER, 0, mido.Message("control_change", channel=ch, control=10, value=track["pan"])),
+            (0, _HEADER, -2, mido.Message("program_change", channel=ch, program=int(track["program"]))),
+            (0, _HEADER, -1, mido.Message("control_change", channel=ch, control=7, value=int(track["volume"]))),
+            (0, _HEADER, 0, mido.Message("control_change", channel=ch, control=10, value=int(track["pan"]))),
         ]
         for item, start, end in timed_notes:
-            events.append((start, _NOTE_ON, item["pitch"], mido.Message("note_on", channel=ch, note=item["pitch"], velocity=item["velocity"])))
-            events.append((end, _NOTE_OFF, item["pitch"], mido.Message("note_off", channel=ch, note=item["pitch"], velocity=0)))
+            pitch = int(item["pitch"])
+            events.append((start, _NOTE_ON, pitch, mido.Message("note_on", channel=ch, note=pitch, velocity=int(item["velocity"]))))
+            events.append((end, _NOTE_OFF, pitch, mido.Message("note_off", channel=ch, note=pitch, velocity=0)))
         mid.tracks.append(_to_track(events, end_tick))
 
     buf = io.BytesIO()

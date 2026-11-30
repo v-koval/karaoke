@@ -419,6 +419,7 @@ export function validateScore(score: Score): LocalFieldError[] {
   const errors: LocalFieldError[] = []
   const push = (path: string, message: string) => errors.push({ document: 'score', path, message })
   if (!Number.isInteger(score.duration_ms)) push('$.duration_ms', 'Длительность партитуры должна быть целым числом мс')
+  if (score.duration_ms < 1) push('$.duration_ms', 'Длительность партитуры должна быть не меньше 1 мс')
   if (score.tempos.length === 0) push('$.tempos', 'Нужен хотя бы один темп')
   score.tempos.forEach((t, i) => {
     if (i === 0 && t.time_ms !== 0) push('$.tempos[0].time_ms', 'Первый темп должен начинаться с 0 мс')
@@ -444,14 +445,18 @@ export function validateScore(score: Score): LocalFieldError[] {
       const np = `${at}.notes[${ni}]`
       if (ids.has(n.id)) push(`${np}.id`, 'Повторяющийся идентификатор ноты')
       ids.add(n.id)
+      if (!Number.isInteger(n.pitch)) push(`${np}.pitch`, 'Высота ноты должна быть целым числом')
       if (n.pitch < 0 || n.pitch > 127) push(`${np}.pitch`, 'Высота ноты должна быть от 0 до 127')
+      if (!Number.isInteger(n.velocity)) push(`${np}.velocity`, 'Громкость ноты должна быть целым числом')
       if (n.velocity < 1 || n.velocity > 127) push(`${np}.velocity`, 'Громкость ноты должна быть от 1 до 127')
       if (!Number.isInteger(n.start_ms)) push(`${np}.start_ms`, 'Начало ноты должно быть целым числом мс')
       if (!Number.isInteger(n.duration_ms)) push(`${np}.duration_ms`, 'Длительность ноты должна быть целым числом мс')
       if (n.duration_ms < 1) push(`${np}.duration_ms`, 'Длительность ноты должна быть не меньше 1 мс')
-      if (n.start_ms < 0 || n.start_ms + n.duration_ms > score.duration_ms) push(`${np}.start_ms`, 'Нота выходит за длительность партитуры')
+      const noteEnd = n.start_ms + n.duration_ms
+      if (!Number.isSafeInteger(noteEnd)) push(`${np}.duration_ms`, 'Конец ноты должен быть конечным безопасным целым числом мс')
+      if (n.start_ms < 0 || noteEnd > score.duration_ms) push(`${np}.start_ms`, 'Нота выходит за длительность партитуры')
       if (!track.muted && convertedTempos.length > 0 && Number.isInteger(n.start_ms) && n.start_ms >= 0 &&
-          Number.isInteger(n.duration_ms) && n.duration_ms >= 1) {
+          Number.isInteger(n.duration_ms) && n.duration_ms >= 1 && Number.isSafeInteger(noteEnd)) {
         const intervals = pitches.get(n.pitch) ?? []
         intervals.push(noteMidiInterval(n, ni, convertedTempos))
         pitches.set(n.pitch, intervals)
