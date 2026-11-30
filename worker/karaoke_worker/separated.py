@@ -66,6 +66,10 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
     demucs_model = job_input.get("demucs_model")
     if not _hex64(source_sha256):
         raise _invalid("Separated accompaniment needs a lowercase SHA-256 source identity")
+    if "source" in job_input:
+        source = job_input["source"]
+        if not isinstance(source, Mapping) or not _hex64(source.get("sha256")) or source["sha256"] != source_sha256:
+            raise _invalid("The package source identity does not match the separated accompaniment")
     if not isinstance(demucs_model, str) or not demucs_model:
         raise _invalid("Separated accompaniment needs a nonempty Demucs model")
     if job_input.get("mix_version") != MIX_VERSION:
@@ -75,6 +79,7 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
         raise _invalid("Separated accompaniment needs exactly drums, bass and other stems")
 
     descriptors = []
+    separation_input_hash = None
     for name in STEM_NAMES:
         value = stems[name]
         if not isinstance(value, Mapping) or len(value) != len(_DESCRIPTOR_FIELDS) or set(value) != _DESCRIPTOR_FIELDS:
@@ -90,6 +95,10 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
             and _hex64(key_parts[4])
             and key_parts[5] == f"{name}.wav"
         )
+        if valid_key:
+            if separation_input_hash is None:
+                separation_input_hash = key_parts[4]
+            valid_key = key_parts[4] == separation_input_hash
         if (
             not valid_key
             or value.get("kind") != f"stem_{name}"

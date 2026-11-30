@@ -115,6 +115,40 @@ def test_parser_rejects_invalid_source_sha256(value):
     assert_invalid_input(job_input)
 
 
+def test_parser_binds_a_present_package_source_and_allows_preview_without_one():
+    package_input = valid_separated_input()
+    package_input["source"] = {"sha256": SOURCE_SHA256, "key": "sources/arbitrary"}
+    assert parse_separated_input(package_input, production_id=PRODUCTION_ID).source_sha256 == SOURCE_SHA256
+
+    preview_input = valid_separated_input()
+    assert "source" not in preview_input
+    assert parse_separated_input(preview_input, production_id=PRODUCTION_ID).source_sha256 == SOURCE_SHA256
+
+
+def test_parser_rejects_a_mismatched_package_source_identity():
+    job_input = valid_separated_input()
+    job_input["source"] = {"sha256": "cd" * 32}
+    assert_invalid_input(job_input)
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        None,
+        [],
+        "source",
+        {},
+        {"sha256": None},
+        {"sha256": SOURCE_SHA256.upper()},
+        {"sha256": "a" * 63},
+    ],
+)
+def test_parser_rejects_malformed_package_source_identity(source):
+    job_input = valid_separated_input()
+    job_input["source"] = source
+    assert_invalid_input(job_input)
+
+
 @pytest.mark.parametrize("value", [None, "", 1, False, ["htdemucs"]])
 def test_parser_rejects_empty_or_nontext_demucs_model(value):
     job_input = valid_separated_input()
@@ -203,6 +237,15 @@ def test_parser_rejects_invalid_descriptor_values(field, value):
 def test_parser_rejects_a_descriptor_reused_for_another_stem():
     job_input = valid_separated_input()
     job_input["stems"]["bass"] = copy.deepcopy(job_input["stems"]["drums"])
+    assert_invalid_input(job_input)
+
+
+@pytest.mark.parametrize("name", ["bass", "other"])
+def test_parser_requires_all_stems_from_the_same_separation_input(name):
+    job_input = valid_separated_input()
+    job_input["stems"][name]["storage_key"] = (
+        f"productions/{PRODUCTION_ID}/working/separate/{'34' * 32}/{name}.wav"
+    )
     assert_invalid_input(job_input)
 
 
