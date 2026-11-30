@@ -93,15 +93,19 @@ func decodeRequestJSON(data []byte, dst any) (requestJSONNulls, error) {
 	if err := dec.Decode(dst); err != nil {
 		return requestJSONNulls{}, err
 	}
-	var fields map[string]json.RawMessage
+	// RawMessage shadow fields deliberately use encoding/json's own
+	// case-insensitive key matching and last-value-wins handling.
+	var fields struct {
+		SoundFontID       json.RawMessage `json:"soundfont_id"`
+		AccompanimentMode json.RawMessage `json:"accompaniment_mode"`
+	}
 	if err := json.Unmarshal(data, &fields); err != nil {
 		return requestJSONNulls{}, err
 	}
-	isNull := func(name string) bool {
-		raw, present := fields[name]
-		return present && bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+	isNull := func(raw json.RawMessage) bool {
+		return raw != nil && bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 	}
-	return requestJSONNulls{soundFontID: isNull("soundfont_id"), accompanimentMode: isNull("accompaniment_mode")}, nil
+	return requestJSONNulls{soundFontID: isNull(fields.SoundFontID), accompanimentMode: isNull(fields.AccompanimentMode)}, nil
 }
 
 func (in *PreviewRequest) UnmarshalJSON(data []byte) error {

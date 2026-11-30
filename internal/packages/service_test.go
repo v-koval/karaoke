@@ -1072,6 +1072,14 @@ func TestAccompanimentRequestRejectsExplicitJSONNulls(t *testing.T) {
 			`{"start_ms":0,"end_ms":1000,"accompaniment_mode":null,"soundfont_id":"` + sf.ID + `"}`, "invalid_accompaniment_mode"},
 		{"render null mode", "/v1/revisions/" + p.Revision + "/render",
 			`{"reviewed":true,"accompaniment_mode":null,"soundfont_id":"` + sf.ID + `"}`, "invalid_accompaniment_mode"},
+		{"preview case variant null separated soundfont", "/v1/revisions/" + p.Revision + "/previews",
+			`{"start_ms":0,"end_ms":1000,"accompaniment_mode":"demucs_no_vocals","SoundFont_ID":null}`, "soundfont_not_allowed"},
+		{"render case variant null separated soundfont", "/v1/revisions/" + p.Revision + "/render",
+			`{"reviewed":true,"accompaniment_mode":"demucs_no_vocals","SoundFont_ID":null}`, "soundfont_not_allowed"},
+		{"preview case variant null mode", "/v1/revisions/" + p.Revision + "/previews",
+			`{"start_ms":0,"end_ms":1000,"Accompaniment_Mode":null,"soundfont_id":"` + sf.ID + `"}`, "invalid_accompaniment_mode"},
+		{"render case variant null mode", "/v1/revisions/" + p.Revision + "/render",
+			`{"reviewed":true,"Accompaniment_Mode":null,"soundfont_id":"` + sf.ID + `"}`, "invalid_accompaniment_mode"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
