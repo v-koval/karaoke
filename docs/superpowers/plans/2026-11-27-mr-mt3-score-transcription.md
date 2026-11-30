@@ -1161,6 +1161,8 @@ Expected: FAIL на отсутствующих aggregation functions.
 - [ ] **Step 3: Реализовать aggregation и explicit metric gate**
 
 ```python
+from math import isclose
+
 FAMILIES = ("Bass", "Drums", "Guitar", "Keyboard", "Other")
 
 
@@ -1216,13 +1218,18 @@ def automatic_default_gate(baseline_reports, candidate_reports):
         new = candidate["families"][family]["onset"]["f1"]
         change = None if old is None or new is None else 100 * (new - old)
         family_deltas[family] = change
-        if change is None or change < -2:
+        improved_coverage = old is None and new is not None and new > 0
+        if not improved_coverage and (
+            change is None or (change < -2 and not isclose(change, -2, rel_tol=0.0, abs_tol=1e-12))
+        ):
             reasons.append(f"{family.lower()}_onset_f1_loss_above_2_points")
     return {"metrics_pass": not reasons, "micro_f1_delta_points": delta,
             "family_f1_delta_points": family_deltas, "reasons": reasons,
             "manual_ab_confirmed": False, "licenses_confirmed": False,
             "reproducible_linux_build_confirmed": False, "slow_regressions_confirmed": False}
 ```
+
+Family gate трактует неопределённые значения строго: семейства с нулём эталонных нот пропускаются; `old is None` и положительная `new` означают newly covered improvement (`improved_coverage`) с delta `None`; любое другое неопределённое сравнение в применимом семействе закрывает gate. `None` никогда не заменяется нулём. Потеря ровно 2 процентных пунктов остаётся допустимой, включая численный tolerance `1e-12`; только значение меньше -2 без учёта этого tolerance является регрессией.
 
 В `evaluate_scores` заменить локальный family tuple на `FAMILIES`. Boolean manual fields намеренно false: CLI не может подтвердить человеческий A/B, licenses, build и regressions.
 
