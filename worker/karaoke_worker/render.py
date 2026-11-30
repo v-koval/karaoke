@@ -1,18 +1,28 @@
 """Render stages: ``render_preview`` and ``render_package``.
 
-Both stages read the job's exact immutable revision through the lease-
-authorized ``POST /internal/v1/jobs/{id}/revision`` (never the production's
-newer current revision) and the SoundFont from its immutable key, verified
-against the SHA-256 in the job input.
+The synth rendering paths read the job's exact immutable revision through the
+lease-authorized ``POST /internal/v1/jobs/{id}/revision`` (never the
+production's newer current revision) and the SoundFont from its immutable key,
+verified against the SHA-256 in the job input. Separated previews are the
+exception: they validate that the input revision matches the job locally, then
+download only the immutable drums, bass and other descriptors. They never fetch
+the revision, SoundFont or full source and never invoke FluidSynth or Demucs.
 
-``render_preview`` input: ``{"revision_id", "soundfont": {"id", "version",
+``render_preview`` synth input: ``{"revision_id", "soundfont": {"id", "version",
 "sha256", "storage_key"}, "start_ms", "end_ms", "renderer_version"}``. The
 range is clipped into a temporary score shifted to 0 ms (tempo map rebased),
 rendered with FluidSynth, normalized to exactly ``end_ms - start_ms`` and
 encoded as ``preview.m4a`` (AAC 192k) under
-``productions/{production}/working/render_preview/{input_hash}/``. Output:
+``productions/{production}/working/render_preview/{input_hash}/``. Synth output:
 ``{"preview": <artifact>, "revision_id", "start_ms", "end_ms", "duration_ms",
 "soundfont", "renderer_versions"}``.
+
+With ``accompaniment_mode="demucs_no_vocals"``, the same absolute range is cut
+from the three verified stems and mixed without vocals before AAC encoding.
+Separated output replaces ``soundfont`` with ``accompaniment_mode`` and
+``mix_version``; its ``renderer_versions`` contain worker format 2, FFmpeg,
+worker and mix provenance without FluidSynth. The preview duration remains
+exactly ``end_ms - start_ms`` and its browser clock starts at zero.
 
 ``render_package`` input: ``{"package_id" (= job id), "revision_id",
 "render_config_hash" (= input hash), "renderer_version", "source_key",
@@ -191,6 +201,8 @@ def preview_key(production_id: str, input_hash: str) -> str:
 
 def _render_separated_preview(r: _Render, start: int, end: int) -> HandlerResult:
     job, settings = r.job, r.settings
+    if job.input.get("revision_id") != job.revision_id:
+        raise _invalid("separated preview input must match the job's revision")
     spec = separated.parse_separated_input(job.input, production_id=job.production_id)
     versions = separated_renderer_versions(job.input, spec)
     stems = {}
@@ -212,7 +224,7 @@ def _render_separated_preview(r: _Render, start: int, end: int) -> HandlerResult
     video.check_audio(ffmpeg.probe(out, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "aac")
     asset = r.upload(preview_key(job.production_id, job.input_hash), out, "audio/mp4", "preview")
     r.checkpoint(90, [asset])
-    output = {"preview": asset, "revision_id": job.input["revision_id"], "start_ms": start, "end_ms": end,
+    output = {"preview": asset, "revision_id": job.revision_id, "start_ms": start, "end_ms": end,
               "duration_ms": duration, "accompaniment_mode": "demucs_no_vocals", "mix_version": spec.mix_version,
               "renderer_versions": versions}
     return HandlerResult(output=output, assets=[asset])

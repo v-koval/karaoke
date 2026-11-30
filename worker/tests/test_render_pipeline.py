@@ -562,6 +562,25 @@ def test_unknown_accompaniment_mode_is_invalid_input(api, client, settings, medi
     assert api.gets == [] and api.puts == [] and media.renders == [] and media.mixes == []
 
 
+@pytest.mark.parametrize("revision_id", [None, "9b2c7048-23ef-45aa-9767-efabf17fbf55"])
+def test_separated_preview_requires_matching_job_revision_before_storage(
+    api, client, settings, media, monkeypatch, revision_id
+):
+    job = separated_preview_job(api)
+    if revision_id is None:
+        job.input.pop("revision_id")
+    else:
+        job.input["revision_id"] = revision_id
+    forbid_synth_revision_source_and_demucs(monkeypatch)
+
+    with pytest.raises(StageError) as error:
+        run("render_preview", job, client, settings)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert api.gets == [] and api.puts == [] and api.checkpoints == []
+    assert media.renders == [] and media.mixes == []
+
+
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg not installed")
 def test_real_ffmpeg_separated_preview_uses_absolute_offsets_and_clip_relative_aac(api, client, settings, monkeypatch):
     rate = 44100
