@@ -50,7 +50,7 @@ WORKDIR /app
 # Every adapter must import in the image, and librosa must really decode audio
 # and estimate a tempo as this user (numba caching included); the build fails
 # otherwise.
-RUN python -c "import karaoke_worker.main, karaoke_worker.pipeline, karaoke_worker.contracts as c, demucs.separate, faster_whisper, basic_pitch.inference, librosa, pretty_midi, torch; import karaoke_worker.adapters.mr_mt3_inference; from mt3_infer.adapters.mr_mt3 import MRMT3Adapter; c.validator('manifest'); assert torch.__version__.endswith('+cpu'), torch.__version__; print('torch', torch.__version__)" \
+RUN python -c "import karaoke_worker.main, karaoke_worker.pipeline, karaoke_worker.contracts as c, demucs.separate, faster_whisper, basic_pitch.inference, librosa, pretty_midi, torch; import karaoke_worker.adapters.mr_mt3_inference; from mt3_infer.adapters.mr_mt3 import MRMT3Adapter; c.validator('manifest'); c.validator('manifest_v2'); assert torch.__version__.endswith('+cpu'), torch.__version__; print('torch', torch.__version__)" \
     && python -c "import pathlib, numpy as np, soundfile as sf; from karaoke_worker.adapters import rhythm; p = pathlib.Path('/work/check.wav'); sf.write(p, 0.3 * np.sin(2 * np.pi * 440 * np.arange(88200) / 44100), 44100); print('tempo', rhythm.estimate_tempo(p)); p.unlink()" \
     && basic-pitch --help > /dev/null && python -m demucs --help > /dev/null \
     && fluidsynth --version && ffmpeg -hide_banner -version | head -1 && espeak-ng --version

@@ -1,10 +1,11 @@
-"""Package manifest (contract ``manifest`` v1): build, validate and verify.
+"""Package manifests (contracts ``manifest`` v1 and ``manifest_v2`` v2).
 
 A package is ``manifest.json`` plus exactly the nine files of
 :data:`PACKAGE_FILES` under ``packages/{production}/{package_id}/``. The
 manifest lists every file except itself (no self-referential hash) with its
 relative path, MIME type, size and lowercase SHA-256, so the API can re-verify
-every object independently of the worker.
+every object independently of the worker. V1 records SoundFont synthesis
+provenance; v2 records only public Demucs no-vocals accompaniment provenance.
 """
 
 from __future__ import annotations
@@ -71,9 +72,13 @@ def file_entry(root: Path, path: str) -> dict:
 
 
 def validate_manifest(manifest: Mapping[str, Any]) -> None:
-    """Contract schema plus the exact package file set (each path once)."""
+    """Dispatch to the exact versioned schema, then enforce the shared file set."""
+    version = manifest.get("format_version")
+    if type(version) is not int or version not in (1, 2):
+        raise _invalid("manifest format_version must be exactly 1 or 2")
+    contract = "manifest" if version == 1 else "manifest_v2"
     try:
-        validate_contract("manifest", dict(manifest))
+        validate_contract(contract, dict(manifest))
     except ValueError as exc:
         raise _invalid(str(exc)) from None
     paths = [f["path"] for f in manifest["files"]]
@@ -100,6 +105,36 @@ def build_manifest(*, package_id: str, revision_id: str, title: str, artist: str
     }
     validate_manifest(manifest)
     return manifest
+
+
+def build_manifest_v2(*, package_id: str, revision_id: str, title: str, artist: str,
+                      language: str, duration_ms: int, demucs_model: str, mix_version: str,
+                      stems: Mapping[str, Mapping[str, Any]], renderer_versions: Mapping[str, str],
+                      root: Path) -> dict:
+    """Build a v2 manifest without exposing private stem storage descriptors."""
+    public_stems = {
+        name: {"sha256": stems[name]["sha256"], "size_bytes": stems[name]["size_bytes"]}
+        for name in ("drums", "bass", "other")
+    }
+    body = {
+        "format_version": 2,
+        "package_id": package_id,
+        "revision_id": revision_id,
+        "title": title,
+        "artist": artist,
+        "language": language,
+        "duration_ms": duration_ms,
+        "accompaniment": {
+            "mode": "demucs_no_vocals",
+            "demucs_model": demucs_model,
+            "mix_version": mix_version,
+            "stems": public_stems,
+        },
+        "renderer_versions": dict(renderer_versions),
+        "files": [file_entry(root, path) for path in PACKAGE_FILES],
+    }
+    validate_manifest(body)
+    return body
 
 
 def verify_files(manifest: Mapping[str, Any], root: Path) -> None:

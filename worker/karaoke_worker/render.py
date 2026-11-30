@@ -24,12 +24,22 @@ Separated output replaces ``soundfont`` with ``accompaniment_mode`` and
 worker and mix provenance without FluidSynth. The preview duration remains
 exactly ``end_ms - start_ms`` and its browser clock starts at zero.
 
-``render_package`` input: ``{"package_id" (= job id), "revision_id",
+``render_package`` synth input: ``{"package_id" (= job id), "revision_id",
 "render_config_hash" (= input hash), "renderer_version", "source_key",
 "source": {"key", "sha256", "media_kind", "duration_ms"}, "soundfont",
 "production": {"title", "artist", "language", "duration_ms"}, "cover":
-null | <artifact>, "allow_empty_score", "model_versions"}``. It writes the nine
-package files and ``manifest.json`` (uploaded last) under the staging prefix
+null | <artifact>, "allow_empty_score", "model_versions"}``. Separated package
+input replaces ``soundfont`` with ``accompaniment_mode="demucs_no_vocals"``,
+``source_sha256``, ``demucs_model``, ``mix_version`` and the exact three stem
+descriptors. It validates the job revision locally, then fetches and validates
+that exact revision for score, lyrics and visualizer exports; an empty score is
+allowed. Only the verified drums, bass and other stems are mixed, from 0 ms for
+the production duration. SoundFont download, FluidSynth, MIDI-for-audio and the
+audible-note requirement are skipped. Its v2 manifest exposes stem hashes and
+sizes, never their storage descriptors.
+
+Both package modes write the nine package files and ``manifest.json`` (uploaded
+last) under the staging prefix
 ``productions/{production}/working/render_package/{job id}/``; the worker can
 never write the final ``packages/{production}/{package_id}/`` prefix, which
 only the API's verified server-side copy fills. Output: ``{"package_id",
@@ -327,21 +337,45 @@ def render_package(r: _Render) -> HandlerResult:
     meta = _package_input(job)
     production, source = meta["production"], meta["source"]
     duration = production["duration_ms"]
-    versions = renderer_versions(job.input)
+    mode = separated.accompaniment_mode(job.input)
+    spec = None
+    if mode == "demucs_no_vocals":
+        if job.input.get("revision_id") != job.revision_id:
+            raise _invalid("separated package input must match the job's revision")
+        spec = separated.parse_separated_input(job.input, production_id=job.production_id)
+        versions = separated_renderer_versions(job.input, spec)
+    else:
+        versions = renderer_versions(job.input)
     rev = r.revision()
     score, lyrics, visualizer = rev["score"], rev["lyrics"], rev["visualizer"]
     if score["duration_ms"] != duration or lyrics["duration_ms"] != duration:
         raise _invalid("the revision duration does not match the production duration")
-    if package.audible_note_count(score) == 0 and job.input.get("allow_empty_score") is not True:
+    if mode == "synth" and package.audible_note_count(score) == 0 and job.input.get("allow_empty_score") is not True:
         raise StageError("empty_score", "The score has no audible notes and silence was not confirmed", False)
-    soundfont, sf_meta = r.soundfont()
+
+    if spec is not None:
+        stems = {}
+        for descriptor in spec.stems:
+            stems[descriptor.name] = r.download_verified(
+                descriptor.storage_key,
+                descriptor.sha256,
+                r.ws / f"{descriptor.name}.wav",
+                f"{descriptor.name} stem",
+                expected_size=descriptor.size_bytes,
+            )
+    else:
+        soundfont, sf_meta = r.soundfont()
     r.checkpoint(10)
 
     root = r.ws / "package"
     for sub in ("audio", "video", "score", "lyrics"):
         (root / sub).mkdir(parents=True, exist_ok=True)
-    wav = package.render_accompaniment(score, soundfont, r.ws / "render", duration_ms=duration,
-                                       timeout=settings.fluidsynth_timeout, cancel_event=r.cancel)
+    if spec is not None:
+        wav = separated.mix_no_vocals(stems, r.ws / "mix", start_ms=0, duration_ms=duration,
+                                      timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
+    else:
+        wav = package.render_accompaniment(score, soundfont, r.ws / "render", duration_ms=duration,
+                                           timeout=settings.fluidsynth_timeout, cancel_event=r.cancel)
     r.checkpoint(40)
     flac, m4a = root / "audio" / "accompaniment.flac", root / "audio" / "accompaniment.m4a"
     package.encode_audio(wav, flac, m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
@@ -361,9 +395,15 @@ def render_package(r: _Render) -> HandlerResult:
     package.write_vtt(lyrics, root / "lyrics" / "cues.vtt")
     package.write_words(lyrics, root / "lyrics" / "words.json")
     package.write_json(visualizer, root / "visualizer.json")
-    manifest = mf.build_manifest(package_id=job.id, revision_id=rev["id"], title=production["title"],
-                                 artist=production["artist"], language=production["language"], duration_ms=duration,
-                                 soundfont=sf_meta, renderer_versions=versions, root=root)
+    if spec is not None:
+        manifest = mf.build_manifest_v2(package_id=job.id, revision_id=rev["id"], title=production["title"],
+                                        artist=production["artist"], language=production["language"], duration_ms=duration,
+                                        demucs_model=spec.demucs_model, mix_version=spec.mix_version,
+                                        stems=job.input["stems"], renderer_versions=versions, root=root)
+    else:
+        manifest = mf.build_manifest(package_id=job.id, revision_id=rev["id"], title=production["title"],
+                                     artist=production["artist"], language=production["language"], duration_ms=duration,
+                                     soundfont=sf_meta, renderer_versions=versions, root=root)
     mf.verify_files(manifest, root)
     manifest_path = mf.write_manifest(manifest, r.ws / mf.MANIFEST_NAME)
 

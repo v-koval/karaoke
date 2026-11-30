@@ -14,7 +14,7 @@ def contracts_root() -> Path:
     ``contracts/`` next to ``worker/``."""
     configured = os.environ.get(CONTRACTS_DIR_ENV)
     return Path(configured) if configured else ROOT
-CONTRACT_NAMES = frozenset({"score", "lyrics", "visualizer", "manifest"})
+CONTRACT_NAMES = frozenset({"score", "lyrics", "visualizer", "manifest", "manifest_v2"})
 
 
 def field_path(parts) -> str:

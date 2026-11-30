@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 
 from karaoke_worker import manifest as mf
-from karaoke_worker import pipeline, render, separated
+from karaoke_worker import package, pipeline, render, separated
 from karaoke_worker.adapters import ffmpeg
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.api_client import ApiClient, ClientConfig, Job, StorageError
@@ -146,6 +146,58 @@ def separated_preview_job(api, start=1000, end=2500, stem_bytes=None):
                parameters={}, attempt=1, lease_token="lease")
 
 
+def separated_package_job(api, *, stem_bytes=None, job_revision=REV, **over):
+    stem_bytes = STEM_BYTES if stem_bytes is None else stem_bytes
+    assert set(stem_bytes) == set(separated.STEM_NAMES)
+    stems = {}
+    for name in separated.STEM_NAMES:
+        content = stem_bytes[name]
+        key = f"productions/{PROD}/working/separate/{SEPARATION_HASH}/{name}.wav"
+        api.objects[key] = content
+        stems[name] = {
+            "kind": f"stem_{name}",
+            "storage_key": key,
+            "mime": "audio/wav",
+            "size_bytes": len(content),
+            "sha256": sha(content),
+        }
+    inp = {
+        "package_id": JOB_ID,
+        "revision_id": job_revision,
+        "render_config_hash": CONFIG,
+        "renderer_version": "karaoke-separated-render-1",
+        "source_key": SRC_KEY,
+        "source": {"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "audio", "duration_ms": 4000},
+        "production": {"title": "Песня", "artist": "Артист", "language": "ru", "duration_ms": 4000},
+        "cover": None,
+        "allow_empty_score": False,
+        "accompaniment_mode": "demucs_no_vocals",
+        "source_sha256": SRC_SHA,
+        "demucs_model": "htdemucs",
+        "mix_version": separated.MIX_VERSION,
+        "stems": stems,
+    }
+    inp.update(over)
+    return Job(id=JOB_ID, kind="render_package", production_id=PROD, revision_id=job_revision,
+               input_hash=CONFIG, input=inp, parameters={}, attempt=1, lease_token="lease")
+
+
+def forbid_separated_package_synth_and_demucs(monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("separated package invoked a forbidden synth, SoundFont, audible-score, or Demucs operation")
+
+    for target in (
+        "karaoke_worker.render.renderer_versions",
+        "karaoke_worker.render._Render.soundfont",
+        "karaoke_worker.package.render_accompaniment",
+        "karaoke_worker.package.audible_note_count",
+        "karaoke_worker.adapters.fluidsynth.version",
+        "karaoke_worker.adapters.fluidsynth.render",
+        "karaoke_worker.adapters.demucs.separate",
+    ):
+        monkeypatch.setattr(target, forbidden)
+
+
 def forbid_synth_revision_source_and_demucs(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("separated preview invoked a forbidden synth, revision, or Demucs operation")
@@ -168,6 +220,7 @@ class Media:
 
     def __init__(self):
         self.renders, self.mixes, self.commands = [], [], []
+        self.audio_inputs = []
         self.source_video = {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
                              "height": 720, "avg_frame_rate": "30/1"}
         self.source_streams = None
@@ -192,9 +245,11 @@ class Media:
         Path(workdir).mkdir(parents=True, exist_ok=True)
         out = Path(workdir) / "accompaniment.wav"
         out.write_bytes(b"RIFF separated")
+        self.mixes[-1]["path"] = out
         return out
 
     def encode_audio(self, wav, flac, m4a, *, timeout, cancel_event):
+        self.audio_inputs.append((str(wav), Path(wav).read_bytes()))
         Path(flac).write_bytes(b"fLaC synthesized")
         Path(m4a).write_bytes(b"m4a synthesized")
 
@@ -579,6 +634,238 @@ def test_separated_preview_requires_matching_job_revision_before_storage(
     assert (error.value.code, error.value.retryable) == ("invalid_input", False)
     assert api.gets == [] and api.puts == [] and api.checkpoints == []
     assert media.renders == [] and media.mixes == []
+
+
+def test_separated_package_empty_score_exports_all_files_without_synth_or_source_audio(
+    api, client, settings, media, monkeypatch
+):
+    api.revision["score"]["tracks"] = []
+    job = separated_package_job(api)
+    forbid_separated_package_synth_and_demucs(monkeypatch)
+
+    result = run("render_package", job, client, settings)
+
+    expected_downloads = [job.input["stems"][name]["storage_key"] for name in separated.STEM_NAMES]
+    assert api.gets == expected_downloads
+    assert SRC_KEY not in api.gets and SF_KEY not in api.gets
+    assert api.puts[-1] == PREFIX + "manifest.json"
+    assert sorted(api.puts[:-1]) == sorted(PREFIX + path for path in mf.PACKAGE_FILES)
+    assert all(key.startswith(PREFIX) for key in api.puts)
+    manifest = json.loads(api.objects[PREFIX + "manifest.json"])
+    validate_contract("manifest_v2", manifest)
+    assert manifest["format_version"] == 2 and manifest["revision_id"] == REV
+    assert manifest["accompaniment"] == {
+        "mode": "demucs_no_vocals",
+        "demucs_model": "htdemucs",
+        "mix_version": separated.MIX_VERSION,
+        "stems": {
+            name: {"sha256": job.input["stems"][name]["sha256"], "size_bytes": len(STEM_BYTES[name])}
+            for name in separated.STEM_NAMES
+        },
+    }
+    serialized_accompaniment = json.dumps(manifest["accompaniment"])
+    assert "storage_key" not in serialized_accompaniment
+    assert '"kind"' not in serialized_accompaniment and '"mime"' not in serialized_accompaniment
+    assert "soundfont" not in manifest and "vocals" not in manifest["accompaniment"]["stems"]
+    assert "fluidsynth" not in manifest["renderer_versions"]
+    assert manifest["renderer_versions"]["worker_format"] == "2"
+    assert manifest["renderer_versions"]["mix"] == separated.MIX_VERSION
+
+    assert api.objects[PREFIX + "score/score.mid"].startswith(b"MThd")
+    assert b"<score-partwise" in api.objects[PREFIX + "score/score.musicxml"]
+    assert api.objects[PREFIX + "lyrics/cues.vtt"].startswith(b"WEBVTT")
+    assert json.loads(api.objects[PREFIX + "lyrics/words.json"]) == LYRICS
+    assert json.loads(api.objects[PREFIX + "visualizer.json"]) == VIS
+    assert media.renders == [] and len(media.mixes) == 1
+    mixed = media.mixes[0]
+    assert mixed["names"] == separated.STEM_NAMES and mixed["contents"] == STEM_BYTES
+    assert (mixed["start_ms"], mixed["duration_ms"], mixed["timeout"]) == (0, 4000, settings.ffmpeg_timeout)
+    assert media.audio_inputs == [(str(mixed["path"]), b"RIFF separated")]
+    final_command = next(command for command in media.commands if command[-1].endswith("final.mp4"))
+    assert str(mixed["path"]) in final_command and "showwaves" in " ".join(final_command)
+    assert [final_command[i + 1] for i, arg in enumerate(final_command) if arg == "-map"] == ["[v]", "2:a:0"]
+    assert result.output["revision_id"] == REV and result.output["render_config_hash"] == CONFIG
+    assert result.output["manifest"]["storage_key"] == PREFIX + "manifest.json"
+    assert result.assets == [] and list(settings.workspace_root.iterdir()) == []
+
+
+def test_separated_package_video_source_maps_picture_and_mixed_audio_only(api, client, settings, media, monkeypatch):
+    job = separated_package_job(
+        api,
+        source={"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000},
+    )
+    forbid_separated_package_synth_and_demucs(monkeypatch)
+
+    run("render_package", job, client, settings)
+
+    assert SRC_KEY in api.gets and SF_KEY not in api.gets
+    command = next(command for command in media.commands if command[-1].endswith("final.mp4"))
+    assert [command[i + 1] for i, arg in enumerate(command) if arg == "-map"] == ["0:0", "1:a:0"]
+    inputs = [command[i + 1] for i, arg in enumerate(command) if arg == "-i"]
+    assert len(inputs) == 2 and Path(inputs[0]).name == "source"
+    assert inputs[1] == str(media.mixes[0]["path"])
+    assert "0:a" not in " ".join(command)
+
+
+@pytest.mark.parametrize("failure", ["size", "hash", "mix", "encode", "probe", "export", "video"])
+def test_separated_package_failures_have_no_fallback_uploads_or_publication(
+    api, client, settings, media, monkeypatch, failure
+):
+    job = separated_package_job(api)
+    forbid_separated_package_synth_and_demucs(monkeypatch)
+    drums_key = job.input["stems"]["drums"]["storage_key"]
+    expected_code = "input_integrity"
+    if failure == "size":
+        api.objects[drums_key] += b"unexpected"
+    elif failure == "hash":
+        corrupted = bytearray(api.objects[drums_key])
+        corrupted[0] ^= 1
+        api.objects[drums_key] = bytes(corrupted)
+    elif failure == "mix":
+        expected_code = "invalid_output"
+
+        def fail_mix(*args, **kwargs):
+            raise StageError("invalid_output", "mix failed", False)
+
+        monkeypatch.setattr(separated, "mix_no_vocals", fail_mix)
+    elif failure == "encode":
+        expected_code = "encode_failed"
+
+        def fail_encode(*args, **kwargs):
+            raise StageError("encode_failed", "encode failed", False)
+
+        monkeypatch.setattr(package, "encode_audio", fail_encode)
+    elif failure == "probe":
+        expected_code = "invalid_probe"
+
+        def fail_probe(*args, **kwargs):
+            raise StageError("invalid_probe", "probe failed", False)
+
+        monkeypatch.setattr(ffmpeg, "probe", fail_probe)
+    elif failure == "export":
+        expected_code = "invalid_input"
+
+        def fail_export(score):
+            raise ValueError("score export failed")
+
+        monkeypatch.setattr(render, "score_to_midi_bytes", fail_export)
+    else:
+        expected_code = "encode_failed"
+
+        def fail_video(*args, **kwargs):
+            raise StageError("encode_failed", "video failed", False)
+
+        monkeypatch.setattr(render, "_final_video", fail_video)
+
+    with pytest.raises(StageError) as error:
+        run("render_package", job, client, settings)
+
+    assert (error.value.code, error.value.retryable) == (expected_code, False)
+    assert api.puts == [] and media.renders == []
+    assert SRC_KEY not in api.gets and SF_KEY not in api.gets
+    assert all(not key.startswith(f"packages/{PROD}/") for key in api.objects)
+    assert list(settings.workspace_root.iterdir()) == []
+
+
+@pytest.mark.parametrize("mismatch", ["source", "input_revision", "api_revision"])
+def test_separated_package_source_and_revision_mismatches_fail_before_storage(
+    api, client, settings, media, monkeypatch, mismatch
+):
+    if mismatch == "source":
+        other_sha = "cd" * 32
+        other_key = f"sources/{PROD}/{other_sha}"
+        job = separated_package_job(
+            api,
+            source_key=other_key,
+            source={"key": other_key, "sha256": other_sha, "media_kind": "audio", "duration_ms": 4000},
+        )
+    else:
+        job = separated_package_job(api)
+        if mismatch == "input_revision":
+            job.input["revision_id"] = "9b2c7048-23ef-45aa-9767-efabf17fbf55"
+        else:
+            api.revision["id"] = "9b2c7048-23ef-45aa-9767-efabf17fbf55"
+    forbid_separated_package_synth_and_demucs(monkeypatch)
+
+    with pytest.raises(StageError) as error:
+        run("render_package", job, client, settings)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert api.gets == [] and api.puts == [] and api.checkpoints == []
+    assert media.renders == [] and media.mixes == []
+
+
+def test_unknown_package_accompaniment_mode_is_invalid_before_side_effects(api, client, settings, media):
+    job = package_job(accompaniment_mode="unknown")
+    with pytest.raises(StageError) as error:
+        run("render_package", job, client, settings)
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert api.gets == [] and api.puts == [] and media.renders == [] and media.mixes == []
+
+
+@pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg not installed")
+def test_real_ffmpeg_separated_package_pcm_depends_on_stems_not_score_edits(
+    api, client, settings, tmp_path, monkeypatch
+):
+    rate = 44100
+    time = np.arange(rate) / rate
+
+    def wav_bytes(values):
+        stereo = np.repeat(np.asarray(values)[:, None], 2, axis=1)
+        pcm = np.rint(np.clip(stereo, -1.0, 1.0) * 32767).astype("<i2")
+        buffer = io.BytesIO()
+        with wave.open(buffer, "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(rate)
+            out.writeframes(pcm.tobytes())
+        return buffer.getvalue()
+
+    stem_bytes = {
+        "drums": wav_bytes(0.05 * np.sin(2 * np.pi * 220 * time)),
+        "bass": wav_bytes(0.04 * np.sin(2 * np.pi * 330 * time)),
+        "other": wav_bytes(0.03 * np.sin(2 * np.pi * 440 * time)),
+    }
+    api.revision["score"] = {
+        "schema_version": 1, "duration_ms": 1000, "ppq": 480, "tempos": [{"time_ms": 0, "bpm": 120.0}],
+        "tracks": [track("Lead", [note("first-revision", 60, 0, 500)])],
+    }
+    api.revision["lyrics"] = {"schema_version": 1, "duration_ms": 1000, "language": "ru", "lines": []}
+    production = {"title": "T", "artist": "", "language": "ru", "duration_ms": 1000}
+    forbid_separated_package_synth_and_demucs(monkeypatch)
+
+    first = run("render_package", separated_package_job(api, stem_bytes=stem_bytes, production=production), client, settings)
+    first_flac = api.objects[PREFIX + "audio/accompaniment.flac"]
+    first_manifest = json.loads(api.objects[PREFIX + "manifest.json"])
+    assert first.output["revision_id"] == REV and first_manifest["revision_id"] == REV
+
+    second_revision = "9b2c7048-23ef-45aa-9767-efabf17fbf55"
+    api.revision["id"] = second_revision
+    api.revision["score"]["tracks"] = [track("Edited", [note("second-revision", 67, 100, 700)])]
+    second = run(
+        "render_package",
+        separated_package_job(api, stem_bytes=stem_bytes, job_revision=second_revision, production=production),
+        client,
+        settings,
+    )
+    second_flac = api.objects[PREFIX + "audio/accompaniment.flac"]
+    second_manifest = json.loads(api.objects[PREFIX + "manifest.json"])
+    assert second.output["revision_id"] == second_revision and second_manifest["revision_id"] == second_revision
+
+    def decode_flac(data, name):
+        path = tmp_path / name
+        path.write_bytes(data)
+        return subprocess.run(
+            ["ffmpeg", "-nostdin", "-v", "error", "-i", str(path), "-map", "0:a:0", "-f", "s16le", "-"],
+            check=True, capture_output=True, timeout=60,
+        ).stdout
+
+    first_pcm = decode_flac(first_flac, "first.flac")
+    second_pcm = decode_flac(second_flac, "second.flac")
+    assert len(first_pcm) == rate * 2 * 2 and any(first_pcm)
+    assert first_pcm == second_pcm
+    assert SF_KEY not in api.gets and SRC_KEY not in api.gets
+    assert all(key.startswith(PREFIX) for key in api.puts)
 
 
 @pytest.mark.skipif(shutil.which("ffmpeg") is None or shutil.which("ffprobe") is None, reason="FFmpeg not installed")

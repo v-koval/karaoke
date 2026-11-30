@@ -142,3 +142,171 @@ def test_manifest_json_is_utf8_without_nan(tmp_path):
     bad = dict(m, duration_ms=float("nan"))
     with pytest.raises(ValueError):
         mf.write_manifest(bad, tmp_path / "bad.json")
+
+
+V2_STEMS = {
+    name: {
+        "kind": f"stem_{name}",
+        "storage_key": f"productions/{PKG}/working/separate/{'12' * 32}/{name}.wav",
+        "mime": "audio/wav",
+        "size_bytes": 100 + index,
+        "sha256": hashlib.sha256(name.encode()).hexdigest(),
+    }
+    for index, name in enumerate(("drums", "bass", "other"))
+}
+
+
+def valid_manifest_v2() -> dict:
+    return {
+        "format_version": 2,
+        "package_id": PKG,
+        "revision_id": REV,
+        "title": "T",
+        "artist": "",
+        "language": "en",
+        "duration_ms": 1,
+        "accompaniment": {
+            "mode": "demucs_no_vocals",
+            "demucs_model": "htdemucs",
+            "mix_version": "demucs-no-vocals-f32sum-alimiter-1db-v1",
+            "stems": {
+                name: {"sha256": descriptor["sha256"], "size_bytes": descriptor["size_bytes"]}
+                for name, descriptor in V2_STEMS.items()
+            },
+        },
+        "renderer_versions": {"ffmpeg": "6", "worker_format": "2", "mix": "mix-v1"},
+        "files": [{"path": path, "mime": mime, "size_bytes": 0, "sha256": SHA}
+                  for path, mime in mf.PACKAGE_FILES.items()],
+    }
+
+
+def build_v2(root: Path, **over) -> dict:
+    kw = {
+        "package_id": PKG,
+        "revision_id": REV,
+        "title": "Песня",
+        "artist": "",
+        "language": "ru",
+        "duration_ms": 5000,
+        "demucs_model": "htdemucs",
+        "mix_version": "demucs-no-vocals-f32sum-alimiter-1db-v1",
+        "stems": copy.deepcopy(V2_STEMS),
+        "renderer_versions": {"ffmpeg": "6.1", "worker_format": "2", "mix": "mix-v1", "worker": "1.2.3"},
+        "root": root,
+    }
+    kw.update(over)
+    return mf.build_manifest_v2(**kw)
+
+
+def test_manifest_v2_schema_is_registered_and_draft_2020_12():
+    schema = json.loads((ROOT / "manifest_v2.schema.json").read_text(encoding="utf-8"))
+    Draft202012Validator.check_schema(schema)
+    assert schema["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+    assert validator_for(schema, default=None) is Draft202012Validator
+    validate_contract("manifest_v2", valid_manifest_v2())
+
+
+def test_build_manifest_v2_lists_exact_files_and_whitelists_public_stems(tmp_path):
+    sample_files(tmp_path)
+    m = build_v2(tmp_path)
+
+    validate_contract("manifest_v2", m)
+    mf.validate_manifest(m)
+    mf.verify_files(m, tmp_path)
+    assert set(m) == {
+        "format_version", "package_id", "revision_id", "title", "artist", "language", "duration_ms",
+        "accompaniment", "renderer_versions", "files",
+    }
+    assert m["format_version"] == 2
+    assert [entry["path"] for entry in m["files"]] == list(mf.PACKAGE_FILES)
+    assert len(m["files"]) == 9 and "manifest.json" not in {entry["path"] for entry in m["files"]}
+    assert m["accompaniment"]["mode"] == "demucs_no_vocals"
+    assert m["accompaniment"]["demucs_model"] == "htdemucs"
+    assert list(m["accompaniment"]["stems"]) == ["drums", "bass", "other"]
+    for name, public in m["accompaniment"]["stems"].items():
+        assert public == {"sha256": V2_STEMS[name]["sha256"], "size_bytes": V2_STEMS[name]["size_bytes"]}
+        assert set(public) == {"sha256", "size_bytes"}
+    assert "soundfont" not in m and "vocals" not in m["accompaniment"]["stems"]
+    serialized = json.dumps(m["accompaniment"])
+    assert "storage_key" not in serialized and '"kind"' not in serialized and '"mime"' not in serialized
+    assert "fluidsynth" not in m["renderer_versions"]
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda m: m.update(extra=1),
+    lambda m: m.update(package_id=PKG.upper()),
+    lambda m: m.update(language="de"),
+    lambda m: m.update(duration_ms=0),
+    lambda m: m.update(soundfont={"id": SF, "version": "1", "sha256": SHA}),
+    lambda m: m["accompaniment"].update(mode="synth"),
+    lambda m: m["accompaniment"].update(demucs_model=""),
+    lambda m: m["accompaniment"].update(mix_version="other"),
+    lambda m: m["accompaniment"]["stems"].pop("other"),
+    lambda m: m["accompaniment"]["stems"].update(vocals={"sha256": SHA, "size_bytes": 1}),
+    lambda m: m["accompaniment"]["stems"]["drums"].update(sha256="AB" * 32),
+    lambda m: m["accompaniment"]["stems"]["drums"].update(size_bytes=0),
+    lambda m: m["accompaniment"]["stems"]["drums"].update(storage_key="private/key"),
+    lambda m: m["accompaniment"]["stems"]["drums"].update(kind="stem_drums"),
+    lambda m: m["accompaniment"]["stems"]["drums"].update(mime="audio/wav"),
+    lambda m: m["renderer_versions"].update(ffmpeg=6),
+    lambda m: m["renderer_versions"].pop("mix"),
+    lambda m: m["files"][0].update(sha256="AB" * 32),
+    lambda m: m["files"][0].update(size_bytes=-1),
+    lambda m: m["files"][0].update(extra=1),
+    lambda m: m["files"].pop(),
+    lambda m: m.update(title=""),
+])
+def test_manifest_v2_schema_rejects_invalid_contract_and_provenance(mutate):
+    m = valid_manifest_v2()
+    validate_contract("manifest_v2", m)
+    mutate(m)
+    with pytest.raises(ValueError, match="manifest_v2 contract"):
+        validate_contract("manifest_v2", m)
+
+
+@pytest.mark.parametrize("version", [None, 0, 1.0, 2.0, 3, True, False, "1", "2", "v2"])
+def test_validate_manifest_rejects_unknown_or_noninteger_format_versions(version):
+    m = valid_manifest_v2()
+    if version is None:
+        m.pop("format_version")
+    else:
+        m["format_version"] = version
+    with pytest.raises(StageError) as error:
+        mf.validate_manifest(m)
+    assert (error.value.code, error.value.retryable) == ("invalid_package", False)
+
+
+def test_validate_manifest_dispatches_v1_and_v2_to_their_own_schemas():
+    mf.validate_manifest(valid_manifest())
+    mf.validate_manifest(valid_manifest_v2())
+    v2_with_v1_provenance = valid_manifest_v2()
+    v2_with_v1_provenance["soundfont"] = {"id": SF, "version": "1", "sha256": SHA}
+    with pytest.raises(StageError, match="manifest_v2 contract"):
+        mf.validate_manifest(v2_with_v1_provenance)
+    v1_with_v2_version = valid_manifest()
+    v1_with_v2_version["format_version"] = 2
+    with pytest.raises(StageError, match="manifest_v2 contract"):
+        mf.validate_manifest(v1_with_v2_version)
+
+
+def test_manifest_v2_shared_validation_rejects_wrong_file_set_and_mime():
+    duplicate = valid_manifest_v2()
+    duplicate["files"][1]["path"] = "cover.jpg"
+    with pytest.raises(StageError, match="exactly"):
+        mf.validate_manifest(duplicate)
+    wrong_mime = valid_manifest_v2()
+    wrong_mime["files"][0]["mime"] = "image/png"
+    with pytest.raises(StageError, match="MIME"):
+        mf.validate_manifest(wrong_mime)
+
+
+def test_manifest_v2_shared_verification_detects_hash_size_and_missing_files(tmp_path):
+    sample_files(tmp_path)
+    m = build_v2(tmp_path)
+    (tmp_path / "lyrics" / "cues.vtt").write_bytes(b"changed")
+    with pytest.raises(StageError, match="lyrics/cues.vtt"):
+        mf.verify_files(m, tmp_path)
+
+    (tmp_path / "video" / "final.mp4").unlink()
+    with pytest.raises(StageError, match="video/final.mp4"):
+        mf.verify_files(m, tmp_path)
