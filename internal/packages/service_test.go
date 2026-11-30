@@ -1712,6 +1712,92 @@ func TestSeparatedPublicationVerificationFailuresCreateNoPackageOrFinalAssets(t 
 	}
 }
 
+func TestVerifierAcceptsIntegralJSONManifestVersionSpellings(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("numeric-version-"+randHex(8)))
+	for _, tc := range []struct {
+		name      string
+		literal   string
+		separated bool
+		want      float64
+	}{
+		{name: "v1 decimal", literal: "1.0", want: 1},
+		{name: "v1 exponent", literal: "1e0", want: 1},
+		{name: "v2 decimal", literal: "2.0", separated: true, want: 2},
+		{name: "v2 exponent", literal: "2e0", separated: true, want: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := e.production(t, owner, 3)
+			body := renderBody(sf)
+			if tc.separated {
+				e.bindRevisionSource(t, p)
+				e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+				body = separatedRenderBody()
+			}
+			_, res := e.requestRender(t, owner, p.Revision, body)
+			tok := e.lease(t, res.Job.ID)
+			var r rendered
+			mutate := func(r *rendered) { r.manifest["format_version"] = json.Number(tc.literal) }
+			if tc.separated {
+				r = e.renderSeparatedPackage(t, res.Job.ID, mutate)
+			} else {
+				r = e.renderPackage(t, res.Job.ID, mutate)
+			}
+			if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+				t.Fatalf("integral JSON version %s was rejected: %v", tc.literal, err)
+			}
+			var got any
+			raw := e.scalar(t, `SELECT manifest::text FROM packages WHERE id=$1::uuid`, res.Job.ID)
+			if err := json.Unmarshal([]byte(raw), &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.(map[string]any)["format_version"].(float64) != tc.want {
+				t.Fatalf("published manifest version %s: %s", tc.literal, raw)
+			}
+		})
+	}
+}
+
+func TestVerifierManifestVersionDispatchFailsClosedExactly(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("invalid-version-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	_, res := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	tok := e.lease(t, res.Job.ID)
+	for _, tc := range []struct {
+		name  string
+		value any
+	}{
+		{name: "non-integral", value: json.Number("1.5")},
+		{name: "near integer", value: json.Number("1.0000000000000000001")},
+		{name: "unknown", value: json.Number("3")},
+		{name: "string", value: "1"},
+		{name: "boolean", value: true},
+		{name: "null", value: nil},
+		{name: "huge exponent", value: json.Number("1e9999999")},
+		{name: "overlong integral", value: json.Number("1." + strings.Repeat("0", 64))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := e.renderPackage(t, res.Job.ID, func(r *rendered) { r.manifest["format_version"] = tc.value })
+			err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+			var je *jobs.Error
+			if !asJobsError(err, &je) || je.Code != "invalid_output" {
+				t.Fatalf("want invalid_output, got %v", err)
+			}
+			if e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "0" {
+				t.Fatal("invalid version published a package")
+			}
+			if _, err := e.store.Head(ctx, jobs.PackagePrefix(p.ID, res.Job.ID)+ManifestName); err != storage.ErrNotFound {
+				t.Fatalf("invalid version copied a final manifest: %v", err)
+			}
+		})
+	}
+}
+
 func TestV2ManifestOnSynthInputCreatesNoPackageOrFinalAssets(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

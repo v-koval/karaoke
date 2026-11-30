@@ -206,24 +206,36 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 		return nil, badOutput("the manifest does not match its recorded size and SHA-256")
 	}
 	var header struct {
-		FormatVersion int `json:"format_version"`
+		FormatVersion json.RawMessage `json:"format_version"`
 	}
 	if err := json.Unmarshal(bytes.TrimSpace(raw), &header); err != nil {
 		return nil, badOutput("the manifest is malformed")
 	}
-	contract := "manifest"
-	switch header.FormatVersion {
-	case 1:
+	decoder := json.NewDecoder(bytes.NewReader(header.FormatVersion))
+	decoder.UseNumber()
+	var rawVersion any
+	if err := decoder.Decode(&rawVersion); err != nil {
+		return nil, badOutput("unknown package manifest format_version")
+	}
+	version, isNumber := rawVersion.(json.Number)
+	formatVersion := 0
+	switch {
+	case isNumber && contracts.NumberEqualInt(version, 1):
+		formatVersion = 1
 		if in.AccompanimentMode != "" && in.AccompanimentMode != AccompanimentSynth {
 			return nil, badOutput("a v1 manifest does not match the render accompaniment mode")
 		}
-	case 2:
-		contract = "manifest_v2"
+	case isNumber && contracts.NumberEqualInt(version, 2):
+		formatVersion = 2
 		if in.AccompanimentMode != AccompanimentDemucsNoVocals {
 			return nil, badOutput("a v2 manifest requires separated accompaniment input")
 		}
 	default:
 		return nil, badOutput("unknown package manifest format_version")
+	}
+	contract := "manifest"
+	if formatVersion == 2 {
+		contract = "manifest_v2"
 	}
 	canonical, err := v.v.Validate(contract, raw)
 	if err != nil {
@@ -244,7 +256,7 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 		doc.DurationMS != in.Production.DurationMS || in.Production.DurationMS <= 0 {
 		return nil, badOutput("the manifest metadata does not match the render request")
 	}
-	if header.FormatVersion == 1 {
+	if formatVersion == 1 {
 		if doc.SoundFont.ID != in.SoundFont.ID || doc.SoundFont.Version != in.SoundFont.Version || doc.SoundFont.SHA256 != in.SoundFont.SHA256 {
 			return nil, badOutput("the manifest SoundFont does not match the render request")
 		}
@@ -289,7 +301,7 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 		SourceETag: manifestInfo.ETag, SizeBytes: m.SizeBytes, SHA256: m.SHA256}
 	mode := AccompanimentSynth
 	soundFontID := in.SoundFont.ID
-	if header.FormatVersion == 2 {
+	if formatVersion == 2 {
 		mode = AccompanimentDemucsNoVocals
 		soundFontID = ""
 	}

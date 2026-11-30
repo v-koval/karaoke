@@ -489,6 +489,19 @@ func nonzeroDigits(lit string) bool {
 	return false
 }
 
+// NumberEqualInt compares a decoded JSON number exactly with a small integer.
+// It applies the contract's literal-length and exponent bounds before exact
+// arithmetic, so version dispatch cannot allocate an unbounded big.Rat or route
+// a near-integer through lossy floating-point comparison.
+func NumberEqualInt(n json.Number, want int) bool {
+	lit := n.String()
+	if len(lit) > MaxNumberLiteral || !exponentInRange(lit) {
+		return false
+	}
+	r, ok := new(big.Rat).SetString(lit)
+	return ok && r.IsInt() && r.Num().IsInt64() && r.Num().Int64() == int64(want)
+}
+
 // num reads a schema-validated JSON number exactly.
 func num(v any) *big.Rat {
 	r := new(big.Rat)
