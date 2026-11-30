@@ -104,11 +104,15 @@ type packageOutput struct {
 }
 
 type renderInput struct {
-	PackageID        string `json:"package_id"`
-	RevisionID       string `json:"revision_id"`
-	RenderConfigHash string `json:"render_config_hash"`
-	RequestedBy      string `json:"requested_by"`
-	SoundFont        struct {
+	PackageID         string                    `json:"package_id"`
+	RevisionID        string                    `json:"revision_id"`
+	RenderConfigHash  string                    `json:"render_config_hash"`
+	RequestedBy       string                    `json:"requested_by"`
+	AccompanimentMode string                    `json:"accompaniment_mode"`
+	DemucsModel       string                    `json:"demucs_model"`
+	MixVersion        string                    `json:"mix_version"`
+	Stems             map[string]stemDescriptor `json:"stems"`
+	SoundFont         struct {
 		ID      string `json:"id"`
 		Version string `json:"version"`
 		SHA256  string `json:"sha256"`
@@ -133,7 +137,17 @@ type manifestDoc struct {
 		Version string `json:"version"`
 		SHA256  string `json:"sha256"`
 	} `json:"soundfont"`
-	Files []struct {
+	Accompaniment struct {
+		Mode        string `json:"mode"`
+		DemucsModel string `json:"demucs_model"`
+		MixVersion  string `json:"mix_version"`
+		Stems       map[string]struct {
+			SHA256    string `json:"sha256"`
+			SizeBytes int64  `json:"size_bytes"`
+		} `json:"stems"`
+	} `json:"accompaniment"`
+	RendererVersions map[string]string `json:"renderer_versions"`
+	Files            []struct {
 		Path      string `json:"path"`
 		MIME      string `json:"mime"`
 		SizeBytes int64  `json:"size_bytes"`
@@ -191,7 +205,27 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 	if int64(len(raw)) != m.SizeBytes || hex.EncodeToString(sum[:]) != m.SHA256 {
 		return nil, badOutput("the manifest does not match its recorded size and SHA-256")
 	}
-	canonical, err := v.v.Validate("manifest", raw)
+	var header struct {
+		FormatVersion int `json:"format_version"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(raw), &header); err != nil {
+		return nil, badOutput("the manifest is malformed")
+	}
+	contract := "manifest"
+	switch header.FormatVersion {
+	case 1:
+		if in.AccompanimentMode != "" && in.AccompanimentMode != AccompanimentSynth {
+			return nil, badOutput("a v1 manifest does not match the render accompaniment mode")
+		}
+	case 2:
+		contract = "manifest_v2"
+		if in.AccompanimentMode != AccompanimentDemucsNoVocals {
+			return nil, badOutput("a v2 manifest requires separated accompaniment input")
+		}
+	default:
+		return nil, badOutput("unknown package manifest format_version")
+	}
+	canonical, err := v.v.Validate(contract, raw)
 	if err != nil {
 		var ve *contracts.ValidationError
 		if errors.As(err, &ve) {
@@ -210,8 +244,25 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 		doc.DurationMS != in.Production.DurationMS || in.Production.DurationMS <= 0 {
 		return nil, badOutput("the manifest metadata does not match the render request")
 	}
-	if doc.SoundFont.ID != in.SoundFont.ID || doc.SoundFont.Version != in.SoundFont.Version || doc.SoundFont.SHA256 != in.SoundFont.SHA256 {
-		return nil, badOutput("the manifest SoundFont does not match the render request")
+	if header.FormatVersion == 1 {
+		if doc.SoundFont.ID != in.SoundFont.ID || doc.SoundFont.Version != in.SoundFont.Version || doc.SoundFont.SHA256 != in.SoundFont.SHA256 {
+			return nil, badOutput("the manifest SoundFont does not match the render request")
+		}
+	} else {
+		acc := doc.Accompaniment
+		if acc.Mode != in.AccompanimentMode || acc.DemucsModel != in.DemucsModel || acc.MixVersion != in.MixVersion || len(in.Stems) != 3 {
+			return nil, badOutput("the manifest accompaniment does not match the render request")
+		}
+		for _, name := range []string{"drums", "bass", "other"} {
+			got, ok := acc.Stems[name]
+			want, inputOK := in.Stems[name]
+			if !ok || !inputOK || got.SHA256 != want.SHA256 || got.SizeBytes != want.SizeBytes {
+				return nil, badOutput("the manifest separated stems do not match the render request")
+			}
+		}
+		if doc.RendererVersions["worker_format"] != "2" || doc.RendererVersions["mix"] != acc.MixVersion {
+			return nil, badOutput("the manifest renderer provenance does not match the separated mix")
+		}
 	}
 	if len(doc.Files) != len(PackageFiles) {
 		return nil, badOutput("the manifest must list exactly the nine package files")
@@ -236,8 +287,14 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 	}
 	manifestFile := jobs.PackageFile{Path: ManifestName, MIME: "application/json", StorageKey: final + ManifestName, SourceKey: m.StorageKey,
 		SourceETag: manifestInfo.ETag, SizeBytes: m.SizeBytes, SHA256: m.SHA256}
+	mode := AccompanimentSynth
+	soundFontID := in.SoundFont.ID
+	if header.FormatVersion == 2 {
+		mode = AccompanimentDemucsNoVocals
+		soundFontID = ""
+	}
 	pub := &jobs.PackagePublication{
-		PackageID: job.ID, RevisionID: job.RevisionID, ConfigHash: job.InputHash, SoundFontID: in.SoundFont.ID,
+		PackageID: job.ID, RevisionID: job.RevisionID, ConfigHash: job.InputHash, AccompanimentMode: mode, SoundFontID: soundFontID,
 		DurationMS: doc.DurationMS, RequestedBy: in.RequestedBy, Manifest: canonical, ManifestKey: manifestFile, Files: files,
 	}
 	pub.Finalize = func(ctx context.Context) error {

@@ -209,3 +209,43 @@ func TestPackageCompletionRejectsChangedSourceAfterFinalize(t *testing.T) {
 		t.Fatal("published with a changed source")
 	}
 }
+
+func TestPackagePublicationRequiresModeAndSoundFontAgreement(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mode    string
+		clearSF bool
+	}{
+		{name: "synth without SoundFont", mode: "synth", clearSF: true},
+		{name: "legacy synth without SoundFont", clearSF: true},
+		{name: "separated with SoundFont", mode: "demucs_no_vocals"},
+		{name: "unknown mode", mode: "other"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			ctx := context.Background()
+			ed := e.user(t, "editor")
+			p := e.production(t, ed)
+			rev := e.revision(t, p, ed, 1)
+			e.setRendering(t, p, nil)
+			id, _ := e.enqueueRender(t, p, rev, "render_package")
+			tok := e.lease(t, id)
+			e.svc.opts.VerifyPackage = func(ctx context.Context, job PackageJob, output json.RawMessage) (*PackagePublication, error) {
+				pub := e.fakePublication(t, p, job.ID, job.RevisionID, job.InputHash, func(context.Context) error { return nil })
+				pub.AccompanimentMode = tc.mode
+				if tc.clearSF {
+					pub.SoundFontID = ""
+				}
+				return pub, nil
+			}
+			err := e.svc.Complete(ctx, id, CompleteInput{LeaseToken: tok, Output: json.RawMessage(`{}`)})
+			if codeOf(err) != "invalid_output" {
+				t.Fatalf("want invalid_output, got %v", err)
+			}
+			if e.count(t, `SELECT count(*) FROM packages WHERE production_id=$1::uuid`, p.ID) != 0 ||
+				e.count(t, `SELECT count(*) FROM assets WHERE production_id=$1::uuid AND storage_key LIKE 'packages/%'`, p.ID) != 0 {
+				t.Fatal("inconsistent publication mode reached persistence")
+			}
+		})
+	}
+}

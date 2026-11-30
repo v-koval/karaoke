@@ -428,17 +428,19 @@ FROM jobs j JOIN productions p ON p.id = j.production_id WHERE j.id = $1::uuid`,
 
 // ---- packages ----
 
-const packageCols = `id::text, production_id::text, revision_id::text, version, render_config_hash, soundfont_id::text, duration_ms,
+const packageCols = `id::text, production_id::text, revision_id::text, version, render_config_hash, accompaniment_mode, soundfont_id::text, duration_ms,
 created_by::text, created_at, manifest`
 
 func scanPackage(r rowScanner, withManifest bool) (Package, error) {
 	var p Package
 	var manifest []byte
-	err := r.Scan(&p.ID, &p.ProductionID, &p.RevisionID, &p.Version, &p.RenderConfigHash, &p.SoundFontID, &p.DurationMS,
+	var soundFontID *string
+	err := r.Scan(&p.ID, &p.ProductionID, &p.RevisionID, &p.Version, &p.RenderConfigHash, &p.AccompanimentMode, &soundFontID, &p.DurationMS,
 		&p.CreatedBy, &p.CreatedAt, &manifest)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Package{}, errNoRows
 	}
+	p.SoundFontID = soundFontID
 	if withManifest {
 		p.Manifest = manifest
 	}
@@ -469,15 +471,17 @@ func (r *Repository) pkg(ctx context.Context, id string) (Package, string, jobs.
 	var owner string
 	var m jobs.PackageFile
 	var manifest []byte
+	var soundFontID *string
 	err := r.pool.QueryRow(ctx, `
-SELECT k.id::text, k.production_id::text, k.revision_id::text, k.version, k.render_config_hash, k.soundfont_id::text, k.duration_ms,
+SELECT k.id::text, k.production_id::text, k.revision_id::text, k.version, k.render_config_hash, k.accompaniment_mode, k.soundfont_id::text, k.duration_ms,
        k.created_by::text, k.created_at, k.manifest, p.created_by::text, a.storage_key, a.mime, a.size_bytes, a.sha256
 FROM packages k JOIN productions p ON p.id = k.production_id JOIN assets a ON a.id = k.manifest_asset_id
-WHERE k.id = $1::uuid`, id).Scan(&p.ID, &p.ProductionID, &p.RevisionID, &p.Version, &p.RenderConfigHash, &p.SoundFontID, &p.DurationMS,
+WHERE k.id = $1::uuid`, id).Scan(&p.ID, &p.ProductionID, &p.RevisionID, &p.Version, &p.RenderConfigHash, &p.AccompanimentMode, &soundFontID, &p.DurationMS,
 		&p.CreatedBy, &p.CreatedAt, &manifest, &owner, &m.StorageKey, &m.MIME, &m.SizeBytes, &m.SHA256)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Package{}, "", jobs.PackageFile{}, errNoRows
 	}
+	p.SoundFontID = soundFontID
 	p.Manifest = manifest
 	m.Path = ManifestName
 	return p, owner, m, err

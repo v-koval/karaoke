@@ -474,6 +474,14 @@ func publishPackage(ctx context.Context, tx pgx.Tx, l leased, p *PackagePublicat
 		len(p.Files) == 0 || p.ManifestKey.StorageKey != PackagePrefix(l.ProductionID, l.ID)+"manifest.json" {
 		return "", errInvalidPackageOutput
 	}
+	mode := p.AccompanimentMode
+	if mode == "" {
+		mode = "synth" // legacy verifier fakes predate the explicit mode.
+	}
+	if (mode == "synth" && p.SoundFontID == "") || (mode == "demucs_no_vocals" && p.SoundFontID != "") ||
+		(mode != "synth" && mode != "demucs_no_vocals") {
+		return "", errInvalidPackageOutput
+	}
 	insert := func(kind string, f PackageFile) (string, error) {
 		var id string
 		err := tx.QueryRow(ctx, `
@@ -506,10 +514,10 @@ VALUES ($1::uuid, $2::uuid, $3, $4, $5, $6, $7) RETURNING id::text`,
 		soundfont = &p.SoundFontID
 	}
 	if _, err := tx.Exec(ctx, `
-INSERT INTO packages (id, production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by, soundfont_id, duration_ms, manifest)
-SELECT $1::uuid, $2::uuid, $3::uuid, COALESCE(max(version), 0) + 1, $4, $5::uuid, $6::uuid, $7::uuid, $8, $9::jsonb
+INSERT INTO packages (id, production_id, revision_id, version, render_config_hash, manifest_asset_id, created_by, soundfont_id, duration_ms, manifest, accompaniment_mode)
+SELECT $1::uuid, $2::uuid, $3::uuid, COALESCE(max(version), 0) + 1, $4, $5::uuid, $6::uuid, $7::uuid, $8, $9::jsonb, $10
 FROM packages WHERE production_id = $2::uuid`,
-		p.PackageID, l.ProductionID, p.RevisionID, p.ConfigHash, manifestAsset, createdBy, soundfont, p.DurationMS, string(p.Manifest)); err != nil {
+		p.PackageID, l.ProductionID, p.RevisionID, p.ConfigHash, manifestAsset, createdBy, soundfont, p.DurationMS, string(p.Manifest), mode); err != nil {
 		return "", err
 	}
 	_, err = tx.Exec(ctx, `

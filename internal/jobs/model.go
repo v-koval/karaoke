@@ -174,15 +174,16 @@ type PackageFile struct {
 // PackagePublication is a fully verified package ready to be published in the
 // completion transaction. Manifest is the canonical manifest JSON.
 type PackagePublication struct {
-	PackageID   string
-	RevisionID  string
-	ConfigHash  string
-	SoundFontID string
-	DurationMS  int64
-	RequestedBy string
-	Manifest    json.RawMessage
-	ManifestKey PackageFile
-	Files       []PackageFile
+	PackageID         string
+	RevisionID        string
+	ConfigHash        string
+	AccompanimentMode string
+	SoundFontID       string
+	DurationMS        int64
+	RequestedBy       string
+	Manifest          json.RawMessage
+	ManifestKey       PackageFile
+	Files             []PackageFile
 	// Finalize copies the verified staged objects to their final keys
 	// (conditional on the verified ETags) and verifies the final bytes. It
 	// runs after verification with no SQL transaction open, only when no

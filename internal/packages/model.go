@@ -179,16 +179,17 @@ type RenderResult struct {
 
 // Package is a published package. Manifest is included by GetPackage only.
 type Package struct {
-	ID               string          `json:"id"`
-	ProductionID     string          `json:"production_id"`
-	RevisionID       string          `json:"revision_id"`
-	Version          int64           `json:"version"`
-	RenderConfigHash string          `json:"render_config_hash"`
-	SoundFontID      string          `json:"soundfont_id"`
-	DurationMS       int64           `json:"duration_ms"`
-	CreatedBy        string          `json:"created_by"`
-	CreatedAt        time.Time       `json:"created_at"`
-	Manifest         json.RawMessage `json:"manifest,omitempty"`
+	ID                string          `json:"id"`
+	ProductionID      string          `json:"production_id"`
+	RevisionID        string          `json:"revision_id"`
+	Version           int64           `json:"version"`
+	RenderConfigHash  string          `json:"render_config_hash"`
+	AccompanimentMode string          `json:"accompaniment_mode"`
+	SoundFontID       *string         `json:"soundfont_id,omitempty"`
+	DurationMS        int64           `json:"duration_ms"`
+	CreatedBy         string          `json:"created_by"`
+	CreatedAt         time.Time       `json:"created_at"`
+	Manifest          json.RawMessage `json:"manifest,omitempty"`
 }
 
 type SignedURL struct {

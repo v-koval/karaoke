@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"karaoke/internal/jobs"
 	"karaoke/internal/storage"
@@ -134,6 +135,69 @@ func TestPublicationAcceptanceConcurrentIdenticalCompletionsPublishExactlyOnePac
 		if final[path] != sha(body) {
 			t.Fatalf("final %s does not match the staged bytes", path)
 		}
+	}
+}
+
+// The separated worker protocol has the same completion idempotency guarantees
+// as v1, while its package row has no SoundFont.
+func TestPublicationAcceptanceConcurrentSeparatedCompletionsPublishExactlyOneV2Package(t *testing.T) {
+	e := newEnv(t)
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+
+	var wg sync.WaitGroup
+	results := make([]RenderResult, 2)
+	codes := make([]int, 2)
+	for i := range results {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			rec, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+			codes[i], results[i] = rec.Code, res
+		}(i)
+	}
+	wg.Wait()
+	if results[0].Job == nil || results[1].Job == nil || results[0].Job.ID != results[1].Job.ID {
+		t.Fatalf("identical separated requests created different jobs: %v %+v %+v", codes, results[0], results[1])
+	}
+	jobID := results[0].Job.ID
+	tok := e.lease(t, jobID)
+	r := e.renderSeparatedPackage(t, jobID, nil)
+	h := e.workerHandler()
+	status := make([]int, 2)
+	problems := make([]string, 2)
+	for i := range status {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			status[i], problems[i] = e.workerComplete(t, h, jobID, tok, r.output)
+		}(i)
+	}
+	wg.Wait()
+	ok, lost := 0, 0
+	for i := range status {
+		switch {
+		case status[i] == http.StatusOK:
+			ok++
+		case status[i] == http.StatusConflict && problems[i] == "lease_lost":
+			lost++
+		}
+	}
+	if ok != 1 || lost != 1 {
+		t.Fatalf("separated completions %v %v", status, problems)
+	}
+	pkgs := e.packageRows(t, p.ID)
+	if len(pkgs) != 1 || pkgs[0].ID != jobID || pkgs[0].Version != 1 || pkgs[0].Revision != p.Revision {
+		t.Fatalf("separated packages %+v", pkgs)
+	}
+	if e.scalar(t, `SELECT accompaniment_mode FROM packages WHERE id=$1::uuid`, jobID) != AccompanimentDemucsNoVocals ||
+		e.scalar(t, `SELECT soundfont_id::text FROM packages WHERE id=$1::uuid`, jobID) != "" {
+		t.Fatal("separated package did not persist mode and NULL SoundFont")
+	}
+	if n := e.scalar(t, `SELECT count(*)::text FROM assets WHERE production_id=$1::uuid AND storage_key LIKE 'packages/%'`, p.ID); n != "10" {
+		t.Fatalf("separated package assets %s", n)
 	}
 }
 
@@ -281,5 +345,97 @@ func TestPublicationAcceptanceCancelExpiryAndStaleWorkersNeverPublishPartialPack
 	}
 	if got := e.scalar(t, `SELECT string_agg(id::text || ':' || version, ',' ORDER BY number) FROM revisions WHERE production_id=$1::uuid`, p.ID); got != revisionsBefore {
 		t.Fatalf("revisions changed by publication: %s", got)
+	}
+}
+
+func assertNoFinalPackageObjects(t *testing.T, e *env, productionID, packageID string) {
+	t.Helper()
+	paths := []string{ManifestName}
+	for _, f := range PackageFiles {
+		paths = append(paths, f.Path)
+	}
+	for _, path := range paths {
+		if _, err := e.store.Head(context.Background(), jobs.PackagePrefix(productionID, packageID)+path); err != storage.ErrNotFound {
+			t.Fatalf("unexpected final object %s: %v", path, err)
+		}
+	}
+}
+
+func TestPublicationAcceptanceSeparatedCancelAndExpiryCreateNoV2Assets(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+	h := e.workerHandler()
+
+	_, first := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	cancelledToken := e.lease(t, first.Job.ID)
+	cancelledRender := e.renderSeparatedPackage(t, first.Job.ID, nil)
+	if _, err := e.jobs.Cancel(ctx, owner, first.Job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if status, problem := e.workerComplete(t, h, first.Job.ID, cancelledToken, cancelledRender.output); status != http.StatusConflict || problem != "lease_lost" {
+		t.Fatalf("cancelled separated completion %d %s", status, problem)
+	}
+	assertNoFinalPackageObjects(t, e, p.ID, first.Job.ID)
+
+	_, restarted := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if restarted.Job == nil || restarted.Job.ID == first.Job.ID {
+		t.Fatalf("separated restart %+v", restarted)
+	}
+	expiredToken := e.lease(t, restarted.Job.ID)
+	e.exec(t, `UPDATE jobs SET lease_expires_at=now()-interval '1 second' WHERE id=$1::uuid`, restarted.Job.ID)
+	if _, err := e.jobs.RequeueExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	currentToken := e.lease(t, restarted.Job.ID)
+	r := e.renderSeparatedPackage(t, restarted.Job.ID, nil)
+	if status, problem := e.workerComplete(t, h, restarted.Job.ID, expiredToken, r.output); status != http.StatusConflict || problem != "lease_lost" {
+		t.Fatalf("expired separated completion %d %s", status, problem)
+	}
+	if e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "0" {
+		t.Fatal("stale separated workers published a package")
+	}
+	assertNoFinalPackageObjects(t, e, p.ID, restarted.Job.ID)
+	if status, problem := e.workerComplete(t, h, restarted.Job.ID, currentToken, r.output); status != http.StatusOK {
+		t.Fatalf("current separated completion %d %s", status, problem)
+	}
+	if e.scalar(t, `SELECT accompaniment_mode FROM packages WHERE id=$1::uuid`, restarted.Job.ID) != AccompanimentDemucsNoVocals {
+		t.Fatal("current separated completion did not publish v2")
+	}
+}
+
+func TestPublicationAcceptanceSeparatedFinalizeFailureCreatesNoV2Assets(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+	_, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderSeparatedPackage(t, res.Job.ID, nil)
+	staging := jobs.StagingPrefix(p.ID, res.Job.ID)
+	e.verifier.beforeCopy = func(path string) {
+		if path == "audio/accompaniment.flac" {
+			e.putObject(t, staging+path, "audio/flac", []byte("changed before first final copy"))
+		}
+	}
+	err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+	e.verifier.beforeCopy = nil
+	if err == nil {
+		t.Fatal("separated finalization unexpectedly succeeded")
+	}
+	if e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "0" ||
+		e.scalar(t, `SELECT count(*)::text FROM assets WHERE production_id=$1::uuid AND storage_key LIKE 'packages/%'`, p.ID) != "0" {
+		t.Fatal("failed separated finalization recorded package assets")
+	}
+	assertNoFinalPackageObjects(t, e, p.ID, res.Job.ID)
+
+	r = e.renderSeparatedPackage(t, res.Job.ID, nil)
+	if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+		t.Fatalf("retry after separated finalization failure: %v", err)
 	}
 }

@@ -28,7 +28,7 @@ import (
 )
 
 // Names are the contracts this package validates.
-var Names = []string{"score", "lyrics", "visualizer", "manifest"}
+var Names = []string{"score", "lyrics", "visualizer", "manifest", "manifest_v2"}
 
 // FieldError is one violation. Document names the contract (score, lyrics or
 // visualizer); Path is the canonical field path inside that document.

@@ -443,6 +443,55 @@ func (e *env) renderPackage(t *testing.T, jobID string, mutate func(r *rendered)
 	return r
 }
 
+// renderSeparatedPackage stages a format-v2 package from the exact immutable
+// separated job input. Public stem descriptors contain only hashes and sizes.
+func (e *env) renderSeparatedPackage(t *testing.T, jobID string, mutate func(r *rendered)) rendered {
+	t.Helper()
+	in := e.jobInput(t, jobID)
+	prodID := e.scalar(t, `SELECT production_id::text FROM jobs WHERE id = $1::uuid`, jobID)
+	r := rendered{files: map[string][]byte{}}
+	paths := make([]string, 0, len(packageMIMEs))
+	for p := range packageMIMEs {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	for _, p := range paths {
+		r.files[p] = []byte("media " + p + " of " + jobID)
+	}
+	production := in["production"].(map[string]any)
+	inputStems := in["stems"].(map[string]any)
+	publicStems := map[string]any{}
+	for _, name := range []string{"drums", "bass", "other"} {
+		stem := inputStems[name].(map[string]any)
+		publicStems[name] = map[string]any{"sha256": stem["sha256"], "size_bytes": stem["size_bytes"]}
+	}
+	mixVersion := in["mix_version"]
+	r.manifest = map[string]any{"format_version": 2, "package_id": jobID, "revision_id": in["revision_id"],
+		"title": production["title"], "artist": production["artist"], "language": production["language"],
+		"duration_ms": production["duration_ms"],
+		"accompaniment": map[string]any{"mode": in["accompaniment_mode"], "demucs_model": in["demucs_model"],
+			"mix_version": mixVersion, "stems": publicStems},
+		"renderer_versions": map[string]any{"ffmpeg": "6.1", "worker": "test-worker", "worker_format": "2", "mix": mixVersion}}
+	files := []any{}
+	for _, p := range paths {
+		files = append(files, map[string]any{"path": p, "mime": packageMIMEs[p], "size_bytes": len(r.files[p]), "sha256": sha(r.files[p])})
+	}
+	r.manifest["files"] = files
+	if mutate != nil {
+		mutate(&r)
+	}
+	prefix := jobs.StagingPrefix(prodID, jobID)
+	for _, p := range paths {
+		e.putObject(t, prefix+p, packageMIMEs[p], r.files[p])
+	}
+	mb, _ := json.Marshal(r.manifest)
+	e.putObject(t, prefix+"manifest.json", "application/json", mb)
+	r.output, _ = json.Marshal(map[string]any{"package_id": jobID, "revision_id": in["revision_id"], "render_config_hash": in["render_config_hash"],
+		"duration_ms": production["duration_ms"], "manifest": map[string]any{"kind": "package_manifest", "storage_key": prefix + "manifest.json",
+			"mime": "application/json", "size_bytes": len(mb), "sha256": sha(mb)}, "renderer_versions": r.manifest["renderer_versions"]})
+	return r
+}
+
 func (e *env) requestRender(t *testing.T, u auth.User, revision string, body map[string]any) (*httptest.ResponseRecorder, RenderResult) {
 	t.Helper()
 	rec := e.do(t, &u, "POST", "/v1/revisions/"+revision+"/render", body)
@@ -1349,7 +1398,8 @@ func TestPublishVerifiedPackageAndServeIt(t *testing.T) {
 	rec := e.do(t, &owner, "GET", "/v1/productions/"+p.ID+"/packages", nil)
 	items := decodeBody[map[string][]Package](t, rec)["items"]
 	if rec.Code != 200 || len(items) != 1 || items[0].ID != res.Job.ID || items[0].Version != 1 || items[0].RevisionID != p.Revision ||
-		items[0].SoundFontID != sf.ID || items[0].DurationMS != 5000 || items[0].RenderConfigHash != res.Job.InputHash {
+		items[0].AccompanimentMode != AccompanimentSynth || items[0].SoundFontID == nil || *items[0].SoundFontID != sf.ID ||
+		items[0].DurationMS != 5000 || items[0].RenderConfigHash != res.Job.InputHash {
 		t.Fatalf("list %d %s", rec.Code, rec.Body)
 	}
 	rec = e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID, nil)
@@ -1428,6 +1478,270 @@ func TestPublishVerifiedPackageAndServeIt(t *testing.T) {
 	}
 	if _, err := e.pool.Exec(ctx, `UPDATE assets SET sha256 = $2 WHERE storage_key = $1`, jobs.PackagePrefix(p.ID, res.Job.ID)+"cover.jpg", strings.Repeat("0", 64)); err == nil {
 		t.Fatal("package asset updated")
+	}
+}
+
+func TestPublishSeparatedPackageV2AndServeIt(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	stemSHA := strings.Repeat("c", 64)
+	e.validSeparation(t, p, stemSHA, time.Now())
+	rec, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusAccepted || res.Job == nil {
+		t.Fatalf("render %d %s", rec.Code, rec.Body)
+	}
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderSeparatedPackage(t, res.Job.ID, nil)
+	if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.scalar(t, `SELECT accompaniment_mode FROM packages WHERE id=$1::uuid`, res.Job.ID); got != AccompanimentDemucsNoVocals {
+		t.Fatalf("database accompaniment mode %q", got)
+	}
+	if got := e.scalar(t, `SELECT soundfont_id::text FROM packages WHERE id=$1::uuid`, res.Job.ID); got != "" {
+		t.Fatalf("separated package SoundFont %q", got)
+	}
+	if n := e.scalar(t, `SELECT count(*)::text FROM assets WHERE storage_key LIKE $1`, jobs.PackagePrefix(p.ID, res.Job.ID)+"%"); n != "10" {
+		t.Fatalf("package assets %s", n)
+	}
+
+	rec = e.do(t, &owner, "GET", "/v1/productions/"+p.ID+"/packages", nil)
+	list := decodeBody[map[string][]map[string]any](t, rec)
+	if rec.Code != http.StatusOK || len(list["items"]) != 1 {
+		t.Fatalf("list %d %s", rec.Code, rec.Body)
+	}
+	item := list["items"][0]
+	if item["id"] != res.Job.ID || item["accompaniment_mode"] != AccompanimentDemucsNoVocals {
+		t.Fatalf("list item %#v", item)
+	}
+	if _, present := item["soundfont_id"]; present {
+		t.Fatalf("separated list leaked soundfont_id: %s", rec.Body)
+	}
+	rec = e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID, nil)
+	detail := decodeBody[map[string]any](t, rec)
+	if rec.Code != http.StatusOK || detail["accompaniment_mode"] != AccompanimentDemucsNoVocals {
+		t.Fatalf("detail %d %s", rec.Code, rec.Body)
+	}
+	if _, present := detail["soundfont_id"]; present {
+		t.Fatalf("separated detail leaked soundfont_id: %s", rec.Body)
+	}
+	manifest := detail["manifest"].(map[string]any)
+	accompaniment := manifest["accompaniment"].(map[string]any)
+	stems := accompaniment["stems"].(map[string]any)
+	if manifest["format_version"].(float64) != 2 || accompaniment["mode"] != AccompanimentDemucsNoVocals || len(stems) != 3 {
+		t.Fatalf("manifest %#v", manifest)
+	}
+	for _, name := range []string{"drums", "bass", "other"} {
+		stem := stems[name].(map[string]any)
+		if len(stem) != 2 || stem["sha256"] != stemSHA || stem["size_bytes"].(float64) != 1 {
+			t.Fatalf("public stem %s: %#v", name, stem)
+		}
+	}
+
+	rec = e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID+"/files/lyrics/cues.vtt", nil)
+	if rec.Code != http.StatusFound {
+		t.Fatalf("file %d %s", rec.Code, rec.Body)
+	}
+	if c, b := httpGet(t, rec.Header().Get("Location")); c != http.StatusOK || !bytes.Equal(b, r.files["lyrics/cues.vtt"]) {
+		t.Fatalf("signed file GET %d", c)
+	}
+	rec = e.do(t, &owner, "GET", "/v1/packages/"+res.Job.ID+"/download", nil)
+	zr, err := zip.NewReader(bytes.NewReader(rec.Body.Bytes()), int64(rec.Body.Len()))
+	if rec.Code != http.StatusOK || err != nil || len(zr.File) != 10 || zr.File[0].Name != ManifestName {
+		t.Fatalf("separated ZIP %d %v", rec.Code, err)
+	}
+	for _, f := range zr.File {
+		rc, _ := f.Open()
+		body, _ := io.ReadAll(rc)
+		rc.Close()
+		want, ok := r.files[f.Name]
+		if f.Name == ManifestName {
+			want, err = json.Marshal(r.manifest)
+			ok = err == nil
+		}
+		if !ok || !bytes.Equal(body, want) {
+			t.Errorf("ZIP entry %s differs", f.Name)
+		}
+	}
+
+	rec, again := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusOK || again.Package == nil || again.Package.ID != res.Job.ID || again.Job != nil {
+		t.Fatalf("exact separated configuration did not reuse package: %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestDifferentAccompanimentConfigurationsPublishDistinctImmutableVersions(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+
+	publish := func(body map[string]any, separated bool) (RenderResult, rendered) {
+		t.Helper()
+		rec, res := e.requestRender(t, owner, p.Revision, body)
+		if rec.Code != http.StatusAccepted || res.Job == nil {
+			t.Fatalf("render %d %s", rec.Code, rec.Body)
+		}
+		tok := e.lease(t, res.Job.ID)
+		var r rendered
+		if separated {
+			r = e.renderSeparatedPackage(t, res.Job.ID, nil)
+		} else {
+			r = e.renderPackage(t, res.Job.ID, nil)
+		}
+		if err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output}); err != nil {
+			t.Fatal(err)
+		}
+		return res, r
+	}
+
+	first, _ := publish(separatedRenderBody(), true)
+	firstBytes := e.finalBytes(t, p.ID, first.Job.ID)
+	sf := e.soundfont(t, admin, sf2("immutable-mode-"+randHex(8)))
+	synth, _ := publish(renderBody(sf), false)
+	synthBytes := e.finalBytes(t, p.ID, synth.Job.ID)
+	if synth.Job.InputHash == first.Job.InputHash || e.scalar(t, `SELECT version::text FROM packages WHERE id=$1::uuid`, synth.Job.ID) != "2" ||
+		e.scalar(t, `SELECT accompaniment_mode FROM packages WHERE id=$1::uuid`, synth.Job.ID) != AccompanimentSynth ||
+		e.scalar(t, `SELECT soundfont_id::text FROM packages WHERE id=$1::uuid`, synth.Job.ID) != sf.ID {
+		t.Fatal("synth mode did not create a distinct v1 package")
+	}
+	var synthManifest map[string]any
+	if err := json.Unmarshal([]byte(e.scalar(t, `SELECT manifest::text FROM packages WHERE id=$1::uuid`, synth.Job.ID)), &synthManifest); err != nil ||
+		synthManifest["format_version"].(float64) != 1 {
+		t.Fatalf("synth manifest changed: %#v (%v)", synthManifest, err)
+	}
+
+	e.validSeparation(t, p, strings.Repeat("d", 64), time.Now().Add(time.Minute))
+	changed, _ := publish(separatedRenderBody(), true)
+	if changed.Job.InputHash == first.Job.InputHash || changed.Job.InputHash == synth.Job.InputHash ||
+		e.scalar(t, `SELECT version::text FROM packages WHERE id=$1::uuid`, changed.Job.ID) != "3" {
+		t.Fatal("changed stem snapshot did not create a distinct package version")
+	}
+	for packageID, before := range map[string]map[string]string{first.Job.ID: firstBytes, synth.Job.ID: synthBytes} {
+		after := e.finalBytes(t, p.ID, packageID)
+		for path, hash := range before {
+			if after[path] != hash {
+				t.Fatalf("old package %s file %s changed", packageID, path)
+			}
+		}
+	}
+}
+
+func TestSeparatedPublicationVerificationFailuresCreateNoPackageOrFinalAssets(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+	rec, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusAccepted || res.Job == nil {
+		t.Fatalf("render %d %s", rec.Code, rec.Body)
+	}
+	tok := e.lease(t, res.Job.ID)
+	accompaniment := func(r *rendered) map[string]any {
+		return r.manifest["accompaniment"].(map[string]any)
+	}
+	stem := func(r *rendered, name string) map[string]any {
+		return accompaniment(r)["stems"].(map[string]any)[name].(map[string]any)
+	}
+	versions := func(r *rendered) map[string]any { return r.manifest["renderer_versions"].(map[string]any) }
+	file := func(r *rendered) map[string]any { return r.manifest["files"].([]any)[0].(map[string]any) }
+	cases := map[string]func(r *rendered){
+		"missing accompaniment": func(r *rendered) { delete(r.manifest, "accompaniment") },
+		"soundfont": func(r *rendered) {
+			r.manifest["soundfont"] = map[string]any{"id": "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f", "version": "1", "sha256": strings.Repeat("ab", 32)}
+		},
+		"storage key": func(r *rendered) { stem(r, "drums")["storage_key"] = "internal/drums.wav" },
+		"kind":        func(r *rendered) { stem(r, "drums")["kind"] = "stem_drums" },
+		"mime":        func(r *rendered) { stem(r, "drums")["mime"] = "audio/wav" },
+		"vocals": func(r *rendered) {
+			accompaniment(r)["stems"].(map[string]any)["vocals"] = map[string]any{"sha256": strings.Repeat("ab", 32), "size_bytes": 1}
+		},
+		"extra stem": func(r *rendered) {
+			accompaniment(r)["stems"].(map[string]any)["guitar"] = map[string]any{"sha256": strings.Repeat("ab", 32), "size_bytes": 1}
+		},
+		"extra field":            func(r *rendered) { r.manifest["extra"] = true },
+		"wrong model":            func(r *rendered) { accompaniment(r)["demucs_model"] = "other-model" },
+		"wrong mix":              func(r *rendered) { accompaniment(r)["mix_version"] = "other-mix" },
+		"wrong renderer mix":     func(r *rendered) { versions(r)["mix"] = "other-mix" },
+		"worker format mismatch": func(r *rendered) { versions(r)["worker_format"] = "1" },
+		"wrong stem hash":        func(r *rendered) { stem(r, "bass")["sha256"] = strings.Repeat("d", 64) },
+		"wrong stem size":        func(r *rendered) { stem(r, "other")["size_bytes"] = 2 },
+		"missing ffmpeg":         func(r *rendered) { delete(versions(r), "ffmpeg") },
+		"missing worker format":  func(r *rendered) { delete(versions(r), "worker_format") },
+		"missing renderer mix":   func(r *rendered) { delete(versions(r), "mix") },
+		"wrong file count":       func(r *rendered) { r.manifest["files"] = r.manifest["files"].([]any)[:8] },
+		"wrong file MIME":        func(r *rendered) { file(r)["mime"] = "image/png" },
+		"wrong file hash":        func(r *rendered) { file(r)["sha256"] = strings.Repeat("e", 64) },
+		"wrong file size":        func(r *rendered) { file(r)["size_bytes"] = file(r)["size_bytes"].(int) + 1 },
+		"tampered file":          func(r *rendered) { r.files["cover.jpg"] = []byte("tampered") },
+		"v1 manifest":            func(r *rendered) { r.manifest["format_version"] = 1 },
+		"unknown manifest":       func(r *rendered) { r.manifest["format_version"] = 99 },
+	}
+	for name, mutate := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := e.renderSeparatedPackage(t, res.Job.ID, mutate)
+			err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+			var je *jobs.Error
+			if !asJobsError(err, &je) || je.Code != "invalid_output" {
+				t.Fatalf("want invalid_output, got %v", err)
+			}
+			if e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "0" ||
+				e.scalar(t, `SELECT count(*)::text FROM assets WHERE production_id=$1::uuid AND storage_key LIKE 'packages/%'`, p.ID) != "0" {
+				t.Fatal("invalid separated output changed publication state")
+			}
+			final := jobs.PackagePrefix(p.ID, res.Job.ID)
+			for _, path := range append([]string{ManifestName}, func() []string {
+				paths := make([]string, 0, len(PackageFiles))
+				for _, f := range PackageFiles {
+					paths = append(paths, f.Path)
+				}
+				return paths
+			}()...) {
+				if _, err := e.store.Head(ctx, final+path); err != storage.ErrNotFound {
+					t.Fatalf("final asset %s exists after rejected output: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestV2ManifestOnSynthInputCreatesNoPackageOrFinalAssets(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("v2-synth-"+randHex(8)))
+	p := e.production(t, owner, 3)
+	_, res := e.requestRender(t, owner, p.Revision, renderBody(sf))
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderPackage(t, res.Job.ID, func(r *rendered) {
+		delete(r.manifest, "soundfont")
+		r.manifest["format_version"] = 2
+		stems := map[string]any{}
+		for _, name := range []string{"drums", "bass", "other"} {
+			stems[name] = map[string]any{"sha256": strings.Repeat("ab", 32), "size_bytes": 1}
+		}
+		r.manifest["accompaniment"] = map[string]any{"mode": AccompanimentDemucsNoVocals, "demucs_model": "htdemucs",
+			"mix_version": DemucsNoVocalsMixVersion, "stems": stems}
+		r.manifest["renderer_versions"] = map[string]any{"ffmpeg": "6", "worker_format": "2", "mix": DemucsNoVocalsMixVersion}
+	})
+	err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+	var je *jobs.Error
+	if !asJobsError(err, &je) || je.Code != "invalid_output" {
+		t.Fatalf("want invalid_output, got %v", err)
+	}
+	if e.scalar(t, `SELECT count(*)::text FROM packages WHERE production_id=$1::uuid`, p.ID) != "0" ||
+		e.scalar(t, `SELECT count(*)::text FROM assets WHERE production_id=$1::uuid AND storage_key LIKE 'packages/%'`, p.ID) != "0" {
+		t.Fatal("v2 output on synth input changed publication state")
+	}
+	if _, err := e.store.Head(ctx, jobs.PackagePrefix(p.ID, res.Job.ID)+ManifestName); err != storage.ErrNotFound {
+		t.Fatalf("v2-on-synth final manifest exists: %v", err)
 	}
 }
 

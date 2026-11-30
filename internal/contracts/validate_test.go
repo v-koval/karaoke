@@ -30,7 +30,7 @@ func TestEmbeddedSchemasExistAndCompile(t *testing.T) {
 			t.Fatalf("embedded schema %s: %v", name, err)
 		}
 	}
-	if len(Names) != 4 {
+	if len(Names) != 5 {
 		t.Fatalf("names %v", Names)
 	}
 	validator(t)
