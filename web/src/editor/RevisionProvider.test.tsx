@@ -5,7 +5,7 @@ import { AuthProvider, useAuth } from '../auth/AuthProvider'
 import { settle } from '../test/settle'
 import { callsTo, json, stubFetch, type RouteReply } from '../test/fetchRoutes'
 import { RevisionProvider, useRevision } from './RevisionProvider'
-import { BASS, makeRevision, N1, PRODUCTION, REV1, REV2, REV3 } from './testFixtures'
+import { BASS, DRUMS, makeRevision, N1, N2, PRODUCTION, REV1, REV2, REV3 } from './testFixtures'
 
 const LIST = `GET /v1/productions/${PRODUCTION}/revisions`
 const GET1 = `GET /v1/revisions/${REV1}`
@@ -223,6 +223,61 @@ describe('RevisionProvider autosave', () => {
     expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(0)
     expect(result.current.save.state).toBe('invalid')
     expect(result.current.save.fieldErrors[0].message).toBe('Темп должен быть от 20 до 400 BPM')
+  })
+
+  it('blocks saving an unmute that duplicates an audible MIDI channel', async () => {
+    const loadedRevision = makeRevision()
+    loadedRevision.score!.tracks[1] = { ...loadedRevision.score!.tracks[1], kind: 'pitched', channel: 1, muted: true }
+    const { result, fetchMock } = await loaded(baseRoutes({
+      [GET1]: { status: 200, body: loadedRevision },
+      [POST1]: () => created(),
+    }))
+    act(() => result.current.dispatch({ type: 'track/updated', trackId: DRUMS, changes: { muted: false } }))
+    await settle(500)
+
+    expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(0)
+    expect(result.current.save.state).toBe('invalid')
+    expect(result.current.save.fieldErrors).toContainEqual({
+      document: 'score', path: '$.tracks[1].channel',
+      message: 'Несколько включённых дорожек не могут использовать один MIDI-канал',
+    })
+  })
+
+  it('blocks saving a same-pitch overlap created by quantization', async () => {
+    const { result, fetchMock } = await loaded(baseRoutes({ [POST1]: () => created() }))
+    act(() => result.current.dispatch({ type: 'note/resized', trackId: BASS, noteId: N1, durationMs: 1 }))
+    act(() => result.current.dispatch({ type: 'note/moved', trackId: BASS, noteId: N2, pitch: 48, startMs: 100 }))
+    act(() => result.current.dispatch({ type: 'notes/quantized', notes: [{ trackId: BASS, noteId: N2 }] }))
+    await settle(500)
+
+    expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(0)
+    expect(result.current.save.state).toBe('invalid')
+    expect(result.current.save.fieldErrors).toContainEqual({
+      document: 'score', path: '$.tracks[0].notes[1].start_ms',
+      message: 'Ноты одной высоты не должны пересекаться после преобразования в MIDI-тики',
+    })
+  })
+
+  it('blocks saving a same-pitch collision created by PPQ480 rounding', async () => {
+    const loadedRevision = makeRevision()
+    loadedRevision.score!.tempos = [{ time_ms: 0, bpm: 20.7 }]
+    loadedRevision.score!.tracks = [{
+      ...loadedRevision.score!.tracks[0],
+      notes: [
+        { ...loadedRevision.score!.tracks[0].notes[0], start_ms: 624, duration_ms: 1 },
+        { ...loadedRevision.score!.tracks[0].notes[1], pitch: 48, start_ms: 625, duration_ms: 1 },
+      ],
+    }]
+    const { result, fetchMock } = await loaded(baseRoutes({
+      [GET1]: { status: 200, body: loadedRevision },
+      [POST1]: () => created(),
+    }))
+    act(() => result.current.dispatch(velocity(10)))
+    await settle(500)
+
+    expect(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/children`)).toHaveLength(0)
+    expect(result.current.save.state).toBe('invalid')
+    expect(result.current.save.fieldErrors).toContainEqual(expect.objectContaining({ path: '$.tracks[0].notes[1].start_ms' }))
   })
 
   it('expires the session on 401', async () => {

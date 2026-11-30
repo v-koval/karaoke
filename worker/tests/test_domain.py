@@ -4,6 +4,7 @@ from pathlib import Path
 import pytest
 from jsonschema import Draft202012Validator
 from karaoke_worker.domain import validate_score, validate_lyrics
+from tests.score_fixtures import note, track
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -12,6 +13,25 @@ def test_valid_score_and_lyrics():
     lyrics = json.loads((FIXTURES / "lyrics_valid.json").read_text(encoding="utf-8"))
     validate_score(score)
     validate_lyrics(lyrics)
+
+
+def test_midi_invariants_allow_touching_different_pitch_and_muted_tracks():
+    score = json.loads((FIXTURES / "score_valid.json").read_text(encoding="utf-8"))
+    score["tempos"] = [{"time_ms": 0, "bpm": 20.7}]
+    score["tracks"] = [
+        track("Controls", [
+            note("touch-a", 60, 0, 500),
+            note("touch-b", 60, 500, 500),
+            note("different-pitch", 61, 0, 500),
+        ], channel=0),
+        track("Muted duplicate", [
+            note("muted-a", 62, 624, 1),
+            note("muted-b", 62, 625, 1),
+        ], channel=0, muted=True),
+    ]
+
+    validate_score(score)
+
 
 def test_rejects_word_outside_its_line():
     lyrics = json.loads((FIXTURES / "lyrics_valid.json").read_text(encoding="utf-8"))
@@ -337,7 +357,7 @@ def test_schema_errors_sort_array_indexes_numerically():
 
 def test_cross_language_fixture_size():
     # Keep in step with internal/contracts/validate_test.go.
-    assert len(CROSS["cases"]) == 30
+    assert len(CROSS["cases"]) == 33
 
 
 def test_contracts_dir_env_overrides_repository_layout(tmp_path, monkeypatch):

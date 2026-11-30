@@ -119,3 +119,27 @@ def test_words_json_equals_revision_lyrics(tmp_path):
     lyrics = json.loads((package.Path(__file__).parent / "fixtures" / "lyrics_valid.json").read_text(encoding="utf-8"))
     path = package.write_words(lyrics, tmp_path / "words.json")
     assert json.loads(path.read_bytes().decode("utf-8")) == lyrics
+
+
+def test_render_accompaniment_maps_residual_midi_value_error_to_invalid_input(tmp_path, monkeypatch):
+    message = "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+
+    def reject(score):
+        raise ValueError(message)
+
+    monkeypatch.setattr(package, "score_to_midi_bytes", reject)
+    with pytest.raises(StageError) as error:
+        package.render_accompaniment(sample_score(), tmp_path / "font.sf2", tmp_path / "render", duration_ms=4000,
+                                     timeout=1, cancel_event=None)
+
+    assert (error.value.code, error.value.retryable, error.value.message) == ("invalid_input", False, message)
+
+
+def test_render_accompaniment_does_not_wrap_unrelated_programming_errors(tmp_path, monkeypatch):
+    def broken(score):
+        raise TypeError("programming error")
+
+    monkeypatch.setattr(package, "score_to_midi_bytes", broken)
+    with pytest.raises(TypeError, match="programming error"):
+        package.render_accompaniment(sample_score(), tmp_path / "font.sf2", tmp_path / "render", duration_ms=4000,
+                                     timeout=1, cancel_event=None)

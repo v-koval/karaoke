@@ -263,6 +263,9 @@ describe('history', () => {
 })
 
 describe('validateScore', () => {
+  const duplicateChannelMessage = 'Несколько включённых дорожек не могут использовать один MIDI-канал'
+  const overlapMessage = 'Ноты одной высоты не должны пересекаться после преобразования в MIDI-тики'
+
   it('accepts the fixture', () => {
     expect(validateScore(makeScore())).toEqual([])
   })
@@ -279,6 +282,87 @@ describe('validateScore', () => {
       'Канал 10 зарезервирован для ударных',
       'Нота выходит за длительность партитуры',
     ]))
+  })
+
+  it('reports a duplicate channel when a matching track is unmuted', () => {
+    const s = makeScore()
+    s.tracks[1] = { ...s.tracks[1], kind: 'pitched', channel: 1, muted: true }
+    const next = scoreReducer(createHistory(s), { type: 'track/updated', trackId: DRUMS, changes: { muted: false } })
+    expect(validateScore(next.present)).toContainEqual({ document: 'score', path: '$.tracks[1].channel', message: duplicateChannelMessage })
+  })
+
+  it('reports same-pitch notes that collide only after exact PPQ480 conversion', () => {
+    const s = makeScore()
+    s.tempos = [{ time_ms: 0, bpm: 20.7 }]
+    s.tracks = [{ ...s.tracks[0], notes: [
+      { ...s.tracks[0].notes[0], start_ms: 624, duration_ms: 1 },
+      { ...s.tracks[0].notes[1], pitch: 48, start_ms: 625, duration_ms: 1 },
+    ] }]
+    expect(validateScore(s)).toContainEqual({ document: 'score', path: '$.tracks[0].notes[1].start_ms', message: overlapMessage })
+
+    s.tempos = [{ time_ms: 0, bpm: 120 }, { time_ms: 100, bpm: 20.7 }]
+    s.tracks[0].notes[0].start_ms = 124
+    s.tracks[0].notes[1].start_ms = 125
+    expect(validateScore(s)).toContainEqual({ document: 'score', path: '$.tracks[0].notes[1].start_ms', message: overlapMessage })
+  })
+
+  it.each([
+    {
+      name: 'add',
+      edit: () => scoreReducer(initial(), {
+        type: 'note/added' as const, trackId: BASS,
+        note: { id: NEW1, pitch: 48, start_ms: 100, duration_ms: 100, velocity: 90 },
+      }),
+      path: '$.tracks[0].notes[2].start_ms',
+    },
+    {
+      name: 'copy',
+      edit: () => scoreReducer(initial(), {
+        type: 'notes/copied' as const, offsetMs: 0, notes: [{ trackId: BASS, noteId: N1, newId: NEW1 }],
+      }),
+      path: '$.tracks[0].notes[2].start_ms',
+    },
+    {
+      name: 'move',
+      edit: () => scoreReducer(initial(), { type: 'note/moved' as const, trackId: BASS, noteId: N2, pitch: 48, startMs: 400 }),
+      path: '$.tracks[0].notes[1].start_ms',
+    },
+    {
+      name: 'resize',
+      edit: () => {
+        const moved = scoreReducer(initial(), { type: 'note/moved', trackId: BASS, noteId: N2, pitch: 48, startMs: 1000 })
+        return scoreReducer(moved, { type: 'note/resized', trackId: BASS, noteId: N1, durationMs: 1500 })
+      },
+      path: '$.tracks[0].notes[1].start_ms',
+    },
+  ])('reports an overlap created by a $name operation', ({ edit, path }) => {
+    expect(validateScore(edit().present)).toContainEqual({ document: 'score', path, message: overlapMessage })
+  })
+
+  it('reports an overlap created by quantizing a note onto another onset', () => {
+    let next = scoreReducer(initial(), { type: 'note/resized', trackId: BASS, noteId: N1, durationMs: 1 })
+    next = scoreReducer(next, { type: 'note/moved', trackId: BASS, noteId: N2, pitch: 48, startMs: 100 })
+    expect(validateScore(next.present)).toEqual([])
+    next = scoreReducer(next, { type: 'notes/quantized', notes: [{ trackId: BASS, noteId: N2 }] })
+    expect(note(next, N2).start_ms).toBe(0)
+    expect(validateScore(next.present)).toContainEqual({ document: 'score', path: '$.tracks[0].notes[1].start_ms', message: overlapMessage })
+  })
+
+  it('accepts touching notes, different pitches, and muted conflicts', () => {
+    const s = makeScore()
+    s.tempos = [{ time_ms: 0, bpm: 20.7 }]
+    s.tracks = [
+      { ...s.tracks[0], notes: [
+        { ...s.tracks[0].notes[0], start_ms: 0, duration_ms: 500 },
+        { ...s.tracks[0].notes[1], pitch: 48, start_ms: 500, duration_ms: 500 },
+        { id: NEW1, pitch: 49, start_ms: 0, duration_ms: 500, velocity: 90 },
+      ] },
+      { ...s.tracks[1], kind: 'pitched', channel: 1, muted: true, notes: [
+        { ...s.tracks[1].notes[0], pitch: 60, start_ms: 624, duration_ms: 1 },
+        { id: NEW2, pitch: 60, start_ms: 625, duration_ms: 1, velocity: 90 },
+      ] },
+    ]
+    expect(validateScore(s)).toEqual([])
   })
 })
 

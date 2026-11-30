@@ -85,6 +85,21 @@
     {"name": "negative_overflowing_word_confidence", "contract": "lyrics", "set": [["/lines/0/words/0/confidence", -1e100000]],
      "path": "$.lines[0].words[0].confidence"},
     {"name": "overflowing_visualizer_version", "contract": "visualizer", "set": [["/schema_version", 1e100000]],
-     "path": "$.schema_version"}
+     "path": "$.schema_version"},
+    {"name": "duplicate_unmuted_channel", "contract": "score",
+     "set": [["/tracks/1", {"id": "0b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "name": "Vocal reference", "kind": "pitched", "channel": 1,
+              "program": 53, "volume": 100, "pan": 64, "muted": false, "notes": []}]],
+     "path": "$.tracks[1].channel", "message": "Unmuted tracks with duplicate MIDI channels cannot be exported safely"},
+    {"name": "same_pitch_sub_tick_collision", "contract": "score",
+     "set": [["/tempos/0/bpm", 20.7], ["/tracks/0/notes/0/start_ms", 624], ["/tracks/0/notes/0/duration_ms", 1],
+             ["/tracks/0/notes/1", {"id": "1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "pitch": 48, "start_ms": 625,
+              "duration_ms": 1, "velocity": 90}]],
+     "path": "$.tracks[0].notes[1].start_ms", "message": "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"},
+    {"name": "same_pitch_sub_tick_collision_after_tempo_change", "contract": "score",
+     "set": [["/tempos/1", {"time_ms": 100, "bpm": 20.7}], ["/tracks/0/notes/0/start_ms", 124],
+             ["/tracks/0/notes/0/duration_ms", 1],
+             ["/tracks/0/notes/1", {"id": "1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "pitch": 48, "start_ms": 125,
+              "duration_ms": 1, "velocity": 90}]],
+     "path": "$.tracks[0].notes[1].start_ms", "message": "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"}
   ]
 }

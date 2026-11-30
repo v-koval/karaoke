@@ -193,7 +193,7 @@ func applyPointer(t *testing.T, doc any, pointer string, value any, del bool) an
 func TestCrossLanguageFieldPaths(t *testing.T) {
 	v := validator(t)
 	f := loadCross(t)
-	if len(f.Cases) != 30 {
+	if len(f.Cases) != 33 {
 		t.Fatalf("only %d cases", len(f.Cases))
 	}
 	for _, c := range f.Cases {
@@ -231,6 +231,34 @@ func TestBasesOfCrossFixtureAreValid(t *testing.T) {
 		if _, err := v.Validate(name, raw); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
+	}
+}
+
+func TestMidiInvariantsAllowTouchingDifferentPitchAndMutedTracks(t *testing.T) {
+	f := loadCross(t)
+	doc := deepCopy(t, f.Bases["score"])
+	for _, s := range [][2]any{
+		{"/tempos/0/bpm", 20.7},
+		{"/tracks/0/notes/0/duration_ms", 500},
+		{"/tracks/0/notes/1", map[string]any{"id": "1b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "pitch": 48, "start_ms": 500, "duration_ms": 500, "velocity": 90}},
+		{"/tracks/0/notes/2", map[string]any{"id": "2b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "pitch": 49, "start_ms": 0, "duration_ms": 500, "velocity": 90}},
+		{"/tracks/1", map[string]any{
+			"id": "0b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "name": "Muted duplicate", "kind": "pitched", "channel": 1,
+			"program": 53, "volume": 100, "pan": 64, "muted": true,
+			"notes": []any{
+				map[string]any{"id": "3b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "pitch": 60, "start_ms": 624, "duration_ms": 1, "velocity": 90},
+				map[string]any{"id": "4b8f7c3e-2f4a-4d61-9a7e-4c2d8b1f6e93", "pitch": 60, "start_ms": 625, "duration_ms": 1, "velocity": 90},
+			},
+		}},
+	} {
+		doc = applyPointer(t, doc, s[0].(string), s[1], false)
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := validator(t).Validate("score", raw); err != nil {
+		t.Fatal(err)
 	}
 }
 

@@ -13,7 +13,7 @@ from karaoke_worker.api_client import ApiClient, ClientConfig, Job, StorageError
 from karaoke_worker.contracts import validate_contract
 from karaoke_worker.main import JobContext
 from karaoke_worker.pipeline import Settings
-from tests.score_fixtures import sample_score
+from tests.score_fixtures import note, sample_score, track
 from tests.test_fluidsynth import sf2_bytes
 
 PROD = "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f"
@@ -283,6 +283,51 @@ def test_revision_must_be_the_jobs_exact_revision(api, client, settings, media):
     with pytest.raises(StageError) as err:
         run("render_package", package_job(), client, settings)
     assert err.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize("kind", ["render_preview", "render_package"])
+def test_stored_duplicate_unmuted_channels_fail_with_actionable_invalid_input(kind, api, client, settings, media):
+    vocals = api.revision["score"]["tracks"][3]
+    vocals["channel"] = 0
+    vocals["muted"] = False
+    job = preview_job() if kind == "render_preview" else package_job()
+
+    with pytest.raises(StageError) as error:
+        run(kind, job, client, settings)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert "$.tracks[3].channel" in error.value.message
+    assert "Unmuted tracks with duplicate MIDI channels cannot be exported safely" in error.value.message
+    assert api.puts == []
+
+
+@pytest.mark.parametrize("kind", ["render_preview", "render_package"])
+def test_stored_sub_tick_collision_fails_with_actionable_invalid_input(kind, api, client, settings, media):
+    score = api.revision["score"]
+    score["tempos"] = [{"time_ms": 0, "bpm": 20.7}]
+    score["tracks"] = [track("Lead", [note("tick-a", 60, 624, 1), note("tick-b", 60, 625, 1)])]
+    job = preview_job() if kind == "render_preview" else package_job()
+
+    with pytest.raises(StageError) as error:
+        run(kind, job, client, settings)
+
+    assert (error.value.code, error.value.retryable) == ("invalid_input", False)
+    assert "$.tracks[0].notes[1].start_ms" in error.value.message
+    assert "Same-pitch overlapping notes cannot be exported unambiguously to MIDI" in error.value.message
+    assert api.puts == []
+
+
+def test_package_score_midi_value_error_is_structured_invalid_input(api, client, settings, media, monkeypatch):
+    message = "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+
+    def reject(score):
+        raise ValueError(message)
+
+    monkeypatch.setattr("karaoke_worker.render.score_to_midi_bytes", reject)
+    with pytest.raises(StageError) as error:
+        run("render_package", package_job(), client, settings)
+
+    assert (error.value.code, error.value.retryable, error.value.message) == ("invalid_input", False, message)
 
 
 def test_score_duration_must_match_production(api, client, settings, media):

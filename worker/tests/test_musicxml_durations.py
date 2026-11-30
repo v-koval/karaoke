@@ -139,12 +139,20 @@ def _random_case(rng, max_notes, duration_ms):
         tempos.append((t, rng.choice(BPMS)))
     tracks = []
     for t in range(3):
+        count = rng.randint(0, max_notes)
+        if t == 2:
+            choices = [36, 38, 42, 45, 46]
+        else:
+            choices = list(range(21, 109))
+        count = min(count, len(choices))
+        # Shared revision validation permits overlapping different pitches but
+        # rejects ambiguous same-pitch MIDI intervals.
+        pitches = rng.sample(choices, count)
         notes = []
-        for i in range(rng.randint(0, max_notes)):
+        for i in range(count):
             start = rng.randrange(0, duration_ms - 1)
             dur = rng.randint(1, min(duration_ms - start, rng.choice((5, 60, 400, 3000))))
-            pitch = rng.choice((36, 38, 42, 45, 46)) if t == 2 else rng.randint(21, 108)
-            notes.append(note(f"r{t}-{i}-{start}-{dur}", pitch, start, dur, rng.randint(1, 127)))
+            notes.append(note(f"r{t}-{i}-{start}-{dur}", pitches[i], start, dur, rng.randint(1, 127)))
         tracks.append(notes)
     return _score(duration_ms, tempos, tracks)
 

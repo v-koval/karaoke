@@ -418,12 +418,23 @@ func TestInvalidDocumentsAre422WithFieldPaths(t *testing.T) {
 	wordOutside.Lines[0].Words[1].End = 2000
 	nul := baseLyrics()
 	nul.Lines[0].Text = "Hello\x00"
+	duplicateChannel := baseScore()
+	duplicateChannel.Tracks[1].Kind = "pitched"
+	duplicateChannel.Tracks[1].Channel = 1
+	subTickCollision := baseScore()
+	subTickCollision.Tempos = []map[string]any{{"time_ms": 0, "bpm": 20.7}}
+	subTickCollision.Tracks[0].Notes = []note{
+		{noteA1, 48, 624, 1, 90},
+		{noteA2, 48, 625, 1, 90},
+	}
 	cases := []struct {
 		name      string
 		in        ChildInput
 		doc, path string
 	}{
 		{"note outside duration", childInput(1, outside, baseLyrics()), "score", "$.tracks[0].notes[0].start_ms"},
+		{"duplicate unmuted channel", childInput(1, duplicateChannel, baseLyrics()), "score", "$.tracks[1].channel"},
+		{"same-pitch sub-tick collision", childInput(1, subTickCollision, baseLyrics()), "score", "$.tracks[0].notes[1].start_ms"},
 		{"word outside line", childInput(1, baseScore(), wordOutside), "lyrics", "$.lines[0].words[1].end_ms"},
 		{"NUL text", childInput(1, baseScore(), nul), "lyrics", "$.lines[0].text"},
 		{"bad visualizer", func() ChildInput {

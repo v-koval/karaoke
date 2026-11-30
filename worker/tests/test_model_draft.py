@@ -597,7 +597,7 @@ def test_raw_midi_allows_nonoverlapping_attacks_and_zero_velocity_closure(tmp_pa
     assert warnings == []
 
 
-def test_unmuted_vocal_channel_conflict_is_rejected_only_for_edited_export(tmp_path):
+def test_unmuted_vocal_channel_conflict_is_rejected_when_edited(tmp_path):
     raw = raw_model_midi(tmp_path / "three-sources.mid", [
         decoded_note(pitch=40, program=0),
         decoded_note(pitch=43, program=25),
@@ -610,9 +610,9 @@ def test_unmuted_vocal_channel_conflict_is_rejected_only_for_edited_export(tmp_p
     assert score_to_midi_bytes(score)
     edited = copy.deepcopy(score)
     edited["tracks"][-1]["muted"] = False
-    validate_score(edited)
 
     with pytest.raises(ValueError) as error:
-        score_to_midi_bytes(edited)
+        validate_score(edited)
 
-    assert str(error.value) == "Unmuted tracks with duplicate MIDI channels cannot be exported safely"
+    assert error.value.path == "$.tracks[4].channel"
+    assert error.value.message == "Unmuted tracks with duplicate MIDI channels cannot be exported safely"

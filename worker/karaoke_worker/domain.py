@@ -8,6 +8,11 @@ checks in the same order; contracts/testdata/validation_errors.json pins both.
 import math
 
 from karaoke_worker.contracts import ContractError, validate_contract
+from karaoke_worker.score.timing import ms_to_tick, tempos_from_score
+
+MIDI_PPQ = 480
+DUPLICATE_CHANNEL_MESSAGE = "Unmuted tracks with duplicate MIDI channels cannot be exported safely"
+OVERLAPPING_NOTES_MESSAGE = "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def validate_score(score: dict) -> None:
@@ -27,6 +32,8 @@ def validate_score(score: dict) -> None:
             fail(f"$.tempos[{i}].time_ms", "tempo times must be strictly increasing")
     track_ids = set()
     note_ids = set()
+    channels = set()
+    tempo_map = tempos_from_score(score)
     for t, track in enumerate(score["tracks"]):
         at = f"$.tracks[{t}]"
         if track["id"] in track_ids:
@@ -34,6 +41,10 @@ def validate_score(score: dict) -> None:
         track_ids.add(track["id"])
         if (track["kind"] == "drums") != (track["channel"] == 9):
             fail(f"{at}.channel", "drums require channel 9 and pitched tracks reject it")
+        if not track["muted"]:
+            if track["channel"] in channels:
+                fail(f"{at}.channel", DUPLICATE_CHANNEL_MESSAGE)
+            channels.add(track["channel"])
         for n, note in enumerate(track["notes"]):
             nat = f"{at}.notes[{n}]"
             if note["id"] in note_ids:
@@ -42,6 +53,19 @@ def validate_score(score: dict) -> None:
             if note["start_ms"] + note["duration_ms"] > score["duration_ms"]:
                 field = "start_ms" if note["start_ms"] >= score["duration_ms"] else "duration_ms"
                 fail(f"{nat}.{field}", "note outside duration")
+        if track["muted"]:
+            continue
+        pitches = {}
+        for n, note in enumerate(track["notes"]):
+            start = ms_to_tick(note["start_ms"], tempo_map, MIDI_PPQ)
+            end = max(ms_to_tick(note["start_ms"] + note["duration_ms"], tempo_map, MIDI_PPQ), start + 1)
+            pitches.setdefault(note["pitch"], []).append((start, end, n))
+        for intervals in pitches.values():
+            previous_end = -1
+            for start, end, n in sorted(intervals):
+                if start < previous_end:
+                    fail(f"{at}.notes[{n}].start_ms", OVERLAPPING_NOTES_MESSAGE)
+                previous_end = max(previous_end, end)
 
 
 def validate_lyrics(lyrics: dict) -> None:

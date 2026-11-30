@@ -43,6 +43,7 @@ from . import manifest as mf
 from . import package
 from .adapters import ffmpeg, fluidsynth, video
 from .adapters.base import StageError, run_bounded
+from .contracts import ContractError
 from .domain import validate_lyrics, validate_score, validate_visualizer
 from .main import HandlerResult, JobContext
 from .score.midi import score_to_midi_bytes
@@ -127,6 +128,8 @@ class _Render:
             validate_score(rev["score"])
             validate_lyrics(rev["lyrics"])
             validate_visualizer(rev["visualizer"])
+        except ContractError as exc:
+            raise _invalid(str(exc)) from None
         except (KeyError, TypeError, ValueError):
             raise _invalid("the job revision does not satisfy its contracts") from None
         return rev
@@ -289,7 +292,11 @@ def render_package(r: _Render) -> HandlerResult:
     _final_video(r, source, wav, cover, visualizer, duration, root / "video" / "final.mp4")
     r.checkpoint(80)
 
-    (root / "score" / "score.mid").write_bytes(score_to_midi_bytes(score))
+    try:
+        score_midi = score_to_midi_bytes(score)
+    except ValueError as exc:
+        raise _invalid(str(exc)) from None
+    (root / "score" / "score.mid").write_bytes(score_midi)
     (root / "score" / "score.musicxml").write_bytes(score_to_musicxml_bytes(score))
     package.write_vtt(lyrics, root / "lyrics" / "cues.vtt")
     package.write_words(lyrics, root / "lyrics" / "words.json")

@@ -119,7 +119,11 @@ def render_accompaniment(score: Mapping[str, Any], soundfont: Path, workdir: Pat
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     midi = workdir / "render.mid"
-    midi.write_bytes(score_to_midi_bytes(score))
+    try:
+        midi_bytes = score_to_midi_bytes(score)
+    except ValueError as exc:
+        raise _invalid(str(exc)) from None
+    midi.write_bytes(midi_bytes)
     rendered = fluidsynth.render(midi, soundfont, workdir / "rendered.wav", timeout=timeout, cancel_event=cancel_event)
     frames = frames_for(duration_ms)
     out = workdir / "accompaniment.wav"

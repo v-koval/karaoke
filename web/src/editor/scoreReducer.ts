@@ -323,6 +323,93 @@ export interface LocalFieldError {
   message: string
 }
 
+interface Rational {
+  numerator: bigint
+  denominator: bigint
+}
+
+interface MidiTempo {
+  timeMs: number
+  rate: Rational
+  startTick: bigint
+}
+
+interface MidiInterval {
+  start: bigint
+  end: bigint
+  index: number
+}
+
+const MIDI_PPQ = 480n
+
+/** The exact rational value of a JavaScript binary64 number. */
+function binaryFloat(value: number): Rational {
+  const bits = new DataView(new ArrayBuffer(8))
+  bits.setFloat64(0, value)
+  const raw = bits.getBigUint64(0)
+  const exponent = Number((raw >> 52n) & 0x7ffn)
+  const fraction = raw & 0xfffffffffffffn
+  const negative = (raw >> 63n) !== 0n
+  const mantissa = exponent === 0 ? fraction : (1n << 52n) | fraction
+  const shift = (exponent === 0 ? -1074 : exponent - 1075)
+  let numerator = mantissa
+  let denominator = 1n
+  if (shift >= 0) numerator <<= BigInt(shift)
+  else denominator <<= BigInt(-shift)
+  return { numerator: negative ? -numerator : numerator, denominator }
+}
+
+function scale(value: Rational, numerator: bigint, denominator: bigint): Rational {
+  return { numerator: value.numerator * numerator, denominator: value.denominator * denominator }
+}
+
+function multiply(a: Rational, b: Rational): Rational {
+  return { numerator: a.numerator * b.numerator, denominator: a.denominator * b.denominator }
+}
+
+function add(a: Rational, b: Rational): Rational {
+  return {
+    numerator: a.numerator * b.denominator + b.numerator * a.denominator,
+    denominator: a.denominator * b.denominator,
+  }
+}
+
+function roundMidiTick(value: Rational): bigint {
+  let quotient = value.numerator / value.denominator
+  const remainder = value.numerator % value.denominator
+  if (remainder * 2n >= value.denominator) quotient++
+  return quotient
+}
+
+function midiTempos(tempos: Tempo[]): MidiTempo[] {
+  const out: MidiTempo[] = []
+  for (const [index, tempo] of tempos.entries()) {
+    const rate = scale(binaryFloat(tempo.bpm), MIDI_PPQ, 60000n)
+    let startTick = 0n
+    if (index > 0) {
+      const previous = out[index - 1]
+      const elapsed = { numerator: BigInt(tempo.time_ms - previous.timeMs), denominator: 1n }
+      startTick = roundMidiTick(add({ numerator: previous.startTick, denominator: 1n }, multiply(previous.rate, elapsed)))
+    }
+    out.push({ timeMs: tempo.time_ms, rate, startTick })
+  }
+  return out
+}
+
+function msToMidiTick(ms: number, tempos: MidiTempo[]): bigint {
+  let index = 0
+  for (let i = 1; i < tempos.length && tempos[i].timeMs <= ms; i++) index = i
+  const tempo = tempos[index]
+  const elapsed = { numerator: BigInt(ms - tempo.timeMs), denominator: 1n }
+  return roundMidiTick(add({ numerator: tempo.startTick, denominator: 1n }, multiply(tempo.rate, elapsed)))
+}
+
+function noteMidiInterval(note: Note, index: number, tempos: MidiTempo[]): MidiInterval {
+  const start = msToMidiTick(note.start_ms, tempos)
+  const convertedEnd = msToMidiTick(note.start_ms + note.duration_ms, tempos)
+  return { start, end: convertedEnd > start ? convertedEnd : start + 1n, index }
+}
+
 /**
  * Checks the rules a save would be refused for (schema ranges and the
  * semantic rules of internal/contracts) and reports them in Russian, so an
@@ -339,12 +426,19 @@ export function validateScore(score: Score): LocalFieldError[] {
     if (!(t.bpm >= MIN_BPM && t.bpm <= MAX_BPM)) push(`$.tempos[${i}].bpm`, 'Темп должен быть от 20 до 400 BPM')
   })
   const ids = new Set<string>()
+  const channels = new Set<number>()
+  const convertedTempos = tempoInvalid(score.tempos) ? [] : midiTempos(score.tempos)
   score.tracks.forEach((track, ti) => {
     const at = `$.tracks[${ti}]`
     if (!track.name.trim()) push(`${at}.name`, 'Название дорожки не может быть пустым')
     if (!channelAllowed(track.kind, track.channel)) {
       push(`${at}.channel`, track.kind === 'drums' ? 'Ударные должны быть на канале 10' : 'Канал 10 зарезервирован для ударных')
     }
+    if (!track.muted) {
+      if (channels.has(track.channel)) push(`${at}.channel`, 'Несколько включённых дорожек не могут использовать один MIDI-канал')
+      channels.add(track.channel)
+    }
+    const pitches = new Map<number, MidiInterval[]>()
     track.notes.forEach((n, ni) => {
       const np = `${at}.notes[${ni}]`
       if (ids.has(n.id)) push(`${np}.id`, 'Повторяющийся идентификатор ноты')
@@ -353,7 +447,23 @@ export function validateScore(score: Score): LocalFieldError[] {
       if (n.velocity < 1 || n.velocity > 127) push(`${np}.velocity`, 'Громкость ноты должна быть от 1 до 127')
       if (n.duration_ms < 1) push(`${np}.duration_ms`, 'Длительность ноты должна быть не меньше 1 мс')
       if (n.start_ms < 0 || n.start_ms + n.duration_ms > score.duration_ms) push(`${np}.start_ms`, 'Нота выходит за длительность партитуры')
+      if (!track.muted && convertedTempos.length > 0 && Number.isInteger(n.start_ms) && n.start_ms >= 0 &&
+          Number.isInteger(n.duration_ms) && n.duration_ms >= 1) {
+        const intervals = pitches.get(n.pitch) ?? []
+        intervals.push(noteMidiInterval(n, ni, convertedTempos))
+        pitches.set(n.pitch, intervals)
+      }
     })
+    for (const intervals of pitches.values()) {
+      intervals.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : a.end < b.end ? -1 : a.end > b.end ? 1 : 0)
+      let previousEnd = -1n
+      for (const interval of intervals) {
+        if (interval.start < previousEnd) {
+          push(`${at}.notes[${interval.index}].start_ms`, 'Ноты одной высоты не должны пересекаться после преобразования в MIDI-тики')
+        }
+        if (interval.end > previousEnd) previousEnd = interval.end
+      }
+    }
   })
   return errors
 }

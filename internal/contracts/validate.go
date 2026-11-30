@@ -503,6 +503,84 @@ func num(v any) *big.Rat {
 func obj(v any) map[string]any { m, _ := v.(map[string]any); return m }
 func arr(v any) []any          { a, _ := v.([]any); return a }
 
+const midiPPQ = 480
+
+// MIDI tempo conversion deliberately starts from the float64 BPM, not the
+// decimal JSON literal: Python's timing helpers use Fraction(float(bpm)).
+type midiTempo struct {
+	timeMS    *big.Rat
+	rate      *big.Rat
+	startTick *big.Int
+}
+
+type midiInterval struct {
+	start, end *big.Int
+	index      int
+}
+
+func floatRat(v any) *big.Rat {
+	n, ok := v.(json.Number)
+	if !ok {
+		return new(big.Rat)
+	}
+	f, err := strconv.ParseFloat(n.String(), 64)
+	if err != nil {
+		return new(big.Rat)
+	}
+	return new(big.Rat).SetFloat64(f)
+}
+
+// roundMidiTick is half-up rounding for the non-negative tempo positions.
+func roundMidiTick(v *big.Rat) *big.Int {
+	q, rem := new(big.Int), new(big.Int)
+	q.QuoRem(v.Num(), v.Denom(), rem)
+	if new(big.Int).Lsh(rem, 1).Cmp(v.Denom()) >= 0 {
+		q.Add(q, big.NewInt(1))
+	}
+	return q
+}
+
+func newMidiTempos(values []any) []midiTempo {
+	out := make([]midiTempo, 0, len(values))
+	for i, value := range values {
+		tempo := obj(value)
+		timeMS := num(tempo["time_ms"])
+		rate := new(big.Rat).Mul(floatRat(tempo["bpm"]), big.NewRat(midiPPQ, 60000))
+		startTick := big.NewInt(0)
+		if i > 0 {
+			previous := out[i-1]
+			elapsed := new(big.Rat).Sub(timeMS, previous.timeMS)
+			position := new(big.Rat).Add(new(big.Rat).SetInt(previous.startTick), new(big.Rat).Mul(elapsed, previous.rate))
+			startTick = roundMidiTick(position)
+		}
+		out = append(out, midiTempo{timeMS: timeMS, rate: rate, startTick: startTick})
+	}
+	return out
+}
+
+func msToMidiTick(ms *big.Rat, tempos []midiTempo) *big.Int {
+	index := 0
+	for i := 1; i < len(tempos) && tempos[i].timeMS.Cmp(ms) <= 0; i++ {
+		index = i
+	}
+	tempo := tempos[index]
+	elapsed := new(big.Rat).Sub(ms, tempo.timeMS)
+	position := new(big.Rat).Add(new(big.Rat).SetInt(tempo.startTick), new(big.Rat).Mul(elapsed, tempo.rate))
+	return roundMidiTick(position)
+}
+
+func noteMidiInterval(note map[string]any, index int, tempos []midiTempo) midiInterval {
+	startMS := num(note["start_ms"])
+	endMS := new(big.Rat).Add(startMS, num(note["duration_ms"]))
+	start := msToMidiTick(startMS, tempos)
+	end := msToMidiTick(endMS, tempos)
+	minimumEnd := new(big.Int).Add(start, big.NewInt(1))
+	if end.Cmp(minimumEnd) < 0 {
+		end = minimumEnd
+	}
+	return midiInterval{start: start, end: end, index: index}
+}
+
 // checkScore mirrors karaoke_worker.domain.validate_score. Non-finite BPM
 // cannot occur in JSON, so that Python check has no Go counterpart.
 func checkScore(score map[string]any) (string, string) {
@@ -515,9 +593,11 @@ func checkScore(score map[string]any) (string, string) {
 			return fmt.Sprintf("$.tempos[%d].time_ms", i), "tempo times must be strictly increasing"
 		}
 	}
+	midiTempos := newMidiTempos(tempos)
 	duration := num(score["duration_ms"])
 	trackIDs := map[string]bool{}
 	noteIDs := map[string]bool{}
+	channels := map[string]bool{}
 	for t, tv := range arr(score["tracks"]) {
 		track := obj(tv)
 		at := fmt.Sprintf("$.tracks[%d]", t)
@@ -526,9 +606,20 @@ func checkScore(score map[string]any) (string, string) {
 			return at + ".id", "duplicate track id"
 		}
 		trackIDs[id] = true
-		if (track["kind"] == "drums") != (num(track["channel"]).Cmp(big.NewRat(9, 1)) == 0) {
+		channel := num(track["channel"])
+		if (track["kind"] == "drums") != (channel.Cmp(big.NewRat(9, 1)) == 0) {
 			return at + ".channel", "drums require channel 9 and pitched tracks reject it"
 		}
+		muted, _ := track["muted"].(bool)
+		if !muted {
+			key := channel.RatString()
+			if channels[key] {
+				return at + ".channel", "Unmuted tracks with duplicate MIDI channels cannot be exported safely"
+			}
+			channels[key] = true
+		}
+		pitches := map[string][]midiInterval{}
+		pitchOrder := []string{}
 		for n, nv := range arr(track["notes"]) {
 			note := obj(nv)
 			nat := fmt.Sprintf("%s.notes[%d]", at, n)
@@ -544,6 +635,31 @@ func checkScore(score map[string]any) (string, string) {
 					return nat + ".start_ms", "note outside duration"
 				}
 				return nat + ".duration_ms", "note outside duration"
+			}
+			if !muted {
+				pitch := num(note["pitch"]).RatString()
+				if _, exists := pitches[pitch]; !exists {
+					pitchOrder = append(pitchOrder, pitch)
+				}
+				pitches[pitch] = append(pitches[pitch], noteMidiInterval(note, n, midiTempos))
+			}
+		}
+		for _, pitch := range pitchOrder {
+			intervals := pitches[pitch]
+			sort.SliceStable(intervals, func(i, j int) bool {
+				if c := intervals[i].start.Cmp(intervals[j].start); c != 0 {
+					return c < 0
+				}
+				return intervals[i].end.Cmp(intervals[j].end) < 0
+			})
+			previousEnd := big.NewInt(-1)
+			for _, interval := range intervals {
+				if interval.start.Cmp(previousEnd) < 0 {
+					return fmt.Sprintf("%s.notes[%d].start_ms", at, interval.index), "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+				}
+				if interval.end.Cmp(previousEnd) > 0 {
+					previousEnd = interval.end
+				}
 			}
 		}
 	}

@@ -303,24 +303,24 @@ def test_read_notes_normalizes_overlaps_before_baseline_exports(tmp_path):
     }]
 
 
-def test_sub_tick_same_pitch_onsets_remain_an_explicit_export_error(tmp_path):
+def test_sub_tick_same_pitch_onsets_remain_an_explicit_validation_error():
     from karaoke_worker.score import builder
 
     notes, warnings = basic_pitch.notes_from_midi_notes(
         [N(60, 0.0, 0.01, 80), N(60, 0.001, 0.01, 90)],
         duration_ms=2000, normalize_overlaps=True)
-    score, _ = builder.build_score(
-        seed="ab" * 32, duration_ms=2000, tempo_bpm=60.0,
-        stem_notes={"bass": notes, "other": [], "drums": [], "vocals": []})
 
     # Both onsets survive in canonical milliseconds, but they share tick 0 at
     # 60 BPM/PPQ 480. Shifting or dropping either onset would hide the loss.
-    assert [(item["start_ms"], item["duration_ms"]) for item in score["tracks"][0]["notes"]] == [(0, 1), (1, 9)]
+    assert [(item["start_ms"], item["duration_ms"]) for item in notes] == [(0, 1), (1, 9)]
     assert [warning["code"] for warning in warnings] == ["notes_overlap_clipped"]
     with pytest.raises(ValueError) as error:
-        builder.write_exports(score, tmp_path / "exports")
+        builder.build_score(
+            seed="ab" * 32, duration_ms=2000, tempo_bpm=60.0,
+            stem_notes={"bass": notes, "other": [], "drums": [], "vocals": []})
 
-    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+    assert error.value.path == "$.tracks[0].notes[1].start_ms"
+    assert error.value.message == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def test_unreadable_midi_is_invalid_output(tmp_path):

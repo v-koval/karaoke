@@ -3,6 +3,7 @@ import io
 import mido
 import pytest
 
+from karaoke_worker.contracts import ContractError
 from karaoke_worker.domain import validate_score
 from karaoke_worker.score.midi import midi_bytes_to_score, score_to_midi_bytes
 from tests.score_fixtures import note, sample_score, track
@@ -143,10 +144,11 @@ def test_same_pitch_overlapping_notes_are_rejected_before_midi_export(notes):
     score = sample_score()
     score["tracks"] = [track("Lead", notes)]
 
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(ContractError) as error:
         score_to_midi_bytes(score)
 
-    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+    assert error.value.path == "$.tracks[0].notes[1].start_ms"
+    assert error.value.message == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def test_same_pitch_overlapping_drums_are_rejected_before_midi_export():
@@ -154,10 +156,11 @@ def test_same_pitch_overlapping_drums_are_rejected_before_midi_export():
     score["tracks"] = [track("Drums", [note("a", 36, 0, 1000), note("b", 36, 250, 250)],
                              kind="drums", channel=9)]
 
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(ContractError) as error:
         score_to_midi_bytes(score)
 
-    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+    assert error.value.path == "$.tracks[0].notes[1].start_ms"
+    assert error.value.message == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def test_quantization_created_same_pitch_overlap_is_rejected_before_midi_export():
@@ -165,21 +168,22 @@ def test_quantization_created_same_pitch_overlap_is_rejected_before_midi_export(
     score["tempos"] = [{"time_ms": 0, "bpm": 20.0}]
     score["tracks"] = [track("Lead", [note("a", 60, 0, 1), note("b", 60, 1, 1)])]
 
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(ContractError) as error:
         score_to_midi_bytes(score)
 
-    assert str(error.value) == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
+    assert error.value.path == "$.tracks[0].notes[1].start_ms"
+    assert error.value.message == "Same-pitch overlapping notes cannot be exported unambiguously to MIDI"
 
 
 def test_duplicate_unmuted_drum_channels_are_rejected_before_midi_export():
     score = sample_score()
     score["tracks"].append(track("Second Drums", [], kind="drums", channel=9))
-    validate_score(score)
 
-    with pytest.raises(ValueError) as error:
+    with pytest.raises(ContractError) as error:
         score_to_midi_bytes(score)
 
-    assert str(error.value) == "Unmuted tracks with duplicate MIDI channels cannot be exported safely"
+    assert error.value.path == "$.tracks[4].channel"
+    assert error.value.message == "Unmuted tracks with duplicate MIDI channels cannot be exported safely"
 
 
 @pytest.mark.parametrize("messages", [
