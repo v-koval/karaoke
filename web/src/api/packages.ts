@@ -8,13 +8,12 @@ import type { SignedUrl } from './productions'
 // touches the production's source URL: media and lyrics come from the
 // package's manifest-listed files.
 
-export interface Package {
+interface PackageBase {
   id: string
   production_id: string
   revision_id: string
   version: number
   render_config_hash: string
-  soundfont_id: string
   duration_ms: number
   created_by: string
   created_at: string
@@ -22,7 +21,35 @@ export interface Package {
   manifest?: Manifest
 }
 
-export interface RenderRequest {
+export interface SynthPackage extends PackageBase {
+  accompaniment_mode: 'synth'
+  soundfont_id: string
+}
+
+export interface SeparatedPackage extends PackageBase {
+  accompaniment_mode: 'demucs_no_vocals'
+  soundfont_id?: never
+}
+
+export type Package = SynthPackage | SeparatedPackage
+
+export interface SynthRenderRequest {
+  accompaniment_mode: 'synth'
+  soundfont_id: string
+  reviewed: boolean
+  allow_empty_score: boolean
+}
+
+export interface SeparatedRenderRequest {
+  accompaniment_mode: 'demucs_no_vocals'
+  reviewed: boolean
+  allow_empty_score: false
+}
+
+export type RenderRequest = SynthRenderRequest | SeparatedRenderRequest
+
+// Kept only so the existing synth-only UI compiles until Task 10 migrates it.
+interface LegacySynthRenderRequest {
   soundfont_id: string
   reviewed: boolean
   allow_empty_score: boolean
@@ -61,7 +88,13 @@ export function getPackage(id: string, signal?: AbortSignal): Promise<Package> {
 }
 
 /** Requests the render (and publication) of the production's current revision. */
-export function renderRevision(revisionId: string, req: RenderRequest, signal?: AbortSignal): Promise<RenderResult> {
+export function renderRevision(revisionId: string, req: RenderRequest, signal?: AbortSignal): Promise<RenderResult>
+export function renderRevision(revisionId: string, req: LegacySynthRenderRequest, signal?: AbortSignal): Promise<RenderResult>
+export function renderRevision(
+  revisionId: string,
+  req: RenderRequest | LegacySynthRenderRequest,
+  signal?: AbortSignal,
+): Promise<RenderResult> {
   return apiFetch<RenderResult>(`/v1/revisions/${enc(revisionId)}/render`, {
     method: 'POST',
     body: JSON.stringify(req),

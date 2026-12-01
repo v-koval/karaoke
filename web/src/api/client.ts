@@ -1,5 +1,5 @@
 // Typed same-origin API client. Sessions live in the HttpOnly karaoke_session
-// cookie; nothing is ever stored in localStorage/sessionStorage.
+// cookie; localStorage/sessionStorage never hold authentication data.
 
 export class ApiError extends Error {
   constructor(

@@ -14,7 +14,23 @@ export interface SoundFont {
   created_at: string
 }
 
-export interface PreviewRequest {
+export interface SynthPreviewRequest {
+  start_ms: number
+  end_ms: number
+  accompaniment_mode: 'synth'
+  soundfont_id: string
+}
+
+export interface SeparatedPreviewRequest {
+  start_ms: number
+  end_ms: number
+  accompaniment_mode: 'demucs_no_vocals'
+}
+
+export type PreviewRequest = SynthPreviewRequest | SeparatedPreviewRequest
+
+// Kept only so the existing synth-only UI compiles until Task 9 migrates it.
+interface LegacySynthPreviewRequest {
   start_ms: number
   end_ms: number
   soundfont_id: string
@@ -33,7 +49,13 @@ export async function listSoundFonts(signal?: AbortSignal): Promise<SoundFont[]>
   return res.items
 }
 
-export function requestPreview(revisionId: string, req: PreviewRequest, signal?: AbortSignal): Promise<PreviewResult> {
+export function requestPreview(revisionId: string, req: PreviewRequest, signal?: AbortSignal): Promise<PreviewResult>
+export function requestPreview(revisionId: string, req: LegacySynthPreviewRequest, signal?: AbortSignal): Promise<PreviewResult>
+export function requestPreview(
+  revisionId: string,
+  req: PreviewRequest | LegacySynthPreviewRequest,
+  signal?: AbortSignal,
+): Promise<PreviewResult> {
   return apiFetch<PreviewResult>(`/v1/revisions/${encodeURIComponent(revisionId)}/previews`, {
     method: 'POST',
     body: JSON.stringify(req),
