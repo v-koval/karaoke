@@ -6,7 +6,7 @@ import { ACCOMPANIMENT_STORAGE_KEY, accompanimentLabels } from '../accompaniment
 import { makeRevision, makeScore, PRODUCTION, REV1, REV2 } from '../editor/testFixtures'
 import { stubCanvas } from '../editor/testCanvas'
 import type { Score } from '../editor/types'
-import { callsTo, stubFetch, type RouteReply } from '../test/fetchRoutes'
+import { callsTo, json, stubFetch, type RouteReply } from '../test/fetchRoutes'
 import { settle } from '../test/settle'
 import { audibleNoteCount, PublishDialog, type PublishDialogProps } from './PublishDialog'
 
@@ -296,6 +296,64 @@ describe('PublishDialog rendering', () => {
     const polls = callsTo(fetchMock, 'GET', '/v1/jobs').length
     await settle(5000)
     expect(callsTo(fetchMock, 'GET', '/v1/jobs')).toHaveLength(polls)
+  })
+
+  it('ignores a stale mount job lookup after a separated render is accepted', async () => {
+    const oldJob = 'aaaaaaaa-0000-4000-8000-000000000001'
+    const newJob = 'bbbbbbbb-0000-4000-8000-000000000002'
+    const oldPackage = 'cccccccc-0000-4000-8000-000000000003'
+    const newPackage = 'dddddddd-0000-4000-8000-000000000004'
+    let resolveMount!: (response: Response) => void
+    const mountReply = new Promise<Response>((resolve) => { resolveMount = resolve })
+    await open({
+      [RENDER1]: {
+        status: 202,
+        body: { job: { ...accepted.body.job, id: newJob }, package: null, created: true, render_config_hash: 'new-hash' },
+      },
+      [JOBS]: [
+        () => mountReply,
+        jobs(
+          job('succeeded', 100, { id: oldJob, output: { published_package_id: oldPackage } }),
+          job('succeeded', 100, { id: newJob, output: { published_package_id: newPackage } }),
+        ),
+      ],
+    })
+    chooseSeparated()
+    fireEvent.click(reviewBox())
+    fireEvent.click(publishButton())
+    await settle()
+
+    resolveMount(json(200, { items: [job('leased', 20, { id: oldJob })] }))
+    await settle()
+    await settle(1000)
+
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${newPackage}`)
+  })
+
+  it('ignores a stale mount job lookup after an immediate separated package result', async () => {
+    const oldJob = 'aaaaaaaa-0000-4000-8000-000000000001'
+    const oldPackage = 'cccccccc-0000-4000-8000-000000000003'
+    const newPackage = 'dddddddd-0000-4000-8000-000000000004'
+    let resolveMount!: (response: Response) => void
+    const mountReply = new Promise<Response>((resolve) => { resolveMount = resolve })
+    await open({
+      [RENDER1]: {
+        status: 200,
+        body: { job: null, package: pkg({ id: newPackage, render_config_hash: 'new-hash' }), created: false, render_config_hash: 'new-hash' },
+      },
+      [JOBS]: [() => mountReply, jobs(job('succeeded', 100, { id: oldJob, output: { published_package_id: oldPackage } }))],
+    })
+    chooseSeparated()
+    fireEvent.click(reviewBox())
+    fireEvent.click(publishButton())
+    await settle()
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${newPackage}`)
+
+    resolveMount(json(200, { items: [job('leased', 20, { id: oldJob })] }))
+    await settle()
+    await settle(1000)
+
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${newPackage}`)
   })
 
   it('finds the package in the refreshed list when the job output has no package id', async () => {

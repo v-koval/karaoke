@@ -98,6 +98,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const ctrlRef = useRef<AbortController | null>(null)
   const renderConfigHashRef = useRef<string | null>(null)
+  const submissionStarted = useRef(false)
   const disposed = useRef(false)
   const dialogRef = useRef<HTMLDivElement>(null)
 
@@ -191,6 +192,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   // SoundFonts, an already running render_package job; cleanup on close.
   useEffect(() => {
     disposed.current = false
+    submissionStarted.current = false
     const ctrl = new AbortController()
     listSoundFonts(ctrl.signal).then(setSoundFonts, (err) => {
       if (isAbort(err)) return
@@ -199,8 +201,10 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
     })
     listJobs(productionId, ctrl.signal).then(
       (jobs) => {
+        // A late mount lookup must not replace a job/result selected by submit.
+        if (submissionStarted.current || disposed.current || ctrl.signal.aborted) return
         const active = jobs.filter((j) => j.kind === RENDER_KIND && isActiveJob(j)).at(-1)
-        if (!active || disposed.current) return
+        if (!active) return
         setProgress(active.progress)
         track(active.id, pollMs)
       },
@@ -258,6 +262,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
 
   const submit = async () => {
     if (!canSubmit) return
+    submissionStarted.current = true
     stopPolling()
     renderConfigHashRef.current = null
     setAlert(null)
