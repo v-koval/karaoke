@@ -13,7 +13,9 @@ export const PRODUCTION = '5b7d0a52-0c2e-4c8f-9d3a-1f2e3d4c5b6a'
 export const REV1 = '0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a21'
 export const SOUNDFONT = '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d'
 export const RENDER_JOB = '9f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a'
+export const PREVIEW_JOB = '8e7d6c5b-4a39-4281-706f-5d4c3b2a190e'
 export const PACKAGE = '7c6b5a49-3827-4615-8a4b-3c2d1e0f9a8b'
+export type FakeAccompanimentMode = 'synth' | 'demucs_no_vocals'
 const TRACK = 'd0f43cf6-fb6c-4f17-b5fd-366084c2a502'
 const NOW = '2026-11-26T10:00:00Z'
 const DURATION = 5000
@@ -29,7 +31,7 @@ export function initialScore() {
     tracks: [{
       id: TRACK, name: 'Melody', kind: 'pitched', channel: 0, program: 0, volume: 100, pan: 64, muted: false,
       notes: [
-        { id: '8b2c7048-23ef-45aa-9767-efabf17fbf55', pitch: 60, start_ms: 0, duration_ms: 500, velocity: 90 },
+        { id: '8b2c7048-23ef-45aa-9767-efabf17fbf55', pitch: 62, start_ms: 0, duration_ms: 500, velocity: 90 },
         { id: '1a2b3c4d-5e6f-4a1b-8c2d-3e4f5a6b7c8d', pitch: 64, start_ms: 1000, duration_ms: 500, velocity: 90 },
       ],
     }],
@@ -79,6 +81,8 @@ export class FakeApi {
   fileUrlDelayMs = 0
   readonly unexpected: string[] = []
   readonly renderBodies: unknown[] = []
+  readonly previewBodies: unknown[] = []
+  readonly previewSignedUrls: string[] = []
   readonly children: Array<{ parent: string; body: Record<string, unknown> }> = []
   private revisions: Revision[] = [{
     id: REV1, number: 1, version: 1, parent_id: null, score: initialScore(), lyrics: initialLyrics(),
@@ -87,7 +91,8 @@ export class FakeApi {
   private status = 'needs_editing'
   private job: Record<string, unknown> | null = null
   private polls = 0
-  private published: { revision: Revision } | null = null
+  private published: { revision: Revision; mode: FakeAccompanimentMode } | null = null
+  private pendingMode: FakeAccompanimentMode = 'synth'
 
   async install(page: Page) {
     page.on('request', (req) => this.requests.push(req.url()))
@@ -95,8 +100,8 @@ export class FakeApi {
   }
 
   /** Starts with the initial revision already published (player-only tests). */
-  publishInitial() {
-    this.published = { revision: this.current() }
+  publishInitial(mode: FakeAccompanimentMode = 'synth') {
+    this.published = { revision: this.current(), mode }
     this.status = 'published'
   }
 
@@ -120,27 +125,48 @@ export class FakeApi {
   }
 
   private packageBody(withManifest: boolean) {
-    const rev = this.published!.revision
+    const published = this.published!
+    const rev = published.revision
+    const mode = published.mode
     const pkg: Record<string, unknown> = {
       id: PACKAGE, production_id: PRODUCTION, revision_id: rev.id, version: 1, render_config_hash: 'c'.repeat(64),
-      soundfont_id: SOUNDFONT, duration_ms: DURATION, created_by: 'u1', created_at: NOW,
+      accompaniment_mode: mode, duration_ms: DURATION, created_by: 'u1', created_at: NOW,
+      ...(mode === 'synth' ? { soundfont_id: SOUNDFONT } : {}),
     }
     if (withManifest) {
-      pkg.manifest = {
-        format_version: 1, package_id: PACKAGE, revision_id: rev.id, title: 'Тестовая песня', artist: 'E2E', language: 'ru',
-        duration_ms: DURATION, soundfont: { id: SOUNDFONT, version: '2.0', sha256: 'a'.repeat(64) },
-        renderer_versions: { fluidsynth: '2.3.4', ffmpeg: '6.1', worker_format: '1' },
-        files: ['cover.jpg', 'audio/accompaniment.flac', 'audio/accompaniment.m4a', 'video/final.mp4', 'score/score.mid',
-          'score/score.musicxml', 'lyrics/cues.vtt', 'lyrics/words.json', 'visualizer.json']
-          .map((path) => ({ path, mime: 'application/octet-stream', size_bytes: 1, sha256: 'b'.repeat(64) })),
+      const files = ['cover.jpg', 'audio/accompaniment.flac', 'audio/accompaniment.m4a', 'video/final.mp4', 'score/score.mid',
+        'score/score.musicxml', 'lyrics/cues.vtt', 'lyrics/words.json', 'visualizer.json']
+        .map((path) => ({ path, mime: 'application/octet-stream', size_bytes: 1, sha256: 'b'.repeat(64) }))
+      const common = {
+        package_id: PACKAGE, revision_id: rev.id, title: 'Тестовая песня', artist: 'E2E', language: 'ru',
+        duration_ms: DURATION, files,
       }
+      pkg.manifest = mode === 'synth'
+        ? {
+            ...common, format_version: 1,
+            soundfont: { id: SOUNDFONT, version: '2.0', sha256: 'a'.repeat(64) },
+            renderer_versions: { fluidsynth: '2.3.4', ffmpeg: '6.1', worker_format: '1' },
+          }
+        : {
+            ...common, format_version: 2,
+            accompaniment: {
+              mode: 'demucs_no_vocals', demucs_model: 'htdemucs', mix_version: 'demucs-no-vocals-f32sum-alimiter-1db-v1',
+              stems: {
+                drums: { sha256: 'c'.repeat(64), size_bytes: 1 },
+                bass: { sha256: 'd'.repeat(64), size_bytes: 1 },
+                other: { sha256: 'e'.repeat(64), size_bytes: 1 },
+              },
+            },
+            renderer_versions: { ffmpeg: '6.1', worker_format: '2', mix: 'demucs-no-vocals-f32sum-alimiter-1db-v1' },
+          }
     }
     return pkg
   }
 
-  private renderJob(status: string, progress: number, output: unknown = null) {
+  private renderJob(status: string, progress: number, output: unknown = null, kind: 'render_package' | 'render_preview' = 'render_package') {
     return {
-      id: RENDER_JOB, production_id: PRODUCTION, revision_id: this.current().id, kind: 'render_package', status, progress,
+      id: kind === 'render_package' ? RENDER_JOB : PREVIEW_JOB,
+      production_id: PRODUCTION, revision_id: this.current().id, kind, status, progress,
       attempts: 1, max_attempts: 3, available_at: NOW, lease_owner: null, lease_expires_at: null, heartbeat_at: null,
       warnings: null, error: null, output, created_at: NOW, updated_at: NOW, completed_at: null,
     }
@@ -166,7 +192,7 @@ export class FakeApi {
     if (method === 'GET' && p === '/v1/soundfonts') {
       return json(200, { items: [{ id: SOUNDFONT, name: 'GeneralUser', version: '2.0', license_text: 'test', sha256: 'a'.repeat(64), size_bytes: 10, created_by: 'u1', created_at: NOW }] })
     }
-    const revMatch = /^\/v1\/revisions\/([^/]+)(\/children|\/render)?$/.exec(p)
+    const revMatch = /^\/v1\/revisions\/([^/]+)(\/children|\/render|\/previews)?$/.exec(p)
     if (revMatch) {
       const rev = this.revisions.find((r) => r.id === revMatch[1])
       if (!rev) return notFound()
@@ -182,24 +208,49 @@ export class FakeApi {
         this.revisions.push(child)
         return json(201, { ...this.summary(child), score: child.score, lyrics: child.lyrics, visualizer: child.visualizer })
       }
+      if (method === 'POST' && revMatch[2] === '/previews') {
+        const body = req.postDataJSON() as Record<string, unknown>
+        this.previewBodies.push(body)
+        const mode = body.accompaniment_mode
+        if (mode !== 'synth' && mode !== 'demucs_no_vocals') return json(422, { code: 'invalid_accompaniment_mode', message: 'mode' })
+        if (mode === 'synth' && body.soundfont_id !== SOUNDFONT) return json(422, { code: 'invalid_soundfont', message: 'sf' })
+        if (mode === 'demucs_no_vocals' && Object.hasOwn(body, 'soundfont_id')) return json(422, { code: 'unexpected_soundfont', message: 'sf' })
+        this.polls = 0
+        this.job = this.renderJob('queued', 0, null, 'render_preview')
+        return json(201, { job: { id: PREVIEW_JOB, status: 'queued', kind: 'render_preview' }, created: true })
+      }
       if (method === 'POST' && revMatch[2] === '/render') {
         const body = req.postDataJSON() as Record<string, unknown>
         this.renderBodies.push(body)
         if (body.reviewed !== true) return json(422, { code: 'review_required', message: 'review' })
-        if (body.soundfont_id !== SOUNDFONT) return json(422, { code: 'invalid_soundfont', message: 'sf' })
+        const mode = body.accompaniment_mode
+        if (mode !== 'synth' && mode !== 'demucs_no_vocals') return json(422, { code: 'invalid_accompaniment_mode', message: 'mode' })
+        if (mode === 'synth' && body.soundfont_id !== SOUNDFONT) return json(422, { code: 'invalid_soundfont', message: 'sf' })
+        if (mode === 'demucs_no_vocals' && Object.hasOwn(body, 'soundfont_id')) return json(422, { code: 'unexpected_soundfont', message: 'sf' })
         if (rev !== this.current()) return json(409, { code: 'stale_revision', message: 'stale' })
+        this.pendingMode = mode
         this.status = 'rendering'
         this.polls = 0
         this.job = this.renderJob('queued', 0)
         return json(202, { job: { id: RENDER_JOB, production_id: PRODUCTION, revision_id: rev.id, kind: 'render_package', status: 'queued', input_hash: 'i', created_at: NOW }, package: null, created: true, render_config_hash: 'c'.repeat(64) })
       }
     }
+    if (method === 'GET' && p === `/v1/jobs/${PREVIEW_JOB}/preview-url`) {
+      if (this.job?.kind !== 'render_preview' || this.job.status !== 'succeeded') return json(409, { code: 'preview_not_ready', message: 'wait' })
+      const expires = Date.now() + this.signedTtlMs
+      const url = `${SIGNED_VIDEO_URL}&exp=${expires}&n=0&t=${this.storageToken}`
+      this.previewSignedUrls.push(url)
+      return json(200, { url, expires_at: new Date(expires).toISOString() })
+    }
     if (method === 'GET' && p === '/v1/jobs') {
       if (!this.job) return json(200, { items: [] })
       this.polls++
-      if (this.polls === 1) this.job = this.renderJob('leased', 50)
-      else if (!this.published) {
-        this.published = { revision: this.current() }
+      const kind = this.job.kind === 'render_preview' ? 'render_preview' : 'render_package'
+      if (this.polls === 1) this.job = this.renderJob('leased', 50, null, kind)
+      else if (kind === 'render_preview') {
+        this.job = this.renderJob('succeeded', 100, { preview_ready: true }, kind)
+      } else if (!this.published) {
+        this.published = { revision: this.current(), mode: this.pendingMode }
         this.status = 'published'
         this.job = this.renderJob('succeeded', 100, { published_package_id: PACKAGE })
       }

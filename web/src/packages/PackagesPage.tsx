@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { listPackages, type Package } from '../api/packages'
+import { accompanimentLabels } from '../accompaniment'
 import { listProductions, type Production } from '../api/productions'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import { formatDateTime } from '../productions/labels'
@@ -101,6 +102,10 @@ export function PackagesPage() {
                 <div>
                   <dt>Пакет</dt>
                   <dd>Версия {pkg.version}</dd>
+                </div>
+                <div>
+                  <dt>Фонограмма</dt>
+                  <dd>{accompanimentLabels[pkg.accompaniment_mode]}</dd>
                 </div>
                 <div>
                   <dt>Длительность</dt>

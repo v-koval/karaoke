@@ -20,9 +20,18 @@ const production = (id: string, title: string, status: string, artist = '') => (
   id, title, artist, language: 'ru', status, created_by: 'u1', source_id: null,
   created_at: '2026-11-25T10:00:00Z', updated_at: '2026-11-25T10:00:00Z',
 })
-const pkg = (id: string, productionId: string, version: number, durationMs: number, createdAt: string) => ({
+const pkg = (
+  id: string,
+  productionId: string,
+  version: number,
+  durationMs: number,
+  createdAt: string,
+  accompanimentMode: 'synth' | 'demucs_no_vocals' = 'synth',
+) => ({
   id, production_id: productionId, revision_id: '0e1d2c3b-4a59-4687-9a8b-7c6d5e4f3a21', version, render_config_hash: 'h',
-  soundfont_id: '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d', duration_ms: durationMs, created_by: 'u1', created_at: createdAt,
+  accompaniment_mode: accompanimentMode,
+  ...(accompanimentMode === 'synth' ? { soundfont_id: '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d' } : {}),
+  duration_ms: durationMs, created_by: 'u1', created_at: createdAt,
 })
 
 function openPage(extra: Record<string, RouteReply | RouteReply[]> = {}) {
@@ -43,7 +52,7 @@ function openPage(extra: Record<string, RouteReply | RouteReply[]> = {}) {
     },
     [`GET /v1/productions/${P1}/packages`]: { status: 200, body: { items: [pkg(PKG1, P1, 1, 5000, '2026-11-25T11:00:00Z'), pkg(PKG2, P1, 2, 125000, '2026-11-26T11:00:00Z')] } },
     [`GET /v1/productions/${P2}/packages`]: { status: 200, body: { items: [] } },
-    [`GET /v1/productions/${P3}/packages`]: { status: 200, body: { items: [pkg(PKG3, P3, 1, 60000, '2026-11-20T11:00:00Z')] } },
+    [`GET /v1/productions/${P3}/packages`]: { status: 200, body: { items: [pkg(PKG3, P3, 1, 60000, '2026-11-20T11:00:00Z', 'demucs_no_vocals')] } },
     [`GET /v1/productions/${P4}/packages`]: { status: 200, body: { items: [pkg(PKG4, P4, 3, 61000, '2026-11-19T11:00:00Z')] } },
     [`GET /v1/productions/${P5}/packages`]: { status: 200, body: { items: [] } },
     ...extra,
@@ -95,6 +104,20 @@ describe('PackagesPage', () => {
     expect(items[3]).toHaveTextContent('Версия 3')
     for (const id of [P1, P2, P3, P4, P5]) expect(callsTo(fetchMock, 'GET', `/v1/productions/${id}/packages`)).toHaveLength(1)
     expect(screen.queryByRole('searchbox')).toBeNull()
+  })
+
+  it('labels both API accompaniment modes without inferring them from package versions', async () => {
+    openPage()
+    await settle()
+    const items = screen.getAllByRole('listitem')
+
+    // Version is an immutable per-production sequence, not a manifest/mode discriminator.
+    expect(items[0]).toHaveTextContent('Версия 2')
+    expect(within(items[0]).getByText('Фонограмма')).toBeInTheDocument()
+    expect(within(items[0]).getByText('Синтез', { exact: true })).toBeInTheDocument()
+    expect(items[2]).toHaveTextContent('Версия 1')
+    expect(within(items[2]).getByText('Фонограмма')).toBeInTheDocument()
+    expect(within(items[2]).getByText('Оригинал без вокала', { exact: true })).toBeInTheDocument()
   })
 
   it('is reachable from the shell navigation', async () => {

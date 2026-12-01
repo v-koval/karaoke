@@ -94,3 +94,44 @@ export interface Manifest {
     sha256: string
   }[]
 }
+
+export interface ManifestV2 {
+  format_version: 2
+  package_id: string
+  revision_id: string
+  title: string
+  artist: string
+  language: 'ru' | 'en'
+  duration_ms: number
+  accompaniment: {
+    mode: 'demucs_no_vocals'
+    demucs_model: string
+    mix_version: 'demucs-no-vocals-f32sum-alimiter-1db-v1'
+    stems: {
+      drums: PublicStem
+      bass: PublicStem
+      other: PublicStem
+    }
+  }
+  renderer_versions: {
+    ffmpeg: string
+    worker_format: string
+    mix: string
+    [k: string]: string | undefined
+  }
+  /**
+   * @minItems 9
+   * @maxItems 9
+   */
+  files: File[]
+}
+export interface PublicStem {
+  sha256: string
+  size_bytes: number
+}
+export interface File {
+  path: string
+  mime: string
+  size_bytes: number
+  sha256: string
+}

@@ -3,6 +3,7 @@ import { Link, useParams } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { refreshDelay } from '../api/signedUrl'
 import { getPackage, getPackageFileSignedUrl, getPackageWords, packageDownloadUrl, VIDEO_PATH, type Package } from '../api/packages'
+import { accompanimentLabels } from '../accompaniment'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import type { Line, Lyrics } from '../editor/types'
 import { formatDateTime, LANGUAGE_LABELS } from '../productions/labels'
@@ -560,14 +561,15 @@ export function PackagePlayerPage() {
           <h1>{manifest?.title ?? 'Пакет'}</h1>
           <p className="muted package-meta">
             {manifest?.artist || 'Исполнитель не указан'}
-            {manifest && ` · ${LANGUAGE_LABELS[manifest.language] ?? manifest.language}`} · Версия {state.pkg.version} ·{' '}
-            {formatDuration(state.pkg.duration_ms)} · опубликовано {formatDateTime(state.pkg.created_at)}
+            {manifest && ` · ${LANGUAGE_LABELS[manifest.language] ?? manifest.language}`} · Фонограмма{' '}
+            {accompanimentLabels[state.pkg.accompaniment_mode]} · Версия {state.pkg.version} · {formatDuration(state.pkg.duration_ms)} · опубликовано{' '}
+            {formatDateTime(state.pkg.created_at)}
           </p>
           <KaraokePlayer packageId={state.pkg.id} />
           <details className="card package-details">
             <summary>Сведения о пакете</summary>
             <ul>
-              {manifest && <li>SoundFont {manifest.soundfont.version} ({manifest.soundfont.sha256.slice(0, 12)}…)</li>}
+              {manifest?.format_version === 1 && <li>SoundFont {manifest.soundfont.version} ({manifest.soundfont.sha256.slice(0, 12)}…)</li>}
               {manifest &&
                 Object.entries(manifest.renderer_versions).map(([k, v]) => (
                   <li key={k}>

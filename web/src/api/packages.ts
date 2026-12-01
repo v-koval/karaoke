@@ -1,5 +1,5 @@
 import { apiFetch } from './client'
-import type { Manifest } from '../editor/types'
+import type { Manifest, ManifestV2 } from '../editor/types'
 import type { SignedUrl } from './productions'
 
 // Shapes mirror internal/packages/model.go (Package, RenderRequest,
@@ -18,7 +18,7 @@ interface PackageBase {
   created_by: string
   created_at: string
   /** Included by GET /v1/packages/{id} only. */
-  manifest?: Manifest
+  manifest?: Manifest | ManifestV2
 }
 
 export interface SynthPackage extends PackageBase {

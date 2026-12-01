@@ -9,6 +9,7 @@ const contracts = [
   ['lyrics', 'Lyrics'],
   ['visualizer', 'Visualizer'],
   ['manifest', 'Manifest'],
+  ['manifest_v2', 'ManifestV2'],
 ]
 
 const options = {

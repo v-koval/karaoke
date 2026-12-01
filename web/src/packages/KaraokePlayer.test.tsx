@@ -6,6 +6,7 @@ import { callsTo, stubFetch, type RouteReply } from '../test/fetchRoutes'
 import { settle } from '../test/settle'
 import { findActiveLine, findActiveWord, KaraokePlayer, parseWords } from './KaraokePlayer'
 import type { Lyrics } from '../editor/types'
+import type { Package } from '../api/packages'
 
 const PKG = '7c6b5a49-3827-4615-8a4b-3c2d1e0f9a8b'
 const PRODUCTION = '5b7d0a52-0c2e-4c8f-9d3a-1f2e3d4c5b6a'
@@ -653,9 +654,9 @@ describe('play requested before the video is ready', () => {
 })
 
 describe('package player page', () => {
-  const PACKAGE = {
+  const PACKAGE: Package = {
     id: PKG, production_id: PRODUCTION, revision_id: REV, version: 2, render_config_hash: 'h'.repeat(64),
-    soundfont_id: '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d', duration_ms: 5000, created_by: 'u1', created_at: '2026-11-26T10:00:00Z',
+    accompaniment_mode: 'synth', soundfont_id: '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d', duration_ms: 5000, created_by: 'u1', created_at: '2026-11-26T10:00:00Z',
     manifest: {
       format_version: 1, package_id: PKG, revision_id: REV, title: 'Калинка', artist: 'Народная', language: 'ru', duration_ms: 5000,
       soundfont: { id: '6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9d', version: '2.0', sha256: 'a'.repeat(64) },
@@ -664,10 +665,28 @@ describe('package player page', () => {
     },
   }
 
-  function openPage(extra: Record<string, RouteReply | RouteReply[]> = {}) {
+  const SEPARATED_PACKAGE: Package = {
+    id: PKG, production_id: PRODUCTION, revision_id: REV, version: 3, render_config_hash: 'f'.repeat(64),
+    accompaniment_mode: 'demucs_no_vocals', duration_ms: 5000, created_by: 'u1', created_at: '2026-11-26T10:00:00Z',
+    manifest: {
+      format_version: 2, package_id: PKG, revision_id: REV, title: 'Катюша', artist: 'Народная', language: 'ru', duration_ms: 5000,
+      accompaniment: {
+        mode: 'demucs_no_vocals', demucs_model: 'htdemucs', mix_version: 'demucs-no-vocals-f32sum-alimiter-1db-v1',
+        stems: {
+          drums: { sha256: 'c'.repeat(64), size_bytes: 10 },
+          bass: { sha256: 'd'.repeat(64), size_bytes: 10 },
+          other: { sha256: 'e'.repeat(64), size_bytes: 10 },
+        },
+      },
+      renderer_versions: { ffmpeg: '6.1', worker_format: '2', mix: '1' },
+      files: [{ path: 'video/final.mp4', mime: 'video/mp4', size_bytes: 10, sha256: 'b'.repeat(64) }],
+    },
+  }
+
+  function openPage(extra: Record<string, RouteReply | RouteReply[]> = {}, packageBody: Package = PACKAGE) {
     const fetchMock = stubFetch({
       'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
-      [`GET /v1/packages/${PKG}`]: { status: 200, body: PACKAGE },
+      [`GET /v1/packages/${PKG}`]: { status: 200, body: packageBody },
       [WORDS]: { status: 200, body: LYRICS },
       [VIDEO_URL]: signed(VIDEO_SRC),
       ...extra,
@@ -677,16 +696,37 @@ describe('package player page', () => {
     return fetchMock
   }
 
-  it('shows the package metadata, a download link and the player', async () => {
+  it('shows synth metadata with SoundFont details, a download link and the player', async () => {
     const fetchMock = openPage()
     await settle()
     expect(screen.getByRole('heading', { name: 'Калинка' })).toBeInTheDocument()
     expect(screen.getByText(/Народная/)).toBeInTheDocument()
     expect(screen.getByText(/Версия 2/)).toBeInTheDocument()
+    expect(screen.getByText(/Фонограмма Синтез/)).toBeInTheDocument()
     expect(screen.getByText(/SoundFont 2\.0/)).toBeInTheDocument()
     expect(screen.getByRole('link', { name: /Скачать пакет/ })).toHaveAttribute('href', `/v1/packages/${PKG}/download`)
     expect(video().getAttribute('src')).toBe(VIDEO_SRC)
     for (const [url] of fetchMock.mock.calls) expect(String(url)).not.toContain('/source-url')
+  })
+
+  it('shows separated v2 metadata without SoundFont and keeps one final.mp4 without an accompaniment switcher', async () => {
+    const fetchMock = openPage({}, SEPARATED_PACKAGE)
+    await settle()
+    expect(screen.getByRole('heading', { name: 'Катюша' })).toBeInTheDocument()
+    expect(screen.getByText(/Версия 3/)).toBeInTheDocument()
+    expect(screen.getByText(/Фонограмма Оригинал без вокала/)).toBeInTheDocument()
+    expect(screen.queryByText(/SoundFont/)).toBeNull()
+
+    expect(document.querySelectorAll('video, audio')).toHaveLength(1)
+    expect(video().getAttribute('src')).toBe(VIDEO_SRC)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/video/final.mp4`)).toHaveLength(1)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/files/lyrics/words.json`)).toHaveLength(1)
+    expect(screen.queryByRole('radio')).toBeNull()
+    expect(screen.queryByRole('group', { name: 'Источник звука' })).toBeNull()
+    for (const [url] of fetchMock.mock.calls) {
+      expect(String(url)).not.toContain('/source-url')
+      expect(String(url)).not.toContain('/file-url/audio/')
+    }
   })
 
   it('reports an unknown package', async () => {
