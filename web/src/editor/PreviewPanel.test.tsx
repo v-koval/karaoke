@@ -352,7 +352,7 @@ describe('PreviewPanel accompaniment preference', () => {
 })
 
 describe('PreviewPanel synchronized playback', () => {
-  it('loads a late result with its request mode after the selection changes during polling', async () => {
+  it('loads a late result with its request mode but keeps the newer selection for the next render', async () => {
     const { fetchMock } = await open({
       [`POST /v1/revisions/${REV1}/previews`]: { status: 201, body: { job: { id: JOB, status: 'queued' }, created: true } },
       [JOBS]: [jobs(job('leased', 40)), jobs(job('succeeded', 100))],
@@ -371,20 +371,67 @@ describe('PreviewPanel synchronized playback', () => {
     loaded(audio())
     fireEvent.change(screen.getByLabelText('Позиция во фрагменте, мс'), { target: { value: '1000' } })
     expect(audio().currentTime).toBe(1)
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBe('synth')
+
+    chooseSoundFont()
+    fireEvent.click(renderButton())
+    await settle()
+    const posts = callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/previews`)
+    expect(posts).toHaveLength(2)
+    expect(JSON.parse(String((posts[1][1] as RequestInit).body))).toEqual({
+      start_ms: 0,
+      end_ms: 30000,
+      accompaniment_mode: 'synth',
+      soundfont_id: SF,
+    })
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBe('synth')
   })
 
-  it('never reuses a separated URL for unrendered synth selection', async () => {
+  it('never reuses a separated URL for unrendered synth selection and resets the native resource', async () => {
     const { fetchMock } = await rendered({}, 'demucs_no_vocals')
-    expect(audio().getAttribute('src')).toBe('http://s3/preview.wav?sig=1')
+    const loadMedia = vi.mocked(HTMLMediaElement.prototype.load)
+    loadMedia.mockClear()
+    loadMedia.mockImplementation(function (this: HTMLMediaElement) {
+      media.time.set(this, 0)
+      media.paused.set(this, true)
+    })
+    const el = audio()
+    loaded(el)
+    el.currentTime = 5
+    await act(async () => {
+      await el.play()
+    })
+    expect(el.getAttribute('src')).toBe('http://s3/preview.wav?sig=1')
     fireEvent.click(screen.getByRole('radio', { name: 'Синтез' }))
     await settle()
     expect(screen.getByRole('radio', { name: 'Синтез' })).toBeChecked()
-    expect(audio().getAttribute('src')).toBeNull()
+    expect(el.getAttribute('src')).toBeNull()
+    expect(loadMedia).toHaveBeenCalledTimes(1)
+    expect(el.currentTime).toBe(0)
+    expect(el.paused).toBe(true)
+    expect(clock.now()).toBeNull()
     expect(screen.queryByLabelText('Позиция во фрагменте, мс')).toBeNull()
     fireEvent.click(screen.getByRole('radio', { name: 'Оригинал без вокала' }))
     await settle()
-    expect(audio().getAttribute('src')).toBe('http://s3/preview.wav?sig=1')
+    expect(el.getAttribute('src')).toBe('http://s3/preview.wav?sig=1')
     expect(callsTo(fetchMock, 'GET', `/v1/jobs/${JOB}/preview-url`)).toHaveLength(1)
+  })
+
+  it('unloads the previous mode when accompaniment changes with an invalid start=end range', async () => {
+    await rendered({}, 'demucs_no_vocals')
+    const el = audio()
+    loaded(el)
+    el.currentTime = 4
+    setRange('10', '10')
+    expect(screen.getByText('Конец должен быть позже начала')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('radio', { name: 'Синтез' }))
+    await settle()
+    expect(screen.getByRole('radio', { name: 'Синтез' })).toBeChecked()
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBe('synth')
+    expect(el.getAttribute('src')).toBeNull()
+    expect(screen.queryByLabelText('Позиция во фрагменте, мс')).toBeNull()
+    expect(clock.now()).toBeNull()
+    expect(renderButton()).toBeDisabled()
   })
 
   it('uses one media element and maps relative time when switching synth and original', async () => {

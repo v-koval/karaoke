@@ -309,7 +309,6 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
         const url = await fetchPreviewUrl(jobId, ctrl.signal)
         if (disposed.current || ctrl.signal.aborted) return
         setRendered({ jobId, mode: requestMode, range, url })
-        setAccompaniment(requestMode)
         setPhase('ready')
         beginSwitch() // a pending Original request must not replace this render
         load({ mode: requestMode, range }, url, 0, false)
@@ -397,7 +396,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
     const el = audioRef.current
     const matchingRendered = next !== 'original' && rendered?.mode === next ? rendered : null
     const range = next === 'original' ? activeRange : matchingRendered?.range ?? formRange
-    if (!el || !range || next === mode) return
+    if (!el || next === mode) return
     const current = loadedRef.current
     const rel = current ? Math.max(0, relOf(el, current)) : 0
     const play = !el.paused
@@ -410,7 +409,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
     if (next === 'original') url = sourceUrlRef.current ?? (await fetchSourceUrl(gen, signal))
     else url = matchingRendered?.url ?? null
     if (!isCurrent(gen)) return // a newer choice won meanwhile
-    if (!url) {
+    if (!url || !range) {
       if (next === 'original') {
         setMode(previous)
         return
@@ -421,6 +420,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
       loadedRef.current = null
       pendingRef.current = null
       el.removeAttribute('src')
+      el.load()
       setMediaError(false)
       setLoadedVersion((v) => v + 1)
       clock.set(null)
