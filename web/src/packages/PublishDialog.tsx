@@ -99,6 +99,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   const ctrlRef = useRef<AbortController | null>(null)
   const renderConfigHashRef = useRef<string | null>(null)
   const submissionStarted = useRef(false)
+  const operationRef = useRef(0)
   const disposed = useRef(false)
   const dialogRef = useRef<HTMLDivElement>(null)
 
@@ -119,7 +120,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   const finish = useCallback(async (job: Job, ctrl: AbortController) => {
     setProgress(100)
     let id = publishedPackageId(job)
-    const configHash = renderConfigHashRef.current ?? outputRenderConfigHash(job.output)
+    const configHash = outputRenderConfigHash(job.output) ?? renderConfigHashRef.current
     if (!id && configHash) {
       setPhase('finishing')
       const packages = await listPackages(productionId, ctrl.signal)
@@ -193,6 +194,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   useEffect(() => {
     disposed.current = false
     submissionStarted.current = false
+    operationRef.current += 1
     const ctrl = new AbortController()
     listSoundFonts(ctrl.signal).then(setSoundFonts, (err) => {
       if (isAbort(err)) return
@@ -262,6 +264,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
 
   const submit = async () => {
     if (!canSubmit) return
+    const operation = ++operationRef.current
     submissionStarted.current = true
     stopPolling()
     renderConfigHashRef.current = null
@@ -273,12 +276,12 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
       try {
         await saveNow()
       } catch {
-        if (disposed.current) return
+        if (disposed.current || operation !== operationRef.current) return
         setPhase('idle')
         setAlert('Не удалось сохранить правки — публикация не начата. Исправьте ошибки сохранения и повторите.')
         return
       }
-      if (disposed.current) return
+      if (disposed.current || operation !== operationRef.current) return
     }
     const revisionId = latestRevisionId()
     if (!revisionId) {
@@ -295,7 +298,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
         ? { accompaniment_mode: 'synth' as const, soundfont_id: soundFontId, reviewed: true, allow_empty_score: silent && silenceOk }
         : { accompaniment_mode: 'demucs_no_vocals' as const, reviewed: true, allow_empty_score: false }
       const res = await renderRevision(revisionId, request, ctrl.signal)
-      if (disposed.current || ctrl.signal.aborted) return
+      if (disposed.current || ctrl.signal.aborted || operation !== operationRef.current) return
       if (res.package) {
         setPackageId(res.package.id)
         setProgress(100)
@@ -305,7 +308,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
       if (!res.job) throw new ApiError(500, 'internal_error', 'empty render result')
       track(res.job.id, pollMs, res.render_config_hash)
     } catch (err) {
-      if (isAbort(err) || disposed.current) return
+      if (isAbort(err) || disposed.current || operation !== operationRef.current) return
       handleAuth(err)
       setPhase('idle')
       setAlert(requestMessage(err))
@@ -330,14 +333,17 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
 
   const retry = async () => {
     if (!jobId) return
+    const operation = ++operationRef.current
+    const id = jobId
+    const configHash = renderConfigHashRef.current
     setAlert(null)
     try {
-      await retryJob(jobId)
-      if (disposed.current) return
+      await retryJob(id)
+      if (disposed.current || operation !== operationRef.current) return
       setProgress(0)
-      track(jobId, pollMs, renderConfigHashRef.current)
+      track(id, pollMs, configHash)
     } catch (err) {
-      if (disposed.current) return
+      if (disposed.current || operation !== operationRef.current) return
       handleAuth(err)
       setAlert(requestMessage(err))
     }

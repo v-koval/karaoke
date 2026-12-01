@@ -386,6 +386,32 @@ describe('PublishDialog rendering', () => {
     expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${PKG}`)
   })
 
+  it('prefers the succeeded job output hash over the held request hash', async () => {
+    const requested = 'aaaaaaaa-0000-4000-8000-000000000001'
+    const fromOutput = 'bbbbbbbb-0000-4000-8000-000000000002'
+    await open({
+      [RENDER1]: {
+        status: 202,
+        body: { job: { ...accepted.body.job }, package: null, created: true, render_config_hash: 'request-hash' },
+      },
+      [JOBS]: [jobs(), jobs(job('succeeded', 100, { output: { render_config_hash: 'output-hash' } }))],
+      [`GET /v1/productions/${PRODUCTION}/packages`]: {
+        status: 200,
+        body: {
+          items: [
+            pkg({ id: requested, version: 99, render_config_hash: 'request-hash' }),
+            pkg({ id: fromOutput, render_config_hash: 'output-hash' }),
+          ],
+        },
+      },
+    })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${fromOutput}`)
+  })
+
   it('does not open a newer package with a different configuration or revision', async () => {
     await open({
       [RENDER1]: accepted,
@@ -475,6 +501,133 @@ describe('PublishDialog rendering', () => {
     await settle(1000)
     expect(callsTo(fetchMock, 'POST', `/v1/jobs/${JOB}/retry`)).toHaveLength(1)
     expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toBeInTheDocument()
+  })
+
+  it('keeps accepted B authoritative when A retry resolves later without a published package id', async () => {
+    const aJob = 'aaaaaaaa-0000-4000-8000-000000000001'
+    const bJob = 'bbbbbbbb-0000-4000-8000-000000000002'
+    const aPackage = 'cccccccc-0000-4000-8000-000000000003'
+    const bPackage = 'dddddddd-0000-4000-8000-000000000004'
+    const packagesPath = `/v1/productions/${PRODUCTION}/packages`
+    let resolveRetry!: (response: Response) => void
+    const retryReply = new Promise<Response>((resolve) => { resolveRetry = resolve })
+    let resolveB!: (response: Response) => void
+    const bReply = new Promise<Response>((resolve) => { resolveB = resolve })
+    const { fetchMock } = await open({
+      [RENDER1]: [
+        { status: 202, body: { job: { ...accepted.body.job, id: aJob }, package: null, created: true, render_config_hash: 'a-hash' } },
+        () => bReply,
+      ],
+      [JOBS]: [
+        jobs(),
+        jobs(job('failed', 20, { id: aJob, error: { code: 'render_failed', message: 'A failed' } })),
+        jobs(
+          job('succeeded', 100, { id: aJob, output: { render_config_hash: 'a-hash' } }),
+          job('leased', 25, { id: bJob }),
+        ),
+        jobs(job('succeeded', 100, { id: bJob, output: { published_package_id: bPackage } })),
+      ],
+      [`POST /v1/jobs/${aJob}/retry`]: () => retryReply,
+      [`GET ${packagesPath}`]: {
+        status: 200,
+        body: { items: [pkg({ id: aPackage, render_config_hash: 'a-hash' }), pkg({ id: bPackage, render_config_hash: 'b-hash' })] },
+      },
+    })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить рендер' }))
+    chooseSeparated()
+    fireEvent.click(publishButton())
+
+    resolveB(json(202, { job: { ...accepted.body.job, id: bJob }, package: null, created: true, render_config_hash: 'b-hash' }))
+    await settle()
+    resolveRetry(json(200, job('queued', 0, { id: aJob })))
+    await settle()
+    await settle(1000)
+
+    expect(screen.queryByRole('link', { name: 'Открыть опубликованный пакет' })).toBeNull()
+    expect(screen.getByRole('progressbar', { name: 'Рендер пакета' })).toHaveAttribute('aria-valuenow', '25')
+    await settle(1000)
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${bPackage}`)
+    expect(callsTo(fetchMock, 'GET', packagesPath)).toHaveLength(0)
+  })
+
+  it('keeps an immediate B package when A retry resolves after it', async () => {
+    const aJob = 'aaaaaaaa-0000-4000-8000-000000000001'
+    const aPackage = 'cccccccc-0000-4000-8000-000000000003'
+    const bPackage = 'dddddddd-0000-4000-8000-000000000004'
+    let resolveRetry!: (response: Response) => void
+    const retryReply = new Promise<Response>((resolve) => { resolveRetry = resolve })
+    let resolveB!: (response: Response) => void
+    const bReply = new Promise<Response>((resolve) => { resolveB = resolve })
+    await open({
+      [RENDER1]: [
+        { status: 202, body: { job: { ...accepted.body.job, id: aJob }, package: null, created: true, render_config_hash: 'a-hash' } },
+        () => bReply,
+      ],
+      [JOBS]: [
+        jobs(),
+        jobs(job('failed', 20, { id: aJob, error: { code: 'render_failed', message: 'A failed' } })),
+        jobs(job('succeeded', 100, { id: aJob, output: { published_package_id: aPackage } })),
+      ],
+      [`POST /v1/jobs/${aJob}/retry`]: () => retryReply,
+    })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить рендер' }))
+    chooseSeparated()
+    fireEvent.click(publishButton())
+
+    resolveB(json(200, { job: null, package: pkg({ id: bPackage, render_config_hash: 'b-hash' }), created: false, render_config_hash: 'b-hash' }))
+    await settle()
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${bPackage}`)
+    resolveRetry(json(200, job('queued', 0, { id: aJob })))
+    await settle()
+    await settle(1000)
+
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${bPackage}`)
+  })
+
+  it('keeps pending B authoritative when A retry resolves before its immediate package', async () => {
+    const aJob = 'aaaaaaaa-0000-4000-8000-000000000001'
+    const aPackage = 'cccccccc-0000-4000-8000-000000000003'
+    const bPackage = 'dddddddd-0000-4000-8000-000000000004'
+    let resolveRetry!: (response: Response) => void
+    const retryReply = new Promise<Response>((resolve) => { resolveRetry = resolve })
+    let resolveB!: (response: Response) => void
+    const bReply = new Promise<Response>((resolve) => { resolveB = resolve })
+    await open({
+      [RENDER1]: [
+        { status: 202, body: { job: { ...accepted.body.job, id: aJob }, package: null, created: true, render_config_hash: 'a-hash' } },
+        () => bReply,
+      ],
+      [JOBS]: [
+        jobs(),
+        jobs(job('failed', 20, { id: aJob, error: { code: 'render_failed', message: 'A failed' } })),
+        jobs(job('succeeded', 100, { id: aJob, output: { published_package_id: aPackage } })),
+      ],
+      [`POST /v1/jobs/${aJob}/retry`]: () => retryReply,
+    })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    fireEvent.click(screen.getByRole('button', { name: 'Повторить рендер' }))
+    chooseSeparated()
+    fireEvent.click(publishButton())
+
+    resolveRetry(json(200, job('queued', 0, { id: aJob })))
+    await settle()
+    await settle(1000)
+    expect(screen.queryByRole('link', { name: 'Открыть опубликованный пакет' })).toBeNull()
+
+    resolveB(json(200, { job: null, package: pkg({ id: bPackage, render_config_hash: 'b-hash' }), created: false, render_config_hash: 'b-hash' }))
+    await settle()
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${bPackage}`)
   })
 
   it('resumes tracking an active render_package job when opened', async () => {
