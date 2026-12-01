@@ -264,10 +264,34 @@ def test_manifest_v2_schema_rejects_invalid_contract_and_provenance(mutate):
         validate_contract("manifest_v2", m)
 
 
-@pytest.mark.parametrize("version", [None, 0, 1.0, 2.0, 3, True, False, "1", "2", "v2"])
-def test_validate_manifest_rejects_unknown_or_noninteger_format_versions(version):
+@pytest.mark.parametrize("spelling", ["1.0", "1e0"])
+def test_validate_manifest_accepts_integral_json_v1_format_versions(spelling):
+    payload = json.dumps(valid_manifest()).replace('"format_version": 1', f'"format_version": {spelling}', 1)
+    m = json.loads(payload)
+    assert isinstance(m["format_version"], float)
+    mf.validate_manifest(m)
+    validate_contract("manifest", m)
+    assert len(m["files"]) == 9
+
+
+@pytest.mark.parametrize("spelling", ["2.0", "2e0"])
+def test_validate_manifest_accepts_integral_json_v2_format_versions(spelling):
+    payload = json.dumps(valid_manifest_v2()).replace('"format_version": 2', f'"format_version": {spelling}', 1)
+    m = json.loads(payload)
+    assert isinstance(m["format_version"], float)
+    mf.validate_manifest(m)
+    validate_contract("manifest_v2", m)
+    assert len(m["files"]) == 9
+
+
+@pytest.mark.parametrize("version", [
+    ..., None, 0, 1.5, 2.5, json.loads("1.0000000000000002"), json.loads("1.9999999999999998"),
+    3, True, False, "1", "2", "v2", json.loads("NaN"), json.loads("Infinity"), json.loads("-Infinity"),
+    10 ** 1000,
+])
+def test_validate_manifest_rejects_missing_null_nonintegral_unknown_and_nonfinite_versions(version):
     m = valid_manifest_v2()
-    if version is None:
+    if version is ...:
         m.pop("format_version")
     else:
         m["format_version"] = version

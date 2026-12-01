@@ -11,6 +11,7 @@ provenance; v2 records only public Demucs no-vocals accompaniment provenance.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from pathlib import Path
 from typing import Any, Mapping
@@ -74,7 +75,8 @@ def file_entry(root: Path, path: str) -> dict:
 def validate_manifest(manifest: Mapping[str, Any]) -> None:
     """Dispatch to the exact versioned schema, then enforce the shared file set."""
     version = manifest.get("format_version")
-    if type(version) is not int or version not in (1, 2):
+    if (isinstance(version, bool) or not isinstance(version, (int, float))
+            or (isinstance(version, float) and not math.isfinite(version)) or version not in (1, 2)):
         raise _invalid("manifest format_version must be exactly 1 or 2")
     contract = "manifest" if version == 1 else "manifest_v2"
     try:
