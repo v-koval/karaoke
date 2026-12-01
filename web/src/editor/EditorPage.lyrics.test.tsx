@@ -259,7 +259,7 @@ describe('EditorPage shared media time', () => {
     await open({ [`GET /v1/productions/${PRODUCTION}/source-url`]: { status: 200, body: { url: 'http://s3/src.mp3', expires_at: '' } } })
     fireEvent.change(screen.getByLabelText('Начало фрагмента, с'), { target: { value: '0' } })
     fireEvent.change(screen.getByLabelText('Конец фрагмента, с'), { target: { value: '4' } })
-    fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Оригинал с вокалом' }))
     await settle()
     act(() => {
       document.querySelector('audio')!.dispatchEvent(new Event('loadedmetadata'))

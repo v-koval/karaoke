@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react'
 import { ApiError, isAbort } from '../api/client'
 import { isActiveJob, listJobs } from '../api/jobs'
-import { getPreviewUrl, listSoundFonts, MAX_PREVIEW_MS, requestPreview, type SoundFont } from '../api/previews'
+import { getPreviewUrl, listSoundFonts, MAX_PREVIEW_MS, requestPreview, type PreviewRequest, type SoundFont } from '../api/previews'
 import { getSourceUrl } from '../api/productions'
+import {
+  accompanimentLabels,
+  readAccompanimentPreference,
+  writeAccompanimentPreference,
+  type AccompanimentMode,
+} from '../accompaniment'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import { useMediaClock, useMediaTime, type MediaClock } from './mediaClock'
 
@@ -24,8 +30,9 @@ export interface Range {
   end: number
 }
 
-type Mode = 'synth' | 'original'
+type Mode = AccompanimentMode | 'original'
 type Phase = 'idle' | 'saving' | 'requesting' | 'rendering' | 'loading-url' | 'ready' | 'failed' | 'cancelled'
+type RenderedPreview = { jobId: string; mode: AccompanimentMode; range: Range; url: string }
 
 /** What the media element currently holds and how its time maps to song time. */
 interface Loaded {
@@ -62,8 +69,8 @@ function requestMessage(err: unknown): string {
 
 /**
  * Server-rendered preview of a range (at most 30 s) and synchronized
- * listening. One <audio> element plays either the synthesized preview
- * (currentTime 0 = range start) or the authorized original source
+ * listening. One <audio> element plays either a rendered accompaniment
+ * (currentTime 0 = range start) or the authorized original-with-vocals source
  * (currentTime = range start + relative position). Switching keeps the
  * relative position and play state. The shared media clock is written only
  * from that element's currentTime: on animation frames while playing and on
@@ -86,8 +93,9 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
   const [progress, setProgress] = useState(0)
   const [offline, setOffline] = useState(false)
   const [alert, setAlert] = useState<string | null>(null)
-  const [rendered, setRendered] = useState<{ jobId: string; range: Range; url: string } | null>(null)
-  const [mode, setMode] = useState<Mode | null>(null)
+  const [rendered, setRendered] = useState<RenderedPreview | null>(null)
+  const [accompaniment, setAccompaniment] = useState<AccompanimentMode>(() => readAccompanimentPreference())
+  const [mode, setMode] = useState<Mode>(accompaniment)
   const [mediaError, setMediaError] = useState(false)
   const [, setLoadedVersion] = useState(0)
 
@@ -162,8 +170,9 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
       rafRef.current = null
       const loaded = loadedRef.current
       if (!loaded || el.paused) return
-      if (loaded.mode === 'original' && el.currentTime * 1000 >= loaded.range.end) {
-        el.currentTime = loaded.range.end / 1000
+      const lengthMs = loaded.range.end - loaded.range.start
+      if (relOf(el, loaded) * 1000 >= lengthMs) {
+        el.currentTime = loaded.mode === 'original' ? loaded.range.end / 1000 : lengthMs / 1000
         el.pause()
         publish()
         return
@@ -267,7 +276,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
 
   const fetchPreviewUrl = useCallback(async (jobId: string, signal?: AbortSignal) => (await getPreviewUrl(jobId, signal)).url, [])
 
-  const poll = (jobId: string, range: Range, ctrl: AbortController) => {
+  const poll = (jobId: string, requestMode: AccompanimentMode, range: Range, ctrl: AbortController) => {
     timerRef.current = setTimeout(async () => {
       timerRef.current = null
       if (disposed.current || ctrl.signal.aborted) return
@@ -282,7 +291,7 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
         }
         if (isActiveJob(job)) {
           setProgress(job.progress)
-          poll(jobId, range, ctrl)
+          poll(jobId, requestMode, range, ctrl)
           return
         }
         if (job.status === 'cancelled') {
@@ -299,10 +308,11 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
         setPhase('loading-url')
         const url = await fetchPreviewUrl(jobId, ctrl.signal)
         if (disposed.current || ctrl.signal.aborted) return
-        setRendered({ jobId, range, url })
+        setRendered({ jobId, mode: requestMode, range, url })
+        setAccompaniment(requestMode)
         setPhase('ready')
         beginSwitch() // a pending Original request must not replace this render
-        load({ mode: 'synth', range }, url, 0, false)
+        load({ mode: requestMode, range }, url, 0, false)
       } catch (err) {
         if (isAbort(err) || disposed.current) return
         expireIf401(err)
@@ -313,14 +323,16 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
         }
         // Offline or a transient error: keep the job and poll again.
         setOffline(true)
-        poll(jobId, range, ctrl)
+        poll(jobId, requestMode, range, ctrl)
       }
     }, pollMs)
   }
 
   const startRender = async () => {
     const range = formRange
-    if (!range || !soundFontId) return
+    const requestMode = accompaniment
+    const requestSoundFontId = soundFontId
+    if (!range || (requestMode === 'synth' && !requestSoundFontId)) return
     ctrlRef.current?.abort()
     if (timerRef.current !== null) clearTimeout(timerRef.current)
     const ctrl = new AbortController()
@@ -347,10 +359,13 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
     setPhase('requesting')
     setProgress(0)
     try {
-      const res = await requestPreview(rev, { start_ms: range.start, end_ms: range.end, soundfont_id: soundFontId }, ctrl.signal)
+      const request: PreviewRequest = requestMode === 'synth'
+        ? { start_ms: range.start, end_ms: range.end, accompaniment_mode: requestMode, soundfont_id: requestSoundFontId }
+        : { start_ms: range.start, end_ms: range.end, accompaniment_mode: requestMode }
+      const res = await requestPreview(rev, request, ctrl.signal)
       if (disposed.current || ctrl.signal.aborted) return
       setPhase('rendering')
-      poll(res.job.id, range, ctrl)
+      poll(res.job.id, requestMode, range, ctrl)
     } catch (err) {
       if (isAbort(err) || disposed.current) return
       expireIf401(err)
@@ -380,7 +395,8 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
 
   const switchTo = async (next: Mode) => {
     const el = audioRef.current
-    const range = activeRange
+    const matchingRendered = next !== 'original' && rendered?.mode === next ? rendered : null
+    const range = next === 'original' ? activeRange : matchingRendered?.range ?? formRange
     if (!el || !range || next === mode) return
     const current = loadedRef.current
     const rel = current ? Math.max(0, relOf(el, current)) : 0
@@ -388,29 +404,51 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
     const previous = mode
     const { gen, signal } = beginSwitch()
     // Reflect the choice at once; the media element keeps playing the old
-    // source until the new URL is known.
+    // source until an asynchronously fetched Original URL is known.
     setMode(next)
     let url: string | null
-    if (next === 'synth') url = rendered?.url ?? null
-    else url = sourceUrlRef.current ?? (await fetchSourceUrl(gen, signal))
+    if (next === 'original') url = sourceUrlRef.current ?? (await fetchSourceUrl(gen, signal))
+    else url = matchingRendered?.url ?? null
     if (!isCurrent(gen)) return // a newer choice won meanwhile
     if (!url) {
-      setMode(previous)
+      if (next === 'original') {
+        setMode(previous)
+        return
+      }
+      // An accompaniment that has not been rendered has no playable URL.
+      // Never leave the previous mode's URL playing under the new selection.
+      if (!el.paused) el.pause()
+      loadedRef.current = null
+      pendingRef.current = null
+      el.removeAttribute('src')
+      setMediaError(false)
+      setLoadedVersion((v) => v + 1)
+      clock.set(null)
       return
     }
     setAlert(null)
     load({ mode: next, range }, url, rel, play)
   }
 
+  const selectAccompaniment = (next: AccompanimentMode) => {
+    setAccompaniment(next)
+    writeAccompanimentPreference(next)
+    void switchTo(next)
+  }
+
   const refreshUrl = async () => {
     const loaded = loadedRef.current
     if (!loaded) return
+    const jobId = loaded.mode !== 'original' && rendered?.mode === loaded.mode ? rendered.jobId : null
+    if (loaded.mode !== 'original' && !jobId) return
     const { gen, signal } = beginSwitch()
     try {
-      const url = loaded.mode === 'synth' && rendered ? await fetchPreviewUrl(rendered.jobId, signal) : (await getSourceUrl(productionId, signal)).url
+      const url = loaded.mode === 'original'
+        ? (await getSourceUrl(productionId, signal)).url
+        : await fetchPreviewUrl(jobId!, signal)
       if (!isCurrent(gen)) return
       if (loaded.mode === 'original') sourceUrlRef.current = url
-      if (loaded.mode === 'synth' && rendered) setRendered({ ...rendered, url })
+      else if (jobId) setRendered((current) => current?.jobId === jobId ? { ...current, url } : current)
       load(loaded, url, errorRelRef.current, false)
     } catch (err) {
       if (isAbort(err) || !isCurrent(gen)) return
@@ -420,24 +458,26 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
   }
 
   const busy = phase === 'saving' || phase === 'requesting' || phase === 'rendering' || phase === 'loading-url'
-  const canRender = !!formRange && !!soundFontId && !busy
+  const canRender = !!formRange && (accompaniment === 'demucs_no_vocals' || !!soundFontId) && !busy
   const loaded = loadedRef.current
 
   return (
     <div className="preview-panel">
       <div className="preview-form">
-        <div className="field">
-          <label htmlFor={`${ids}-sf`}>SoundFont</label>
-          <select id={`${ids}-sf`} value={soundFontId} onChange={(e) => setSoundFontId(e.target.value)} disabled={!soundFonts?.length}>
-            <option value="">{soundFonts?.length === 0 ? 'Нет загруженных SoundFont' : 'Выберите SoundFont'}</option>
-            {soundFonts?.map((sf) => (
-              <option key={sf.id} value={sf.id}>
-                {sf.name} {sf.version}
-              </option>
-            ))}
-          </select>
-          {sfError && <span className="field-error">Не удалось загрузить список SoundFont</span>}
-        </div>
+        {accompaniment === 'synth' && (
+          <div className="field">
+            <label htmlFor={`${ids}-sf`}>SoundFont</label>
+            <select id={`${ids}-sf`} value={soundFontId} onChange={(e) => setSoundFontId(e.target.value)} disabled={!soundFonts?.length}>
+              <option value="">{soundFonts?.length === 0 ? 'Нет загруженных SoundFont' : 'Выберите SoundFont'}</option>
+              {soundFonts?.map((sf) => (
+                <option key={sf.id} value={sf.id}>
+                  {sf.name} {sf.version}
+                </option>
+              ))}
+            </select>
+            {sfError && <span className="field-error">Не удалось загрузить список SoundFont</span>}
+          </div>
+        )}
         <div className="field">
           <label htmlFor={`${ids}-start`}>Начало фрагмента, с</label>
           <input id={`${ids}-start`} type="number" inputMode="decimal" min={0} step={0.1} value={startText} onChange={(e) => setStartText(e.target.value)} />
@@ -480,12 +520,16 @@ export function PreviewPanel({ productionId, revisionId, durationMs, clock: cloc
       <fieldset className="preview-source">
         <legend>Источник звука</legend>
         <label className="inline-field">
-          <input type="radio" name={`${ids}-mode`} checked={mode === 'synth'} disabled={!rendered} onChange={() => void switchTo('synth')} />
-          Синтез
+          <input type="radio" name={`${ids}-mode`} checked={mode === 'synth'} onChange={() => selectAccompaniment('synth')} />
+          {accompanimentLabels.synth}
+        </label>
+        <label className="inline-field">
+          <input type="radio" name={`${ids}-mode`} checked={mode === 'demucs_no_vocals'} onChange={() => selectAccompaniment('demucs_no_vocals')} />
+          {accompanimentLabels.demucs_no_vocals}
         </label>
         <label className="inline-field">
           <input type="radio" name={`${ids}-mode`} checked={mode === 'original'} disabled={!activeRange} onChange={() => void switchTo('original')} />
-          Оригинал
+          Оригинал с вокалом
         </label>
       </fieldset>
       {/* The only media element: the timing source for playhead and captions. */}

@@ -30,14 +30,6 @@ export interface SeparatedPreviewRequest {
 
 export type PreviewRequest = SynthPreviewRequest | SeparatedPreviewRequest
 
-// Kept only so the existing synth-only UI compiles until Task 9 migrates it.
-interface LegacySynthPreviewRequest {
-  start_ms: number
-  end_ms: number
-  soundfont_id: string
-  accompaniment_mode?: never
-}
-
 export interface PreviewResult {
   job: { id: string; status: string; kind?: string; production_id?: string; revision_id?: string }
   created: boolean
@@ -51,11 +43,9 @@ export async function listSoundFonts(signal?: AbortSignal): Promise<SoundFont[]>
   return res.items
 }
 
-export function requestPreview(revisionId: string, req: PreviewRequest, signal?: AbortSignal): Promise<PreviewResult>
-export function requestPreview(revisionId: string, req: LegacySynthPreviewRequest, signal?: AbortSignal): Promise<PreviewResult>
 export function requestPreview(
   revisionId: string,
-  req: PreviewRequest | LegacySynthPreviewRequest,
+  req: PreviewRequest,
   signal?: AbortSignal,
 ): Promise<PreviewResult> {
   return apiFetch<PreviewResult>(`/v1/revisions/${encodeURIComponent(revisionId)}/previews`, {

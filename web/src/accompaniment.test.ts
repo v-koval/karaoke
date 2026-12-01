@@ -186,20 +186,21 @@ function compileTimePreviewRequestControls(): void {
   const validSeparatedUnion: PreviewRequest = validSeparated
   requestPreview(REVISION, validSeparatedUnion)
 
-  const validLegacy = { start_ms: 1000, end_ms: 2000, soundfont_id: SOUNDFONT }
-  requestPreview(REVISION, validLegacy)
+  const legacyWithoutMode = { start_ms: 1000, end_ms: 2000, soundfont_id: SOUNDFONT }
+  // @ts-expect-error preview requests always require an explicit accompaniment mode
+  requestPreview(REVISION, legacyWithoutMode)
 
   const separatedWithSoundfont = { ...validSeparated, soundfont_id: SOUNDFONT }
   // @ts-expect-error separated previews prohibit soundfont_id on predeclared variables
   const rejectedSeparated: PreviewRequest = separatedWithSoundfont
-  // @ts-expect-error neither request overload accepts a separated preview with soundfont_id
+  // @ts-expect-error separated preview requests reject soundfont_id through structural typing
   requestPreview(REVISION, separatedWithSoundfont)
   void rejectedSeparated
 
-  const legacyWithMode = { ...validLegacy, accompaniment_mode: 'original_with_vocals' } as const
+  const legacyWithMode = { ...legacyWithoutMode, accompaniment_mode: 'original_with_vocals' } as const
   // @ts-expect-error an invalid accompaniment mode is not a PreviewRequest
   const rejectedLegacy: PreviewRequest = legacyWithMode
-  // @ts-expect-error the legacy overload cannot smuggle an accompaniment mode through structural typing
+  // @ts-expect-error an original-with-vocals preview request is rejected
   requestPreview(REVISION, legacyWithMode)
   void rejectedLegacy
 }
