@@ -2,6 +2,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routes } from '../App'
+import { ACCOMPANIMENT_STORAGE_KEY, accompanimentLabels } from '../accompaniment'
 import { makeRevision, makeScore, PRODUCTION, REV1, REV2 } from '../editor/testFixtures'
 import { stubCanvas } from '../editor/testCanvas'
 import type { Score } from '../editor/types'
@@ -59,8 +60,11 @@ async function open(routes: Record<string, RouteReply | RouteReply[]> = {}, prop
 
 const reviewBox = () => screen.getByRole('checkbox', { name: /Я прослушал/ })
 const silenceBox = () => screen.queryByRole('checkbox', { name: /Тишина намеренная/ })
+const synthRadio = () => screen.getByRole('radio', { name: accompanimentLabels.synth })
+const separatedRadio = () => screen.getByRole('radio', { name: accompanimentLabels.demucs_no_vocals })
 const publishButton = () => screen.getByRole('button', { name: 'Отрендерить и опубликовать' })
 const chooseSoundFont = () => fireEvent.change(screen.getByLabelText('SoundFont'), { target: { value: SF } })
+const chooseSeparated = () => fireEvent.click(separatedRadio())
 function confirmAll() {
   chooseSoundFont()
   fireEvent.click(reviewBox())
@@ -69,6 +73,7 @@ const bodyOf = (call: unknown[]) => JSON.parse(String((call[1] as RequestInit).b
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'Date'] })
+  window.localStorage.clear()
   saveNow.mockReset()
   saveNow.mockImplementation(() => Promise.resolve())
   onClose.mockReset()
@@ -106,7 +111,7 @@ describe('PublishDialog confirmation', () => {
     await settle()
     const post = callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/render`)
     expect(post).toHaveLength(1)
-    expect(bodyOf(post[0])).toEqual({ soundfont_id: SF, reviewed: true, allow_empty_score: false })
+    expect(bodyOf(post[0])).toEqual({ accompaniment_mode: 'synth', soundfont_id: SF, reviewed: true, allow_empty_score: false })
   })
 
   it('requires the intentional-silence confirmation for a score without audible notes', async () => {
@@ -118,7 +123,7 @@ describe('PublishDialog confirmation', () => {
     expect(publishButton()).toBeEnabled()
     fireEvent.click(publishButton())
     await settle()
-    expect(bodyOf(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/render`)[0])).toEqual({ soundfont_id: SF, reviewed: true, allow_empty_score: true })
+    expect(bodyOf(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/render`)[0])).toEqual({ accompaniment_mode: 'synth', soundfont_id: SF, reviewed: true, allow_empty_score: true })
   })
 
   it('saves pending edits first and renders the latest current revision', async () => {
@@ -173,6 +178,106 @@ describe('PublishDialog confirmation', () => {
   })
 })
 
+describe('PublishDialog accompaniment selection', () => {
+  it('requires review for separated publication but no SoundFont', async () => {
+    await open()
+    chooseSeparated()
+    expect(screen.queryByLabelText('SoundFont')).toBeNull()
+    expect(reviewBox()).not.toBeChecked()
+    expect(publishButton()).toBeDisabled()
+    fireEvent.click(reviewBox())
+    expect(publishButton()).toBeEnabled()
+  })
+
+  it('allows a silent separated score without silence confirmation and posts the exact body', async () => {
+    const { fetchMock } = await open({ [RENDER1]: accepted }, { score: silentScore() })
+    chooseSeparated()
+    expect(silenceBox()).toBeNull()
+    fireEvent.click(reviewBox())
+    expect(publishButton()).toBeEnabled()
+    fireEvent.click(publishButton())
+    await settle()
+    expect(bodyOf(callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/render`)[0])).toEqual({
+      accompaniment_mode: 'demucs_no_vocals',
+      reviewed: true,
+      allow_empty_score: false,
+    })
+  })
+
+  it.each([
+    ['an empty', { status: 200, body: { items: [] } }],
+    ['a failed', { status: 500, body: { code: 'internal_error', message: 'unavailable' } }],
+  ])('allows separated publication with %s SoundFont list and no list blocker', async (_label, soundFonts) => {
+    await open({ 'GET /v1/soundfonts': soundFonts })
+    chooseSeparated()
+    expect(screen.queryByLabelText('SoundFont')).toBeNull()
+    expect(screen.queryByText('Не удалось загрузить список SoundFont')).toBeNull()
+    fireEvent.click(reviewBox())
+    expect(publishButton()).toBeEnabled()
+  })
+
+  it('preserves the selected SoundFont while separated mode hides it', async () => {
+    await open()
+    chooseSoundFont()
+    chooseSeparated()
+    expect(screen.queryByLabelText('SoundFont')).toBeNull()
+    fireEvent.click(synthRadio())
+    expect(screen.getByLabelText('SoundFont')).toHaveValue(SF)
+  })
+
+  it('restores the separated preference without accepting the review', async () => {
+    window.localStorage.setItem(ACCOMPANIMENT_STORAGE_KEY, 'demucs_no_vocals')
+    await open()
+    expect(separatedRadio()).toBeChecked()
+    expect(reviewBox()).not.toBeChecked()
+    expect(publishButton()).toBeDisabled()
+    fireEvent.click(reviewBox())
+    expect(publishButton()).toBeEnabled()
+  })
+
+  it('persists only explicit synth and separated selections', async () => {
+    await open()
+    expect(synthRadio()).toBeChecked()
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBeNull()
+    chooseSeparated()
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBe('demucs_no_vocals')
+    fireEvent.click(synthRadio())
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBe('synth')
+  })
+
+  it('uses safe synth for a corrupt stored preference without overwriting it', async () => {
+    window.localStorage.setItem(ACCOMPANIMENT_STORAGE_KEY, 'original_with_vocals')
+    await open()
+    expect(synthRadio()).toBeChecked()
+    expect(window.localStorage.getItem(ACCOMPANIMENT_STORAGE_KEY)).toBe('original_with_vocals')
+  })
+
+  it('uses safe synth when preference storage is denied', async () => {
+    const getItem = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => { throw new Error('denied') })
+    try {
+      await open()
+      expect(synthRadio()).toBeChecked()
+      expect(screen.getByLabelText('SoundFont')).toBeInTheDocument()
+    } finally {
+      getItem.mockRestore()
+    }
+  })
+
+  it('does not retry separation_unavailable as a synth render', async () => {
+    const { fetchMock } = await open({
+      [RENDER1]: { status: 409, body: { code: 'separation_unavailable', message: 'Separated source is unavailable' } },
+    })
+    chooseSeparated()
+    fireEvent.click(reviewBox())
+    fireEvent.click(publishButton())
+    await settle()
+    const posts = callsTo(fetchMock, 'POST', `/v1/revisions/${REV1}/render`)
+    expect(posts).toHaveLength(1)
+    expect(bodyOf(posts[0])).toEqual({ accompaniment_mode: 'demucs_no_vocals', reviewed: true, allow_empty_score: false })
+    expect(screen.getByRole('alert')).toHaveTextContent('Separated source is unavailable')
+  })
+})
+
 describe('PublishDialog rendering', () => {
   it('polls only the render_package job, shows progress and links to the published package', async () => {
     const preview = { ...job('leased', 90), id: 'aaaaaaaa-0000-4000-8000-000000000001', kind: 'render_preview' }
@@ -204,6 +309,69 @@ describe('PublishDialog rendering', () => {
     await settle()
     await settle(1000)
     expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${PKG}`)
+  })
+
+  it('opens only the exact requested configuration when a wrong same-revision package has a higher version', async () => {
+    const wrong = 'aaaaaaaa-0000-4000-8000-000000000001'
+    await open({
+      [RENDER1]: accepted,
+      [JOBS]: [jobs(), jobs(job('succeeded', 100, { output: {} }))],
+      [`GET /v1/productions/${PRODUCTION}/packages`]: {
+        status: 200,
+        body: { items: [pkg({ id: wrong, version: 99, render_config_hash: 'other' }), pkg()] },
+      },
+    })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${PKG}`)
+  })
+
+  it('does not open a newer package with a different configuration or revision', async () => {
+    await open({
+      [RENDER1]: accepted,
+      [JOBS]: [jobs(), jobs(job('succeeded', 100, { output: {} }))],
+      [`GET /v1/productions/${PRODUCTION}/packages`]: {
+        status: 200,
+        body: {
+          items: [
+            pkg({ id: 'aaaaaaaa-0000-4000-8000-000000000001', version: 99, render_config_hash: 'other' }),
+            pkg({ id: 'bbbbbbbb-0000-4000-8000-000000000002', revision_id: REV2, version: 100 }),
+          ],
+        },
+      },
+    })
+    confirmAll()
+    fireEvent.click(publishButton())
+    await settle()
+    await settle(1000)
+    expect(screen.queryByRole('link', { name: 'Открыть опубликованный пакет' })).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Рендер завершён, но опубликованный пакет не найден')
+  })
+
+  it('uses the output render_config_hash when a render is resumed', async () => {
+    const wrong = 'aaaaaaaa-0000-4000-8000-000000000001'
+    await open({
+      [JOBS]: [jobs(job('leased', 40)), jobs(job('succeeded', 100, { output: { render_config_hash: 'h' } }))],
+      [`GET /v1/productions/${PRODUCTION}/packages`]: {
+        status: 200,
+        body: { items: [pkg({ id: wrong, version: 99, render_config_hash: 'other' }), pkg()] },
+      },
+    })
+    expect(screen.getByRole('progressbar', { name: 'Рендер пакета' })).toHaveAttribute('aria-valuenow', '40')
+    await settle(1000)
+    expect(screen.getByRole('link', { name: 'Открыть опубликованный пакет' })).toHaveAttribute('href', `/packages/${PKG}`)
+  })
+
+  it('shows not found without listing packages when neither a package id nor exact hash is available', async () => {
+    const { fetchMock } = await open({
+      [JOBS]: [jobs(job('leased', 40)), jobs(job('succeeded', 100, { output: {} }))],
+    })
+    await settle(1000)
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/packages`)).toHaveLength(0)
+    expect(screen.queryByRole('link', { name: 'Открыть опубликованный пакет' })).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Рендер завершён, но опубликованный пакет не найден')
   })
 
   it('links at once when this revision and configuration are already published', async () => {
@@ -297,7 +465,7 @@ describe('PublishDialog focus', () => {
 
   it('keeps Tab and Shift+Tab inside the dialog', async () => {
     await open()
-    const select = screen.getByLabelText('SoundFont')
+    const first = synthRadio()
     const closeButton = screen.getByRole('button', { name: 'Закрыть' })
     expect(document.activeElement).toBe(dialog())
     // Shift+Tab from the dialog container wraps to the last control.
@@ -305,7 +473,7 @@ describe('PublishDialog focus', () => {
     expect(document.activeElement).toBe(closeButton)
     // Tab from the last control wraps to the first.
     tab()
-    expect(document.activeElement).toBe(select)
+    expect(document.activeElement).toBe(first)
     tab(true)
     expect(document.activeElement).toBe(closeButton)
   })
@@ -314,7 +482,7 @@ describe('PublishDialog focus', () => {
     await open()
     // The publish button is disabled until confirmed: Shift+Tab from the
     // first control lands on the last enabled one.
-    screen.getByLabelText('SoundFont').focus()
+    synthRadio().focus()
     tab(true)
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Закрыть' }))
   })

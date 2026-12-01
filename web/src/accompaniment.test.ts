@@ -214,20 +214,30 @@ function compileTimeRenderRequestControls(): void {
   const validSeparatedUnion: RenderRequest = validSeparated
   renderRevision(REVISION, validSeparatedUnion)
 
-  const validLegacy = { soundfont_id: SOUNDFONT, reviewed: true, allow_empty_score: false }
-  renderRevision(REVISION, validLegacy)
+  const validSynth = {
+    accompaniment_mode: 'synth',
+    soundfont_id: SOUNDFONT,
+    reviewed: true,
+    allow_empty_score: false,
+  } as const
+  const validSynthUnion: RenderRequest = validSynth
+  renderRevision(REVISION, validSynthUnion)
+
+  const legacyWithoutMode = { soundfont_id: SOUNDFONT, reviewed: true, allow_empty_score: false }
+  // @ts-expect-error render requests always require an explicit accompaniment mode
+  renderRevision(REVISION, legacyWithoutMode)
 
   const separatedWithSoundfont = { ...validSeparated, soundfont_id: SOUNDFONT }
   // @ts-expect-error separated renders prohibit soundfont_id on predeclared variables
   const rejectedSeparated: RenderRequest = separatedWithSoundfont
-  // @ts-expect-error neither request overload accepts a separated render with soundfont_id
+  // @ts-expect-error separated render requests reject soundfont_id through structural typing
   renderRevision(REVISION, separatedWithSoundfont)
   void rejectedSeparated
 
-  const legacyWithMode = { ...validLegacy, accompaniment_mode: 'original_with_vocals' } as const
+  const legacyWithMode = { ...validSynth, accompaniment_mode: 'original_with_vocals' } as const
   // @ts-expect-error an invalid accompaniment mode is not a RenderRequest
   const rejectedLegacy: RenderRequest = legacyWithMode
-  // @ts-expect-error the legacy overload cannot smuggle an accompaniment mode through structural typing
+  // @ts-expect-error an original-with-vocals render request is rejected
   renderRevision(REVISION, legacyWithMode)
   void rejectedLegacy
 }

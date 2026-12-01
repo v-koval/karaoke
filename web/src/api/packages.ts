@@ -49,14 +49,6 @@ export interface SeparatedRenderRequest {
 
 export type RenderRequest = SynthRenderRequest | SeparatedRenderRequest
 
-// Kept only so the existing synth-only UI compiles until Task 10 migrates it.
-interface LegacySynthRenderRequest {
-  soundfont_id: string
-  reviewed: boolean
-  allow_empty_score: boolean
-  accompaniment_mode?: never
-}
-
 export interface RenderJobRef {
   id: string
   production_id: string
@@ -90,11 +82,9 @@ export function getPackage(id: string, signal?: AbortSignal): Promise<Package> {
 }
 
 /** Requests the render (and publication) of the production's current revision. */
-export function renderRevision(revisionId: string, req: RenderRequest, signal?: AbortSignal): Promise<RenderResult>
-export function renderRevision(revisionId: string, req: LegacySynthRenderRequest, signal?: AbortSignal): Promise<RenderResult>
 export function renderRevision(
   revisionId: string,
-  req: RenderRequest | LegacySynthRenderRequest,
+  req: RenderRequest,
   signal?: AbortSignal,
 ): Promise<RenderResult> {
   return apiFetch<RenderResult>(`/v1/revisions/${enc(revisionId)}/render`, {

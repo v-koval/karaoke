@@ -1,8 +1,14 @@
 import { useCallback, useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import { Link } from 'react-router-dom'
+import {
+  accompanimentLabels,
+  readAccompanimentPreference,
+  writeAccompanimentPreference,
+  type AccompanimentMode,
+} from '../accompaniment'
 import { ApiError, isAbort } from '../api/client'
 import { cancelJob, isActiveJob, listJobs, retryJob, type Job } from '../api/jobs'
-import { listPackages, publishedPackageId, renderRevision } from '../api/packages'
+import { listPackages, publishedPackageId, renderRevision, type RenderRequest } from '../api/packages'
 import { listSoundFonts, type SoundFont } from '../api/previews'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import type { Score } from '../editor/types'
@@ -55,13 +61,20 @@ function requestMessage(err: unknown): string {
   return 'Не удалось запросить рендер.'
 }
 
+function outputRenderConfigHash(output: unknown): string | null {
+  if (!output || typeof output !== 'object') return null
+  const hash = (output as Record<string, unknown>).render_config_hash
+  return typeof hash === 'string' && hash ? hash : null
+}
+
 /**
  * Publication of the production's current revision as a karaoke package.
- * The operator must confirm the review, pick a SoundFont and, for a score
- * without audible notes, confirm intentional silence. Unsaved edits are saved
- * first; the newest stored revision is rendered. Progress follows only the
- * production's render_package job (also one already running when the dialog
- * opens), polled until it is terminal and stopped when the dialog closes.
+ * The operator must confirm the review and select an accompaniment. Synth
+ * requires a SoundFont and, for a score without audible notes, confirmation
+ * of intentional silence. Unsaved edits are saved first; the newest stored
+ * revision is rendered. Progress follows only the production's render_package
+ * job (also one already running when the dialog opens), polled until it is
+ * terminal and stopped when the dialog closes.
  */
 export function PublishDialog({ productionId, score, dirty, saveNow, latestRevisionId, onClose, pollMs = POLL_MS }: PublishDialogProps) {
   const ids = useId()
@@ -72,6 +85,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   const [soundFonts, setSoundFonts] = useState<SoundFont[] | null>(null)
   const [sfError, setSfError] = useState(false)
   const [soundFontId, setSoundFontId] = useState('')
+  const [mode, setMode] = useState<AccompanimentMode>(() => readAccompanimentPreference())
   const [reviewed, setReviewed] = useState(false)
   const [silenceOk, setSilenceOk] = useState(false)
   const [phase, setPhase] = useState<Phase>('idle')
@@ -83,6 +97,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
 
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const ctrlRef = useRef<AbortController | null>(null)
+  const renderConfigHashRef = useRef<string | null>(null)
   const disposed = useRef(false)
   const dialogRef = useRef<HTMLDivElement>(null)
 
@@ -99,18 +114,15 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
     if (err instanceof ApiError && err.status === 401) expireRef.current?.()
   }
 
-  /** Resolves the published package of a succeeded job: its output, else the newest package of the revision. */
+  /** Resolves the published package by job output, else by exact revision and render configuration. */
   const finish = useCallback(async (job: Job, ctrl: AbortController) => {
     setProgress(100)
     let id = publishedPackageId(job)
-    if (!id) {
+    const configHash = renderConfigHashRef.current ?? outputRenderConfigHash(job.output)
+    if (!id && configHash) {
       setPhase('finishing')
       const packages = await listPackages(productionId, ctrl.signal)
-      const ofRevision = packages.filter((p) => p.revision_id === job.revision_id)
-      id = (ofRevision.length ? ofRevision : packages).reduce<{ id: string; version: number } | null>(
-        (best, p) => (!best || p.version > best.version ? p : best),
-        null,
-      )?.id ?? null
+      id = packages.find((p) => p.revision_id === job.revision_id && p.render_config_hash === configHash)?.id ?? null
     }
     if (disposed.current || ctrl.signal.aborted) return
     if (!id) {
@@ -166,10 +178,11 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
     }, delay)
   }, [finish, pollMs, productionId])
 
-  const track = useCallback((id: string, delay: number) => {
+  const track = useCallback((id: string, delay: number, configHash: string | null = null) => {
     stopPolling()
     const ctrl = new AbortController()
     ctrlRef.current = ctrl
+    renderConfigHashRef.current = configHash
     setJobId(id)
     setPhase('rendering')
     poll(id, ctrl, delay)
@@ -235,11 +248,18 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
   }
 
   const busy = phase === 'saving' || phase === 'requesting' || phase === 'rendering' || phase === 'finishing'
-  const canSubmit = !busy && phase !== 'done' && !!soundFontId && reviewed && (!silent || silenceOk)
+  const canSubmit = !busy && phase !== 'done' && reviewed &&
+    (mode === 'demucs_no_vocals' || (!!soundFontId && (!silent || silenceOk)))
+
+  const selectMode = (next: AccompanimentMode) => {
+    setMode(next)
+    writeAccompanimentPreference(next)
+  }
 
   const submit = async () => {
     if (!canSubmit) return
     stopPolling()
+    renderConfigHashRef.current = null
     setAlert(null)
     setOffline(false)
     setPackageId(null)
@@ -266,7 +286,10 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
     const ctrl = new AbortController()
     ctrlRef.current = ctrl
     try {
-      const res = await renderRevision(revisionId, { soundfont_id: soundFontId, reviewed: true, allow_empty_score: silent && silenceOk }, ctrl.signal)
+      const request: RenderRequest = mode === 'synth'
+        ? { accompaniment_mode: 'synth' as const, soundfont_id: soundFontId, reviewed: true, allow_empty_score: silent && silenceOk }
+        : { accompaniment_mode: 'demucs_no_vocals' as const, reviewed: true, allow_empty_score: false }
+      const res = await renderRevision(revisionId, request, ctrl.signal)
       if (disposed.current || ctrl.signal.aborted) return
       if (res.package) {
         setPackageId(res.package.id)
@@ -275,7 +298,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
         return
       }
       if (!res.job) throw new ApiError(500, 'internal_error', 'empty render result')
-      track(res.job.id, pollMs)
+      track(res.job.id, pollMs, res.render_config_hash)
     } catch (err) {
       if (isAbort(err) || disposed.current) return
       handleAuth(err)
@@ -307,7 +330,7 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
       await retryJob(jobId)
       if (disposed.current) return
       setProgress(0)
-      track(jobId, pollMs)
+      track(jobId, pollMs, renderConfigHashRef.current)
     } catch (err) {
       if (disposed.current) return
       handleAuth(err)
@@ -338,33 +361,47 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
       >
         <h2 id={`${ids}-title`}>Публикация пакета</h2>
         <p className="muted">
-          Будет отрендерена и опубликована текущая ревизия: синтезированный аккомпанемент, видео и тайминг текста.
+          Будет отрендерена и опубликована текущая ревизия: выбранный аккомпанемент, видео и тайминг текста.
           {dirty && ' Несохранённые правки сначала будут сохранены.'}
         </p>
 
-        <div className="field">
-          <label htmlFor={`${ids}-sf`}>SoundFont</label>
-          <select
-            id={`${ids}-sf`}
-            value={soundFontId}
-            onChange={(e) => setSoundFontId(e.target.value)}
-            disabled={busy || !soundFonts?.length}
-          >
-            <option value="">{soundFonts?.length === 0 ? 'Нет загруженных SoundFont' : 'Выберите SoundFont'}</option>
-            {soundFonts?.map((sf) => (
-              <option key={sf.id} value={sf.id}>
-                {sf.name} {sf.version}
-              </option>
-            ))}
-          </select>
-          {sfError && <span className="field-error">Не удалось загрузить список SoundFont</span>}
-        </div>
+        <fieldset className="publish-mode">
+          <legend>Аккомпанемент</legend>
+          <label className="inline-field">
+            <input type="radio" name={`${ids}-mode`} checked={mode === 'synth'} disabled={busy} onChange={() => selectMode('synth')} />
+            {accompanimentLabels.synth}
+          </label>
+          <label className="inline-field">
+            <input type="radio" name={`${ids}-mode`} checked={mode === 'demucs_no_vocals'} disabled={busy} onChange={() => selectMode('demucs_no_vocals')} />
+            {accompanimentLabels.demucs_no_vocals}
+          </label>
+        </fieldset>
+
+        {mode === 'synth' && (
+          <div className="field">
+            <label htmlFor={`${ids}-sf`}>SoundFont</label>
+            <select
+              id={`${ids}-sf`}
+              value={soundFontId}
+              onChange={(e) => setSoundFontId(e.target.value)}
+              disabled={busy || !soundFonts?.length}
+            >
+              <option value="">{soundFonts?.length === 0 ? 'Нет загруженных SoundFont' : 'Выберите SoundFont'}</option>
+              {soundFonts?.map((sf) => (
+                <option key={sf.id} value={sf.id}>
+                  {sf.name} {sf.version}
+                </option>
+              ))}
+            </select>
+            {sfError && <span className="field-error">Не удалось загрузить список SoundFont</span>}
+          </div>
+        )}
 
         <label className="publish-check">
           <input type="checkbox" checked={reviewed} disabled={busy} onChange={(e) => setReviewed(e.target.checked)} />
           Я прослушал(а) предпросмотр и проверил(а) ноты, текст и тайминг
         </label>
-        {silent && (
+        {mode === 'synth' && silent && (
           <label className="publish-check">
             <input type="checkbox" checked={silenceOk} disabled={busy} onChange={(e) => setSilenceOk(e.target.checked)} />
             Тишина намеренная: в партитуре нет слышимых нот, опубликовать без аккомпанемента
