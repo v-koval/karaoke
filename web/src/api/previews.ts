@@ -25,6 +25,7 @@ export interface SeparatedPreviewRequest {
   start_ms: number
   end_ms: number
   accompaniment_mode: 'demucs_no_vocals'
+  soundfont_id?: never
 }
 
 export type PreviewRequest = SynthPreviewRequest | SeparatedPreviewRequest
@@ -34,6 +35,7 @@ interface LegacySynthPreviewRequest {
   start_ms: number
   end_ms: number
   soundfont_id: string
+  accompaniment_mode?: never
 }
 
 export interface PreviewResult {

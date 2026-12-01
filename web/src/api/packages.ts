@@ -44,6 +44,7 @@ export interface SeparatedRenderRequest {
   accompaniment_mode: 'demucs_no_vocals'
   reviewed: boolean
   allow_empty_score: false
+  soundfont_id?: never
 }
 
 export type RenderRequest = SynthRenderRequest | SeparatedRenderRequest
@@ -53,6 +54,7 @@ interface LegacySynthRenderRequest {
   soundfont_id: string
   reviewed: boolean
   allow_empty_score: boolean
+  accompaniment_mode?: never
 }
 
 export interface RenderJobRef {

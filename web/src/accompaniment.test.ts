@@ -174,3 +174,59 @@ describe('mode-aware package response', () => {
     expect(separated).not.toHaveProperty('soundfont_id')
   })
 })
+
+// These controls are typechecked by tsc but intentionally never executed.
+// Predeclared variables prove the constraints cannot be bypassed structurally.
+function compileTimePreviewRequestControls(): void {
+  const validSeparated = {
+    start_ms: 1000,
+    end_ms: 2000,
+    accompaniment_mode: 'demucs_no_vocals',
+  } as const
+  const validSeparatedUnion: PreviewRequest = validSeparated
+  requestPreview(REVISION, validSeparatedUnion)
+
+  const validLegacy = { start_ms: 1000, end_ms: 2000, soundfont_id: SOUNDFONT }
+  requestPreview(REVISION, validLegacy)
+
+  const separatedWithSoundfont = { ...validSeparated, soundfont_id: SOUNDFONT }
+  // @ts-expect-error separated previews prohibit soundfont_id on predeclared variables
+  const rejectedSeparated: PreviewRequest = separatedWithSoundfont
+  // @ts-expect-error neither request overload accepts a separated preview with soundfont_id
+  requestPreview(REVISION, separatedWithSoundfont)
+  void rejectedSeparated
+
+  const legacyWithMode = { ...validLegacy, accompaniment_mode: 'original_with_vocals' } as const
+  // @ts-expect-error an invalid accompaniment mode is not a PreviewRequest
+  const rejectedLegacy: PreviewRequest = legacyWithMode
+  // @ts-expect-error the legacy overload cannot smuggle an accompaniment mode through structural typing
+  requestPreview(REVISION, legacyWithMode)
+  void rejectedLegacy
+}
+
+function compileTimeRenderRequestControls(): void {
+  const validSeparated = {
+    accompaniment_mode: 'demucs_no_vocals',
+    reviewed: true,
+    allow_empty_score: false,
+  } as const
+  const validSeparatedUnion: RenderRequest = validSeparated
+  renderRevision(REVISION, validSeparatedUnion)
+
+  const validLegacy = { soundfont_id: SOUNDFONT, reviewed: true, allow_empty_score: false }
+  renderRevision(REVISION, validLegacy)
+
+  const separatedWithSoundfont = { ...validSeparated, soundfont_id: SOUNDFONT }
+  // @ts-expect-error separated renders prohibit soundfont_id on predeclared variables
+  const rejectedSeparated: RenderRequest = separatedWithSoundfont
+  // @ts-expect-error neither request overload accepts a separated render with soundfont_id
+  renderRevision(REVISION, separatedWithSoundfont)
+  void rejectedSeparated
+
+  const legacyWithMode = { ...validLegacy, accompaniment_mode: 'original_with_vocals' } as const
+  // @ts-expect-error an invalid accompaniment mode is not a RenderRequest
+  const rejectedLegacy: RenderRequest = legacyWithMode
+  // @ts-expect-error the legacy overload cannot smuggle an accompaniment mode through structural typing
+  renderRevision(REVISION, legacyWithMode)
+  void rejectedLegacy
+}
