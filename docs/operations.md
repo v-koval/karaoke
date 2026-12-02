@@ -120,6 +120,38 @@ duplicate_soundfont`. `ensure_soundfont` in `worker/tests/test_real_pipeline.py`
 and `ensureSoundFont` in `web/e2e/support/realStack.ts` are working examples.
 Uploads are capped by `KARAOKE_MAX_SOUNDFONT_BYTES` (2 GiB).
 
+## Accompaniment modes
+
+Preview and publication each offer **Синтез** (`synth`) and **Оригинал без
+вокала** (`demucs_no_vocals`). The initial choice in a fresh browser is synth;
+the last explicit accompaniment choice is kept only in that browser's local
+storage. It is not a server setting and is never shared with another user or
+device. The preview and publication dialogs have their own visible selection;
+always confirm the intended mode before rendering.
+
+* Synth requires the selected immutable SoundFont and renders the edited score.
+  It publishes format 1. Note and General MIDI program edits change its audio.
+* Separated mode requires no SoundFont and does not use the score to make
+  audio. It mixes only the persisted, source-bound drums/bass/other Demucs
+  stems with `demucs-no-vocals-f32sum-alimiter-1db-v1` and publishes format 2.
+  Score-only edits, including an empty score, leave the separated PCM unchanged
+  but still produce score MIDI/MusicXML, lyrics and visualizer exports.
+* **Оригинал с вокалом** is an editor-only reference for comparison. It is not
+  an accompaniment mode and cannot be published. There is no package-player
+  mode switch, vocal-volume slider, runtime stem mixing or fallback from a
+  failed separated render to synth/original audio.
+* Demucs separation can leave audible residual vocals in the non-vocal stems.
+  This is expected model behavior, not a reason to substitute another audio
+  path. Working stems are private and are never exposed as public package or
+  browser endpoints.
+
+A separated request whose revision has no valid separation for its current
+source fails with `409 separation_unavailable`; it does not silently use stale
+stems. Retry the failed job to reuse the same source-bound stems and exact
+configuration. To obtain new stems, upload the source again to start a new
+pipeline and create a new request/revision; changing only the score does not
+rerun Demucs. Cancellation, expiry and failed verification publish no package.
+
 ## Limits
 
 | Limit | Default | Setting |
@@ -281,6 +313,66 @@ Concurrent completions of the same cover bytes share one asset.
 
 ## Real acceptance
 
+Use a new isolated Compose project, unused ports and credentials outside git.
+The generated fixtures are the only songs used by acceptance. Never point these
+commands at the default stand or another user's project, and stop the isolated
+project without `-v` so its volumes are not deleted.
+
+The current matrix covers both fixtures (`ru-audio.wav` and `en-video.mp4`) in
+both modes. API acceptance runs four full pipelines: format 1 synth and format
+2 separated for each fixture. Separated cases fetch the exact three private
+stem objects with acceptance-only MinIO credentials, independently compute the
+canonical mix, compare preview/FLAC/final audio, verify v2 manifests and ZIPs,
+and publish an empty-score child whose PCM is unchanged. Browser acceptance
+runs four Chromium flows and explicit Firefox/WebKit playback for every
+fixture/mode result (13 tests including SoundFont setup).
+
+```sh
+python scripts/generate_fixtures.py
+docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-compose.yml up -d --build
+
+# Canonical separated parser/mixer and real local FFmpeg coverage.
+uv run --locked --directory worker pytest tests/test_separated.py -q
+
+# Real FluidSynth synth cases plus separated render/preview cases.
+KARAOKE_TEST_SOUNDFONT=/path/FluidR3_GM.sf2 \
+  uv run --locked --directory worker pytest tests/test_render_real.py -m slow -q -s
+
+# Real worker recovery, including separated failure/no-package/recovery.
+KARAOKE_RECOVERY_DATABASE_URL=postgres://karaoke:…@127.0.0.1:15534/karaoke \
+KARAOKE_RECOVERY_S3_ENDPOINT=http://127.0.0.1:9210 \
+KARAOKE_RECOVERY_S3_ACCESS_KEY=karaoke KARAOKE_RECOVERY_S3_SECRET_KEY=… \
+  uv run --locked --directory worker pytest tests/test_recovery_real.py -m slow -q -s
+
+# Four API pipelines. The S3 values are for the isolated acceptance MinIO only.
+KARAOKE_ACCEPT_URL=http://localhost:18180 \
+KARAOKE_ACCEPT_ADMIN_EMAIL=… KARAOKE_ACCEPT_ADMIN_PASSWORD=… \
+KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2 \
+KARAOKE_ACCEPT_SCORE_TRANSCRIBER=basic_pitch \
+KARAOKE_ACCEPT_S3_ENDPOINT=http://127.0.0.1:9210 \
+KARAOKE_ACCEPT_S3_ACCESS_KEY=karaoke KARAOKE_ACCEPT_S3_SECRET_KEY=… \
+KARAOKE_ACCEPT_S3_BUCKET=karaoke \
+  uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
+
+# Node 22: four Chromium flows, then both modes/both fixtures in Firefox/WebKit.
+KARAOKE_REAL_URL=http://localhost:18180 \
+KARAOKE_REAL_ADMIN_EMAIL=… KARAOKE_REAL_ADMIN_PASSWORD=… \
+KARAOKE_REAL_SOUNDFONT=/path/FluidR3_GM.sf2 \
+  npm --prefix web run test:e2e:real
+
+docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-compose.yml down
+```
+
+`.github/workflows/acceptance.yml` runs the same API matrix nightly and on
+manual dispatch. Browser acceptance is not skipped merely because separated
+mode exists. The manual `score_transcriber=mr_mt3` choice remains an
+experimental score-transcriber selection independent of accompaniment mode.
+Failure artifacts contain stack logs and browser diagnostics only, never
+working stems, private MinIO credentials or downloaded user/package media.
+Fast push/PR CI does not run this slow workflow.
+
+### Historical format-1 environment and results
+
 Recorded on 2026-11-26 on the development host (12 logical CPUs, Docker
 Desktop with 16 GB RAM, Windows 11) against the final images, isolated
 Compose project `karaoke-accept` with its own volumes and ports (API 18180,
@@ -302,16 +394,16 @@ KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2 KARAOKE_ACCEPT_SCORE_TRANSCRIBER=b
 # Browser: Chromium full pipeline through the UI, then Firefox and WebKit playback
 cd web && KARAOKE_REAL_URL=http://localhost:18180 KARAOKE_REAL_ADMIN_EMAIL=… KARAOKE_REAL_ADMIN_PASSWORD=… \
 KARAOKE_REAL_SOUNDFONT=/path/FluidR3_GM.sf2 npm run test:e2e:real
-docker compose -p karaoke-accept -f deploy/docker-compose.yml down -v   # removes only this project
+docker compose -p karaoke-accept -f deploy/docker-compose.yml down   # stop only; keep this project's volumes
 ```
 
-The same sequence runs unattended in `.github/workflows/acceptance.yml`
-(nightly 02:30 UTC and on manual dispatch: Actions → real-acceptance → Run
-workflow). Scheduled runs and the default manual input use `basic_pitch`. To
-exercise the candidate without changing the default, manually dispatch with
-`score_transcriber=mr_mt3`; the workflow sets both
-`KARAOKE_SCORE_TRANSCRIBER=mr_mt3` for the new pipeline jobs and
-`KARAOKE_ACCEPT_SCORE_TRANSCRIBER=mr_mt3` for the API-level assertions.
+Historically, this format-1 sequence also ran unattended in
+`.github/workflows/acceptance.yml` (nightly 02:30 UTC and on manual dispatch:
+Actions → real-acceptance → Run workflow). Scheduled runs and the default
+manual input use `basic_pitch`. To exercise the score-model candidate without
+changing the default, manually dispatch with `score_transcriber=mr_mt3`; the
+workflow sets both `KARAOKE_SCORE_TRANSCRIBER=mr_mt3` for new pipeline jobs and
+`KARAOKE_ACCEPT_SCORE_TRANSCRIBER=mr_mt3` for API assertions.
 
 For a local candidate run, create another isolated Compose project (for
 example `karaoke-accept-mr-mt3`) with its own env file and unused API, MinIO
@@ -328,18 +420,16 @@ or mutate an existing user's Compose project. Stop only the isolated project
 after collecting its local evidence, without deleting its volumes.
 
 The workflow regenerates both fixtures, builds the images, writes masked
-per-run credentials outside the workspace (no repository secret is needed),
-fetches FluidR3_GM from Debian's `fluid-soundfont-gm` inside a pinned
-container at run time (never committed, cached or uploaded), and runs the
-real worker recovery and both API-level pipeline cases. The baseline also
-runs the real UI suite including WebKit. Manual `mr_mt3` dispatch deliberately
-skips the browser suite until candidate default rollout because its Chromium
-editor flow currently targets the baseline-specific "Other" track. The
-workflow uploads traces and stack logs on failure and always removes the
-stack. Fast push/PR CI does not run it. The workflow was
-validated with actionlint 1.7.7 but has not run on GitHub from this host.
+per-run credentials outside the workspace (no repository secret is needed) and
+fetches FluidR3_GM from Debian's `fluid-soundfont-gm` inside a pinned container
+at run time (never committed, cached or uploaded). It runs real worker
+recovery, all four API pipeline cases and the real UI suite for both
+accompaniment formats, including WebKit. It uploads traces and stack logs on
+failure and always stops the isolated stack without deleting its volumes. Fast
+push/PR CI does not run it. The workflow was validated with actionlint 1.7.7
+but has not run on GitHub from this host.
 
-### Results
+### Previous format-1 results
 
 Latest run (final whole-branch remediation, rebuilt images, fresh stack
 volumes, same URL-significant database password): fixture smoke plus

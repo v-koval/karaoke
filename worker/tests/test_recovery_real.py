@@ -27,6 +27,7 @@ Run (PostgreSQL role with CREATEDB, MinIO, Go, FFmpeg on PATH):
 from __future__ import annotations
 
 import http.client
+import json
 import math
 import os
 import secrets
@@ -48,7 +49,7 @@ from karaoke_worker import pipeline
 from karaoke_worker.api_client import ApiClient, ClientConfig, LeaseLost
 from karaoke_worker.main import Dispatcher, run_forever
 
-from .test_real_pipeline import Api, _put
+from .test_real_pipeline import Api, MIX_VERSION, _put
 
 pytestmark = pytest.mark.slow
 
@@ -314,6 +315,11 @@ def ingest_dispatcher(client: ApiClient, tmp: Path) -> Dispatcher:
     return Dispatcher(client, {"ingest": handlers["ingest"]}, heartbeat_interval=5)
 
 
+def render_dispatcher(client: ApiClient, tmp: Path) -> Dispatcher:
+    handlers = pipeline.make_handlers(pipeline.Settings(workspace_root=tmp))
+    return Dispatcher(client, {"render_package": handlers["render_package"]}, heartbeat_interval=5)
+
+
 def run_until(client: ApiClient, dispatcher: Dispatcher, done, timeout: float = 120.0) -> None:
     """run_forever in a thread until done() is true (checked every 0.5 s)."""
     config = client.config
@@ -424,6 +430,80 @@ def test_invalid_media_fails_once_with_a_structured_nonretryable_error(stack, tm
     assert other.claim(["ingest"]) is None
     other.close()
     assert stack.sql("SELECT attempts FROM jobs WHERE id = %s::uuid", job_id)[0][0] == 1
+
+
+def test_separated_render_storage_failures_publish_nothing_before_recovery(stack, tmp_path):
+    """Real separated render retries its exact stem download without partial publication."""
+    pid, _ = stack.upload(tone_wav())
+    source_key, source_sha = stack.sql("SELECT storage_key, sha256 FROM sources WHERE production_id = %s::uuid", pid)[0]
+    separation_hash = secrets.token_hex(32)
+    stack.sql("INSERT INTO jobs (production_id, kind, input_hash, input, parameters, created_at, available_at) VALUES "
+              "(%s::uuid, 'separate', %s, %s::jsonb, %s::jsonb, '1970-01-01', '1970-01-01')",
+              pid, separation_hash, json.dumps({"source_key": source_key}), json.dumps({"demucs_model": "htdemucs"}))
+    separate_client = stack.worker("worker-separated-input")
+    separate_job = separate_client.claim(["separate"])
+    assert separate_job is not None and separate_job.production_id == pid
+    descriptors = {}
+    for name in ("drums", "bass", "other", "vocals"):
+        path = tmp_path / f"{name}.wav"
+        path.write_bytes(tone_wav())
+        key = f"productions/{pid}/working/separate/{separation_hash}/{name}.wav"
+        descriptors[name] = separate_client.upload(separate_job, key, path, "audio/wav", kind=f"stem_{name}")
+    separate_client.close()
+    output = {"model": "htdemucs", **descriptors}
+    stack.sql("UPDATE jobs SET status='succeeded', output=%s::jsonb, completed_at=now(), lease_owner=NULL, "
+              "lease_token_hash=NULL, lease_expires_at=NULL WHERE id=%s::uuid", json.dumps(output), separate_job.id)
+
+    score = {"schema_version": 1, "duration_ms": 2000, "ppq": 480, "tempos": [{"time_ms": 0, "bpm": 120.0}],
+             "tracks": [{"id": "8b2c7048-23ef-45aa-9767-efabf17fbf55", "name": "Empty", "kind": "pitched",
+                         "channel": 0, "program": 0, "volume": 110, "pan": 64, "muted": False, "notes": []}]}
+    lyrics = {"schema_version": 1, "duration_ms": 2000, "language": "en", "lines": []}
+    visualizer = {"schema_version": 1, "theme": "dark", "background": "#101828", "foreground": "#F4F4F5", "show_wave": True}
+    revision_id = stack.sql(
+        "INSERT INTO revisions (production_id, number, version, score, lyrics, visualizer, created_by, source_sha256) "
+        "SELECT p.id, 1, 1, %s::jsonb, %s::jsonb, %s::jsonb, p.created_by, s.sha256 FROM productions p "
+        "JOIN sources s ON s.production_id=p.id WHERE p.id=%s::uuid RETURNING id::text",
+        json.dumps(score), json.dumps(lyrics), json.dumps(visualizer), pid)[0][0]
+    stack.sql("UPDATE sources SET media_kind='audio', duration_ms=2000 WHERE production_id=%s::uuid", pid)
+    stack.sql("UPDATE productions SET status='needs_editing', duration_ms=2000, current_revision_id=%s::uuid WHERE id=%s::uuid",
+              revision_id, pid)
+    render = stack.staff.json("POST", f"/v1/revisions/{revision_id}/render",
+                              {"accompaniment_mode": "demucs_no_vocals", "reviewed": True, "allow_empty_score": False})
+    job_id = render["job"]["id"]
+
+    stem_get = stack.proxy.fail(lambda m, p: m == "GET" and "/drums.wav" in p and "X-Amz-Signature" in p, 503, 2)
+    client = stack.worker("worker-separated-recovery")
+    failures = []
+    real_fail = client.fail
+
+    def recording_fail(job, error):
+        answer = real_fail(job, error)
+        failures.append((error.code, error.retryable, answer))
+        # Neither a retryable failure nor its staging artifacts can create a
+        # final package row/object. The API publishes only after full verification.
+        assert stack.sql("SELECT count(*) FROM packages WHERE production_id=%s::uuid", pid)[0][0] == 0
+        assert stack.sql("SELECT count(*) FROM assets WHERE production_id=%s::uuid AND storage_key LIKE 'packages/%%'", pid)[0][0] == 0
+        return answer
+
+    client.fail = recording_fail
+    state = lambda: stack.sql("SELECT status::text, attempts FROM jobs WHERE id=%s::uuid", job_id)[0]  # noqa: E731
+    run_until(client, render_dispatcher(client, tmp_path / "render"), lambda: state()[0] in ("succeeded", "failed"), timeout=180)
+    assert stem_get["hits"] == 2
+    assert [(code, retryable) for code, retryable, _ in failures] == [("storage_unavailable", True)] * 2
+    assert state() == ("succeeded", 3)
+    stored_output = stack.sql("SELECT output FROM jobs WHERE id=%s::uuid", job_id)[0][0]
+    package_id = stored_output["published_package_id"]
+    package = stack.staff.json("GET", f"/v1/packages/{package_id}")
+    manifest = package["manifest"]
+    assert package["accompaniment_mode"] == "demucs_no_vocals" and manifest["format_version"] == 2
+    assert manifest["accompaniment"]["mix_version"] == MIX_VERSION
+    assert manifest["accompaniment"]["stems"] == {name: {"sha256": descriptors[name]["sha256"],
+                                                        "size_bytes": descriptors[name]["size_bytes"]}
+                                                  for name in ("drums", "bass", "other")}
+    assert "soundfont" not in manifest and "storage_key" not in json.dumps(manifest)
+    assert stack.sql("SELECT count(*) FROM packages WHERE production_id=%s::uuid", pid)[0][0] == 1
+    assert stack.sql("SELECT count(*) FROM assets WHERE production_id=%s::uuid AND storage_key LIKE 'packages/%%'", pid)[0][0] == 10
+    print(f"[separated recovery] two storage failures, no partial package; attempt 3 published {package_id}")
 
 
 def test_cleanup_continues_after_a_failing_step_and_reports_it():

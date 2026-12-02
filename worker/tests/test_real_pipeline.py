@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -33,7 +34,9 @@ import subprocess
 import time
 import uuid
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote, urlsplit
 
 import httpx
 import numpy as np
@@ -51,6 +54,10 @@ CASES = [("ru-audio.wav", "audio/wav", "ru", "audio"), ("en-video.mp4", "video/m
 PACKAGE_PATHS = {"cover.jpg", "audio/accompaniment.flac", "audio/accompaniment.m4a", "video/final.mp4", "score/score.mid",
                  "score/score.musicxml", "lyrics/cues.vtt", "lyrics/words.json", "visualizer.json"}
 PIPELINE = ["ingest", "separate", "transcribe_lyrics", "transcribe_score"]
+STEM_NAMES = ("drums", "bass", "other")
+MIX_VERSION = "demucs-no-vocals-f32sum-alimiter-1db-v1"
+LIMITER_CEILING = 0.8912509381337456  # 10 ** (-1 / 20): -1 dBFS
+SAMPLE_RATE = 44100
 
 
 def _require(name: str) -> str:
@@ -96,6 +103,65 @@ class Api:
 def _put(ticket: dict, body: bytes) -> None:
     r = httpx.request(ticket["method"], ticket["url"], headers=ticket["headers"], content=body, timeout=600)
     assert r.status_code == 200, f"PUT {r.status_code} {r.text[:200]}"
+
+
+def private_stem_bytes(storage_key: str) -> bytes:
+    """Read one exact working stem with acceptance-only MinIO credentials.
+
+    The API intentionally has no staff/working-stem download route. This small
+    SigV4 GET keeps the test on the same private S3 path as the worker without
+    granting the worker or browser any new capability or logging credentials.
+    """
+    endpoint = _require("KARAOKE_ACCEPT_S3_ENDPOINT").rstrip("/")
+    access = _require("KARAOKE_ACCEPT_S3_ACCESS_KEY")
+    secret = _require("KARAOKE_ACCEPT_S3_SECRET_KEY")
+    bucket = os.environ.get("KARAOKE_ACCEPT_S3_BUCKET", "karaoke")
+    region = os.environ.get("KARAOKE_ACCEPT_S3_REGION", "us-east-1")
+    now = datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    day = now.strftime("%Y%m%d")
+    payload_hash = hashlib.sha256(b"").hexdigest()
+    uri = "/" + quote(f"{bucket}/{storage_key}", safe="/-_.~")
+    host = urlsplit(endpoint).netloc
+    signed_headers = "host;x-amz-content-sha256;x-amz-date"
+    canonical_headers = f"host:{host}\nx-amz-content-sha256:{payload_hash}\nx-amz-date:{amz_date}\n"
+    canonical = "\n".join(["GET", uri, "", canonical_headers, signed_headers, payload_hash])
+    scope = f"{day}/{region}/s3/aws4_request"
+    to_sign = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+
+    def sign(key: bytes, value: str) -> bytes:
+        return hmac.new(key, value.encode(), hashlib.sha256).digest()
+
+    date_key = sign(("AWS4" + secret).encode(), day)
+    region_key = sign(date_key, region)
+    service_key = sign(region_key, "s3")
+    signing_key = sign(service_key, "aws4_request")
+    signature = hmac.new(signing_key, to_sign.encode(), hashlib.sha256).hexdigest()
+    headers = {
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+        "Authorization": f"AWS4-HMAC-SHA256 Credential={access}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+    }
+    response = httpx.get(endpoint + uri, headers=headers, timeout=120)
+    assert response.status_code == 200, f"private stem GET failed with HTTP {response.status_code}"
+    return response.content
+
+
+def fetch_actual_stems(separation_output: dict, directory: Path) -> dict[str, Path]:
+    directory.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name in STEM_NAMES:
+        descriptor = separation_output[name]
+        assert set(descriptor) == {"kind", "storage_key", "mime", "size_bytes", "sha256"}
+        assert descriptor["kind"] == f"stem_{name}" and descriptor["mime"] == "audio/wav"
+        assert descriptor["storage_key"].endswith(f"/{name}.wav")
+        body = private_stem_bytes(descriptor["storage_key"])
+        assert len(body) == descriptor["size_bytes"]
+        assert hashlib.sha256(body).hexdigest() == descriptor["sha256"]
+        path = directory / f"{name}.wav"
+        path.write_bytes(body)
+        paths[name] = path
+    return paths
 
 
 def ensure_soundfont(api: Api, path: Path) -> dict:
@@ -160,6 +226,51 @@ def pcm(path: Path, rate: int = 16000) -> np.ndarray:
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"],
                          check=True, capture_output=True).stdout
     return np.frombuffer(raw, dtype="<f4").astype(np.float64)
+
+
+def reference_no_vocals_mix(stems: dict[str, Path], output: Path, *, start_ms: int, duration_ms: int) -> Path:
+    """Independent acceptance implementation of the published mix contract.
+
+    This deliberately invokes FFmpeg directly instead of calling worker code:
+    float stem decoding, equal unnormalized weights, the canonical limiter and
+    sample-exact absolute trim/pad. Neither vocals nor the full source is an
+    input, so agreement with the package proves its audio provenance.
+    """
+    start_frames = (start_ms * SAMPLE_RATE + 500) // 1000
+    frames = (duration_ms * SAMPLE_RATE + 500) // 1000
+    command = ["ffmpeg", "-nostdin", "-y"]
+    for name in STEM_NAMES:
+        command.extend(["-i", str(stems[name])])
+    chains = [
+        f"[{index}:a]aresample=44100,aformat=sample_fmts=flt:channel_layouts=stereo,"
+        f"atrim=start_sample={start_frames},asetpts=PTS-STARTPTS[{name}]"
+        for index, name in enumerate(STEM_NAMES)
+    ]
+    chains.append(
+        "[drums][bass][other]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0:weights=1 1 1,"
+        f"alimiter=limit={LIMITER_CEILING}:level=false:attack=5:release=50:latency=true,"
+        "aresample=44100,aformat=sample_fmts=s16:channel_layouts=stereo,"
+        f"apad=whole_len={frames},atrim=end_sample={frames}[reference]"
+    )
+    output.parent.mkdir(parents=True, exist_ok=True)
+    command.extend(["-filter_complex", ";".join(chains), "-map", "[reference]", "-c:a", "pcm_s16le", str(output)])
+    subprocess.run(command, check=True, capture_output=True, timeout=300)
+    assert len(pcm(output, SAMPLE_RATE)) == frames
+    return output
+
+
+def assert_reference_audio(actual: Path, reference: Path, label: str, *, minimum_correlation: float = 0.999,
+                           maximum_difference: float = 0.05) -> dict:
+    got, want = pcm(actual, SAMPLE_RATE), pcm(reference, SAMPLE_RATE)
+    assert len(got) > 0 and abs(len(got) - len(want)) <= 2048, (label, len(got), len(want))
+    corr = correlation(got, want)
+    difference = relative_difference(got, want)
+    assert corr > minimum_correlation, (label, corr, difference)
+    # AAC quantization can differ by a few percent in RMS even at correlation
+    # >0.999; lossless callers can request a tighter difference bound.
+    assert difference < maximum_difference, (label, corr, difference)
+    return {"label": label, "correlation": corr, "relative_difference": difference,
+            "actual_frames": len(got), "reference_frames": len(want)}
 
 
 def correlation(a: np.ndarray, b: np.ndarray) -> float:
@@ -303,7 +414,8 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     # Editor edits as child revisions (what the UI autosave sends), each
     # rendered as a preview with the same SoundFont and range, so the edits'
     # effect on the synthesized audio is measured against the unedited draft.
-    range_ms = {"start_ms": 0, "end_ms": min(5_000, rev["score"]["duration_ms"]), "soundfont_id": soundfont["id"]}
+    range_ms = {"start_ms": 0, "end_ms": min(5_000, rev["score"]["duration_ms"]), "accompaniment_mode": "synth",
+                "soundfont_id": soundfont["id"]}
 
     def save(parent: dict, score: dict, lyrics: dict, summary: str) -> dict:
         child = api.json("POST", f"/v1/revisions/{parent['id']}/children", {"base_version": parent["version"], "score": score,
@@ -347,7 +459,8 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     assert httpx.get(original, timeout=60).content == body
 
     # Reviewed render and publication.
-    render = api.json("POST", f"/v1/revisions/{child['id']}/render", {"soundfont_id": soundfont["id"], "reviewed": True,
+    render = api.json("POST", f"/v1/revisions/{child['id']}/render", {"accompaniment_mode": "synth",
+                                                                      "soundfont_id": soundfont["id"], "reviewed": True,
                                                                       "allow_empty_score": False})
     rjob = wait_job(api, pid, render["job"]["id"], 1800)
     timings["render_package"] = seconds(rjob)
@@ -355,6 +468,8 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
     pkg_id = rjob["output"]["published_package_id"]
     pkg = api.json("GET", f"/v1/packages/{pkg_id}")
     manifest = pkg["manifest"]
+    assert pkg["accompaniment_mode"] == "synth" and pkg["soundfont_id"] == soundfont["id"]
+    assert manifest["format_version"] == 1 and "accompaniment" not in manifest
     assert "mr_mt3.mid" not in {Path(f["path"]).name for f in manifest["files"]}
     validate_contract("manifest", manifest)
     assert manifest["revision_id"] == child["id"] and manifest["language"] == language
@@ -412,3 +527,193 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
               "corr_final_synth": round(with_synth, 4), "corr_final_source": round(with_source, 4),
               "audio_relative_difference": {k: round(v, 4) for k, v in audio_diff.items()}}
     print("ACCEPTANCE " + json.dumps(report, ensure_ascii=False), flush=True)
+
+
+def verify_separated_package(api: Api, package_id: str, revision: dict, separation_output: dict,
+                             stems: dict[str, Path], directory: Path, media_kind: str) -> tuple[dict, dict, list[dict]]:
+    """Verify a real v2 publication, its ZIP and its audio against the exact stems."""
+    pkg = api.json("GET", f"/v1/packages/{package_id}")
+    manifest = pkg["manifest"]
+    assert pkg["accompaniment_mode"] == "demucs_no_vocals" and not pkg.get("soundfont_id")
+    assert manifest["format_version"] == 2 and manifest["package_id"] == package_id
+    assert manifest["revision_id"] == revision["id"]
+    assert set(manifest) == {"format_version", "package_id", "revision_id", "title", "artist", "language",
+                             "duration_ms", "accompaniment", "renderer_versions", "files"}
+    validate_contract("manifest_v2", manifest)
+    accompaniment = manifest["accompaniment"]
+    assert set(accompaniment) == {"mode", "demucs_model", "mix_version", "stems"}
+    assert accompaniment["mode"] == "demucs_no_vocals"
+    assert accompaniment["demucs_model"] == separation_output["model"] == "htdemucs"
+    assert accompaniment["mix_version"] == MIX_VERSION
+    assert accompaniment["stems"].keys() == set(STEM_NAMES)
+    for name in STEM_NAMES:
+        actual = separation_output[name]
+        assert accompaniment["stems"][name] == {"sha256": actual["sha256"], "size_bytes": actual["size_bytes"]}
+    assert manifest["renderer_versions"]["worker_format"] == "2"
+    assert manifest["renderer_versions"]["mix"] == MIX_VERSION
+    assert "fluidsynth" not in manifest["renderer_versions"]
+
+    def no_private_provenance(value):
+        if isinstance(value, dict):
+            for key, child in value.items():
+                assert key.casefold() not in {"soundfont", "soundfont_id", "storage_key", "storage_keys", "vocals"}
+                no_private_provenance(child)
+        elif isinstance(value, list):
+            for child in value:
+                no_private_provenance(child)
+
+    no_private_provenance(manifest)
+    assert "/working/" not in json.dumps(manifest) and "sources/" not in json.dumps(manifest)
+    assert {f["path"] for f in manifest["files"]} == PACKAGE_PATHS and len(manifest["files"]) == 9
+
+    directory.mkdir(parents=True, exist_ok=True)
+    files = {}
+    for entry in manifest["files"]:
+        data = api.signed_get(f"/v1/packages/{package_id}/files/{entry['path']}")
+        assert len(data) == entry["size_bytes"] and hashlib.sha256(data).hexdigest() == entry["sha256"], entry["path"]
+        files[entry["path"]] = data
+        target = directory.joinpath(*entry["path"].split("/"))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+
+    download = api.get(f"/v1/packages/{package_id}/download")
+    assert download.status_code == 200, download.text
+    with zipfile.ZipFile(io.BytesIO(download.content)) as zipped:
+        assert sorted(zipped.namelist()) == sorted(["manifest.json", *PACKAGE_PATHS])
+        manifest_bytes = zipped.read("manifest.json")
+        assert json.loads(manifest_bytes) == manifest
+        for entry in manifest["files"]:
+            info = zipped.getinfo(entry["path"])
+            assert not info.is_dir() and info.file_size == entry["size_bytes"]
+            assert hashlib.sha256(zipped.read(entry["path"])).hexdigest() == entry["sha256"]
+
+    # Score, caption timing and visualizer documents come from this exact revision.
+    assert json.loads(files["lyrics/words.json"]) == revision["lyrics"]
+    assert json.loads(files["visualizer.json"]) == revision["visualizer"]
+    for line in revision["lyrics"]["lines"]:
+        assert line["id"].encode() in files["lyrics/cues.vtt"]
+    assert len(files["score/score.mid"]) > 0 and len(files["score/score.musicxml"]) > 0
+
+    probe = ffprobe(directory / "video/final.mp4")
+    assert sorted((s["codec_type"], s["codec_name"]) for s in probe["streams"]) == [("audio", "aac"), ("video", "h264")]
+    video = next(s for s in probe["streams"] if s["codec_type"] == "video")
+    audio = next(s for s in probe["streams"] if s["codec_type"] == "audio")
+    assert (video["width"], video["height"]) == ((640, 360) if media_kind == "video" else (1280, 720))
+    duration_ms = manifest["duration_ms"]
+    assert abs(float(probe["format"]["duration"]) * 1000 - duration_ms) <= 100
+    assert abs(float(audio["duration"]) * 1000 - duration_ms) <= 100
+    for name, codec in (("accompaniment.flac", "flac"), ("accompaniment.m4a", "aac")):
+        media = ffprobe(directory / "audio" / name)
+        assert [s["codec_name"] for s in media["streams"]] == [codec]
+        assert abs(float(media["format"]["duration"]) * 1000 - duration_ms) <= 100
+
+    reference = reference_no_vocals_mix(stems, directory / "control.wav", start_ms=0, duration_ms=duration_ms)
+    metrics = [
+        assert_reference_audio(directory / "audio/accompaniment.flac", reference, "FLAC vs independent stem mix",
+                               maximum_difference=0.02),
+        assert_reference_audio(directory / "video/final.mp4", directory / "audio/accompaniment.flac",
+                               "final AAC vs packaged FLAC"),
+        assert_reference_audio(directory / "video/final.mp4", reference, "final AAC vs independent stem mix"),
+    ]
+    report = {"manifest_size": len(manifest_bytes), "manifest_sha256": hashlib.sha256(manifest_bytes).hexdigest(),
+              "zip_size": len(download.content), "zip_sha256": hashlib.sha256(download.content).hexdigest()}
+    return pkg, {"files": files, "reference": reference, "report": report}, metrics
+
+
+@pytest.mark.skipif(not URL, reason="KARAOKE_ACCEPT_URL not set: no running acceptance stack")
+@pytest.mark.parametrize("fixture,mime,language,media_kind", CASES, ids=[c[0] for c in CASES])
+def test_real_cpu_separated_pipeline_to_v2_package(fixture, mime, language, media_kind, tmp_path):
+    """Upload -> Demucs -> separated preview/publication, without a SoundFont."""
+    assert shutil.which("ffprobe") and shutil.which("ffmpeg"), "ffmpeg/ffprobe are required"
+    source_path = FIXTURES / fixture
+    assert source_path.is_file(), f"{source_path} missing: run python scripts/generate_fixtures.py"
+    api = Api(URL)
+    api.login(_require("KARAOKE_ACCEPT_ADMIN_EMAIL"), _require("KARAOKE_ACCEPT_ADMIN_PASSWORD"))
+    body = source_path.read_bytes()
+    prod = api.json("POST", "/v1/productions", {"title": f"Separated {fixture} {uuid.uuid4().hex[:6]}",
+                                                "artist": "Karaoke CI", "language": language})
+    pid = prod["id"]
+    ticket = api.json("POST", f"/v1/productions/{pid}/source-upload", {"filename": fixture, "content_type": mime, "size": len(body)})
+    _put(ticket, body)
+    done = api.json("POST", f"/v1/productions/{pid}/source-complete", {"key": ticket["key"]})
+    assert done["job"]["kind"] == "ingest"
+    _, jobs = wait_for(api, pid, {"needs_editing"}, PIPELINE_TIMEOUT_S)
+    by_kind = {j["kind"]: j for j in jobs}
+    assert [j["kind"] for j in jobs] == PIPELINE and all(j["status"] == "succeeded" for j in jobs)
+    assert by_kind["ingest"]["output"]["media_kind"] == media_kind
+    separation = by_kind["separate"]["output"]
+    assert separation["model"] == "htdemucs"
+    stems = fetch_actual_stems(separation, tmp_path / "private-stems")
+
+    current = next(r for r in api.json("GET", f"/v1/productions/{pid}/revisions")["items"] if r["current"])
+    rev = api.json("GET", f"/v1/revisions/{current['id']}")
+    range_ms = {"start_ms": 0, "end_ms": min(5_000, rev["score"]["duration_ms"]),
+                "accompaniment_mode": "demucs_no_vocals"}
+    preview_job = api.json("POST", f"/v1/revisions/{rev['id']}/previews", range_ms)["job"]
+    preview_done = wait_job(api, pid, preview_job["id"], 600)
+    assert preview_done["output"]["accompaniment_mode"] == "demucs_no_vocals"
+    assert preview_done["output"]["mix_version"] == MIX_VERSION
+    assert "soundfont" not in preview_done["output"]
+    preview_url = api.json("GET", f"/v1/jobs/{preview_done['id']}/preview-url")["url"]
+    preview_response = httpx.get(preview_url, timeout=60)
+    assert preview_response.status_code == 200
+    preview_path = tmp_path / "separated-preview.m4a"
+    preview_path.write_bytes(preview_response.content)
+    preview_reference = reference_no_vocals_mix(stems, tmp_path / "preview-control.wav", start_ms=0,
+                                                duration_ms=range_ms["end_ms"])
+    preview_metric = assert_reference_audio(preview_path, preview_reference, "separated preview vs independent stem mix")
+
+    def publish(revision: dict, name: str):
+        request = {"accompaniment_mode": "demucs_no_vocals", "reviewed": True, "allow_empty_score": False}
+        render = api.json("POST", f"/v1/revisions/{revision['id']}/render", request)
+        render_job = wait_job(api, pid, render["job"]["id"], 1800)
+        wait_for(api, pid, {"published"}, 60)
+        package_id = render_job["output"]["published_package_id"]
+        return verify_separated_package(api, package_id, revision, separation, stems, tmp_path / name, media_kind)
+
+    first_pkg, first, first_metrics = publish(rev, "initial")
+
+    # A score-only child may even have no audible notes: separated audio does
+    # not depend on the score or a SoundFont, but the publication identity is new.
+    empty_score = copy.deepcopy(rev["score"])
+    for track in empty_score["tracks"]:
+        track["notes"] = []
+    child = api.json("POST", f"/v1/revisions/{rev['id']}/children", {
+        "base_version": rev["version"], "score": empty_score, "lyrics": rev["lyrics"],
+        "visualizer": rev["visualizer"], "change_summary": "acceptance: score-only empty separated revision",
+    })
+    assert child["parent_id"] == rev["id"]
+    child = api.json("GET", f"/v1/revisions/{child['id']}")
+    assert child["lyrics"] == rev["lyrics"] and child["visualizer"] == rev["visualizer"]
+
+    child_preview_job = api.json("POST", f"/v1/revisions/{child['id']}/previews", range_ms)["job"]
+    child_preview_done = wait_job(api, pid, child_preview_job["id"], 600)
+    child_url = api.json("GET", f"/v1/jobs/{child_preview_done['id']}/preview-url")["url"]
+    child_preview = tmp_path / "separated-child-preview.m4a"
+    child_response = httpx.get(child_url, timeout=60)
+    assert child_response.status_code == 200
+    child_preview.write_bytes(child_response.content)
+    np.testing.assert_array_equal(pcm(child_preview, SAMPLE_RATE), pcm(preview_path, SAMPLE_RATE))
+
+    second_pkg, second, second_metrics = publish(child, "score-only-child")
+    assert second_pkg["id"] != first_pkg["id"] and second_pkg["version"] == first_pkg["version"] + 1
+    assert second_pkg["revision_id"] == child["id"] != first_pkg["revision_id"]
+    assert second_pkg["render_config_hash"] != first_pkg["render_config_hash"]
+    assert second_pkg["manifest"]["accompaniment"] == first_pkg["manifest"]["accompaniment"]
+    assert second["files"]["audio/accompaniment.flac"] == first["files"]["audio/accompaniment.flac"]
+    np.testing.assert_array_equal(pcm(tmp_path / "score-only-child/audio/accompaniment.flac", SAMPLE_RATE),
+                                  pcm(tmp_path / "initial/audio/accompaniment.flac", SAMPLE_RATE))
+
+    import mido
+    import xml.etree.ElementTree as ET
+    midi = mido.MidiFile(file=io.BytesIO(second["files"]["score/score.mid"]))
+    assert not [m for track in midi.tracks for m in track if m.type == "note_on" and m.velocity > 0]
+    assert not ET.fromstring(second["files"]["score/score.musicxml"]).findall(".//pitch")
+    assert json.loads(second["files"]["lyrics/words.json"]) == rev["lyrics"]
+    assert json.loads(second["files"]["visualizer.json"]) == rev["visualizer"]
+
+    report = {"fixture": fixture, "production": pid, "packages": [first_pkg["id"], second_pkg["id"]],
+              "preview": preview_metric, "initial_audio": first_metrics, "score_only_audio": second_metrics,
+              "initial": first["report"], "score_only": second["report"],
+              "score_only_pcm_unchanged": True, "soundfont_used": False}
+    print("SEPARATED_ACCEPTANCE " + json.dumps(report, ensure_ascii=False), flush=True)

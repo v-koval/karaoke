@@ -1,10 +1,11 @@
 # Slow real CPU acceptance: never runs on pushes or pull requests.
 # Triggers: nightly schedule, or manually (Actions -> real-acceptance -> Run
 # workflow). It regenerates both legal fixtures, builds and starts the isolated
-# production Compose stack, and runs the real worker recovery tests, the real
-# CPU pipeline tests and, for baseline selections, the real UI suite (Chromium
-# full flow, Firefox and WebKit playback). Every credential is generated for
-# the run and masked;
+# production Compose stack, and runs the real worker recovery tests, both synth
+# and separated real CPU pipelines for both fixtures, and the real UI suite
+# (four Chromium flows, Firefox and WebKit playback of every format/fixture).
+# MR-MT3 remains an independent experimental score-model choice. Every
+# credential is generated for the run and masked;
 # no repository secret is needed. The SoundFont (FluidR3_GM, MIT) is taken from
 # Debian's fluid-soundfont-gm package inside a container at run time and never
 # stored in git, an image or an artifact.
@@ -29,7 +30,7 @@ concurrency:
 jobs:
   real-cpu:
     runs-on: ubuntu-latest
-    timeout-minutes: 150
+    timeout-minutes: 240
     env:
       COMPOSE: docker compose -p karaoke-accept -f deploy/docker-compose.yml --env-file ${{ github.workspace }}/../accept.env
     steps:
@@ -97,23 +98,26 @@ jobs:
         env:
           KARAOKE_ESPEAK_IMAGE: karaoke-worker:local
         run: uv run --locked --directory worker pytest tests/test_generate_fixtures.py -q
-      - name: Real worker recovery (restart reuse, storage faults, invalid media)
+      - name: Real worker recovery (ingest and separated render)
         env:
           KARAOKE_RECOVERY_DATABASE_URL: postgres://karaoke:${{ env.ACCEPT_DB }}@127.0.0.1:15534/karaoke
           KARAOKE_RECOVERY_S3_ENDPOINT: http://127.0.0.1:9210
           KARAOKE_RECOVERY_S3_ACCESS_KEY: karaoke
           KARAOKE_RECOVERY_S3_SECRET_KEY: ${{ env.ACCEPT_S3 }}
         run: uv run --locked --directory worker pytest tests/test_recovery_real.py -m slow -q -s
-      - name: Real CPU pipelines (API level)
+      - name: Real CPU pipelines (API level, synth and separated for both fixtures)
         env:
           KARAOKE_ACCEPT_URL: http://localhost:18180
           KARAOKE_ACCEPT_ADMIN_EMAIL: admin@acceptance.example.com
           KARAOKE_ACCEPT_ADMIN_PASSWORD: ${{ env.ACCEPT_ADMIN }}
           KARAOKE_ACCEPT_SOUNDFONT: ${{ runner.temp }}/sf/FluidR3_GM.sf2
           KARAOKE_ACCEPT_SCORE_TRANSCRIBER: ${{ inputs.score_transcriber || 'basic_pitch' }}
+          KARAOKE_ACCEPT_S3_ENDPOINT: http://127.0.0.1:9210
+          KARAOKE_ACCEPT_S3_ACCESS_KEY: karaoke
+          KARAOKE_ACCEPT_S3_SECRET_KEY: ${{ env.ACCEPT_S3 }}
+          KARAOKE_ACCEPT_S3_BUCKET: karaoke
         run: uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
-      - name: Real UI baseline (Chromium flow, Firefox and WebKit playback)
-        if: ${{ inputs.score_transcriber != 'mr_mt3' }}
+      - name: Real UI (both formats in Chromium, Firefox and WebKit)
         working-directory: web
         env:
           KARAOKE_REAL_URL: http://localhost:18180
@@ -135,6 +139,6 @@ jobs:
             ${{ runner.temp }}/stack.log
             web/e2e/.output/real/test-results
           retention-days: 7
-      - name: Remove the isolated stack
+      - name: Stop the isolated stack without deleting volumes
         if: always()
-        run: $COMPOSE down -v
+        run: $COMPOSE down

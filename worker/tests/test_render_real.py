@@ -14,9 +14,11 @@ import shutil
 import subprocess
 import time
 import uuid
+import wave
 from pathlib import Path
 
 import httpx
+import numpy as np
 import pytest
 
 from karaoke_worker import manifest as mf
@@ -26,12 +28,17 @@ from karaoke_worker.contracts import validate_contract
 from karaoke_worker.main import JobContext
 from karaoke_worker.pipeline import Settings
 
+from .test_real_pipeline import MIX_VERSION, STEM_NAMES, assert_reference_audio, reference_no_vocals_mix
+
 pytestmark = pytest.mark.slow
 
 SOUNDFONT = os.environ.get("KARAOKE_TEST_SOUNDFONT", "")
 needs_tools = pytest.mark.skipif(
     not (SOUNDFONT and Path(SOUNDFONT).is_file() and shutil.which("fluidsynth") and shutil.which("ffmpeg") and shutil.which("ffprobe")),
     reason="needs fluidsynth, ffmpeg, ffprobe and KARAOKE_TEST_SOUNDFONT")
+needs_ffmpeg = pytest.mark.skipif(
+    not (shutil.which("ffmpeg") and shutil.which("ffprobe")),
+    reason="separated real rendering needs ffmpeg and ffprobe, not FluidSynth or a SoundFont")
 
 PROD = "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f"
 REV = "8b2c7048-23ef-45aa-9767-efabf17fbf55"
@@ -69,8 +76,9 @@ VIS = {"schema_version": 1, "theme": "dark", "background": "#101828", "foregroun
 
 
 class Api:
-    def __init__(self, objects):
-        self.objects, self.puts = dict(objects), []
+    def __init__(self, objects, score=None):
+        self.objects, self.puts, self.gets = dict(objects), [], []
+        self.score = score
 
     def __call__(self, request):
         if request.url.host == "api.test":
@@ -78,14 +86,15 @@ class Api:
             if request.url.path == "/internal/v1/assets/sign":
                 return httpx.Response(200, json={"method": body["operation"], "url": "http://minio.test/" + body["key"], "headers": {}})
             if request.url.path.endswith("/revision"):
-                return httpx.Response(200, json={"id": REV, "production_id": PROD, "score": fixture_score(), "lyrics": LYRICS,
-                                                 "visualizer": VIS})
+                return httpx.Response(200, json={"id": REV, "production_id": PROD, "score": self.score or fixture_score(),
+                                                 "lyrics": LYRICS, "visualizer": VIS})
             return httpx.Response(200, json={})
         key = request.url.path.lstrip("/")
         if request.method == "PUT":
             self.puts.append(key)
             self.objects[key] = request.read()
             return httpx.Response(200)
+        self.gets.append(key)
         return httpx.Response(200, content=self.objects[key]) if key in self.objects else httpx.Response(404)
 
 
@@ -140,7 +149,7 @@ def render(tmp_path, media_kind, source_bytes):
 
 def check_package(out, label, elapsed):
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
-    validate_contract("manifest", manifest)
+    validate_contract("manifest_v2" if manifest["format_version"] == 2 else "manifest", manifest)
     mf.verify_files(manifest, out)
     mp4 = ffprobe(out / "video" / "final.mp4")
     kinds = [(s["codec_type"], s["codec_name"]) for s in mp4["streams"]]
@@ -212,3 +221,152 @@ def test_real_preview_has_requested_duration(tmp_path):
     assert [s["codec_name"] for s in body["streams"]] == ["aac"]
     assert abs(float(body["streams"][0]["duration"]) * 1000 - 2500) <= 33
     print(f"\n[preview] 1200..3700 ms -> {body['streams'][0]['duration']} s, bit_rate {body['format'].get('bit_rate')}")
+
+
+def separated_material(tmp_path):
+    """Persist three known PCM stems plus a loud vocals decoy in mock storage."""
+    directory = tmp_path / "separated-inputs"
+    directory.mkdir(parents=True, exist_ok=True)
+    separation_hash = "ab" * 32
+    objects, descriptors, stems = {}, {}, {}
+    time_axis = np.arange(DURATION * 44100 // 1000) / 44100
+    for name, frequency, amplitude in (("drums", 220, 0.12), ("bass", 330, 0.10), ("other", 440, 0.08)):
+        samples = np.rint(amplitude * np.sin(2 * np.pi * frequency * time_axis) * 32767).astype("<i2")
+        path = directory / f"{name}.wav"
+        with wave.open(str(path), "wb") as out:
+            out.setnchannels(2)
+            out.setsampwidth(2)
+            out.setframerate(44100)
+            out.writeframes(np.repeat(samples[:, None], 2, axis=1).tobytes())
+        body = path.read_bytes()
+        key = f"productions/{PROD}/working/separate/{separation_hash}/{name}.wav"
+        objects[key] = body
+        descriptors[name] = {"kind": f"stem_{name}", "storage_key": key, "mime": "audio/wav",
+                             "size_bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+        stems[name] = path
+    vocals_key = f"productions/{PROD}/working/separate/{separation_hash}/vocals.wav"
+    with wave.open(str(directory / "vocals.wav"), "wb") as out:
+        out.setnchannels(2)
+        out.setsampwidth(2)
+        out.setframerate(44100)
+        loud = np.rint(0.9 * np.sin(2 * np.pi * 5000 * time_axis) * 32767).astype("<i2")
+        out.writeframes(np.repeat(loud[:, None], 2, axis=1).tobytes())
+    objects[vocals_key] = (directory / "vocals.wav").read_bytes()
+    return objects, descriptors, stems, vocals_key
+
+
+def separated_input(descriptors):
+    return {"accompaniment_mode": "demucs_no_vocals", "source_sha256": "cd" * 32,
+            "demucs_model": "htdemucs", "mix_version": MIX_VERSION, "stems": descriptors}
+
+
+def render_separated(tmp_path, media_kind, source_bytes, score=None):
+    objects, descriptors, stems, vocals_key = separated_material(tmp_path)
+    src_sha = hashlib.sha256(source_bytes).hexdigest()
+    src_key = f"sources/{PROD}/{src_sha}"
+    objects[src_key] = source_bytes
+    job_id = str(uuid.uuid4())
+    config = "c1" * 32
+    api = Api(objects, score=score)
+    job_input = {"package_id": job_id, "revision_id": REV, "render_config_hash": config, "renderer_version": "test",
+                 "source_key": src_key, "source": {"key": src_key, "sha256": src_sha, "media_kind": media_kind,
+                                                   "duration_ms": DURATION},
+                 "production": {"title": "Separated fixture", "artist": "Test", "language": "ru", "duration_ms": DURATION},
+                 "cover": None, "allow_empty_score": False, "model_versions": {},
+                 **separated_input(descriptors), "source_sha256": src_sha}
+    job = Job(id=job_id, kind="render_package", production_id=PROD, revision_id=REV, input_hash=config, attempt=1,
+              lease_token="lease", parameters={}, input=job_input)
+    client = ApiClient(ClientConfig(api_base="http://api.test", worker_token="t" * 40, worker_id="w", connect_retries=0),
+                       transport=httpx.MockTransport(api))
+    started = time.monotonic()
+    result = pipeline.make_handlers(Settings(workspace_root=tmp_path / "ws"), transcriber=object())["render_package"](
+        JobContext(job=job, client=client))
+    elapsed = time.monotonic() - started
+    out = tmp_path / "separated-out"
+    prefix = f"productions/{PROD}/working/render_package/{job_id}/"
+    for key, data in api.objects.items():
+        if key.startswith(prefix):
+            target = out.joinpath(*key[len(prefix):].split("/"))
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+    assert api.puts[-1] == prefix + "manifest.json" and len(api.puts) == 10
+    return result, out, elapsed, api, stems, descriptors, vocals_key, src_key
+
+
+@needs_ffmpeg
+@pytest.mark.parametrize("media_kind", ["audio", "video"])
+def test_real_separated_package_matches_independent_exact_stem_mix(tmp_path, media_kind):
+    source = tmp_path / f"separated-source.{ 'wav' if media_kind == 'audio' else 'mp4'}"
+    if media_kind == "audio":
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        f"sine=f=5000:d={DURATION / 1000}:sample_rate=44100", "-af", "volume=0.9", str(source)], check=True)
+        score = fixture_score()
+        for track in score["tracks"]:
+            track["notes"] = []  # empty scores are valid in separated mode
+    else:
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                        f"testsrc=s=640x360:r=25:d={DURATION / 1000}", "-f", "lavfi", "-i",
+                        f"sine=f=5000:d={DURATION / 1000}:sample_rate=44100", "-af", "volume=0.9",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(source)], check=True)
+        score = None
+    result, out, elapsed, api, stems, descriptors, vocals_key, src_key = render_separated(
+        tmp_path, media_kind, source.read_bytes(), score=score)
+    manifest = check_package(out, f"separated {media_kind} source", elapsed)
+    assert result.output["manifest"]["sha256"] == hashlib.sha256((out / "manifest.json").read_bytes()).hexdigest()
+    assert manifest["format_version"] == 2 and "soundfont" not in manifest
+    accompaniment = manifest["accompaniment"]
+    assert accompaniment["mode"] == "demucs_no_vocals" and accompaniment["demucs_model"] == "htdemucs"
+    assert accompaniment["mix_version"] == "demucs-no-vocals-f32sum-alimiter-1db-v1"
+    assert accompaniment["stems"] == {name: {"sha256": descriptors[name]["sha256"], "size_bytes": descriptors[name]["size_bytes"]}
+                                      for name in STEM_NAMES}
+    assert manifest["renderer_versions"]["worker_format"] == "2"
+    assert "fluidsynth" not in manifest["renderer_versions"]
+    assert "storage_key" not in json.dumps(manifest) and '"vocals":' not in json.dumps(manifest)
+
+    # Only exact accompaniment stems are downloaded. Video additionally reads
+    # its source for the picture; its audio is proved below against the control.
+    expected_downloads = {descriptors[name]["storage_key"] for name in STEM_NAMES}
+    if media_kind == "video":
+        expected_downloads.add(src_key)
+    assert set(api.gets) == expected_downloads and len(api.gets) == len(expected_downloads)
+    assert vocals_key not in api.gets
+    reference = reference_no_vocals_mix(stems, tmp_path / "separated-control.wav", start_ms=0, duration_ms=DURATION)
+    flac_metric = assert_reference_audio(out / "audio/accompaniment.flac", reference, "real separated FLAC vs control",
+                                         maximum_difference=0.02)
+    final_metric = assert_reference_audio(out / "video/final.mp4", reference, "real separated final AAC vs control")
+    print(f"[separated {media_kind}] audio evidence: {flac_metric}; {final_metric}")
+
+    if media_kind == "audio":
+        import mido
+        midi = mido.MidiFile(out / "score/score.mid")
+        assert not [m for track in midi.tracks for m in track if m.type == "note_on" and m.velocity > 0]
+        assert (out / "score/score.musicxml").stat().st_size > 0
+        assert (out / "lyrics/cues.vtt").stat().st_size > 0
+        assert json.loads((out / "lyrics/words.json").read_text(encoding="utf-8")) == LYRICS
+        assert json.loads((out / "visualizer.json").read_text(encoding="utf-8")) == VIS
+
+
+@needs_ffmpeg
+def test_real_separated_preview_matches_reference_and_needs_no_soundfont(tmp_path):
+    objects, descriptors, stems, vocals_key = separated_material(tmp_path)
+    api = Api(objects)
+    job_input = {"revision_id": REV, "start_ms": 1200, "end_ms": 3700, "renderer_version": "test",
+                 **separated_input(descriptors)}
+    job = Job(id=str(uuid.uuid4()), kind="render_preview", production_id=PROD, revision_id=REV, input_hash="d2" * 32,
+              attempt=1, lease_token="lease", parameters={}, input=job_input)
+    client = ApiClient(ClientConfig(api_base="http://api.test", worker_token="t" * 40, worker_id="w", connect_retries=0),
+                       transport=httpx.MockTransport(api))
+    result = pipeline.make_handlers(Settings(workspace_root=tmp_path / "ws"), transcriber=object())["render_preview"](
+        JobContext(job=job, client=client))
+    assert result.output["accompaniment_mode"] == "demucs_no_vocals" and result.output["mix_version"] == MIX_VERSION
+    assert "soundfont" not in result.output and result.output["renderer_versions"]["worker_format"] == "2"
+    path = tmp_path / "separated-preview.m4a"
+    path.write_bytes(api.objects[result.output["preview"]["storage_key"]])
+    body = ffprobe(path)
+    assert [s["codec_name"] for s in body["streams"]] == ["aac"]
+    assert abs(float(body["streams"][0]["duration"]) * 1000 - 2500) <= 33
+    assert set(api.gets) == {descriptors[name]["storage_key"] for name in STEM_NAMES}
+    assert len(api.gets) == 3 and vocals_key not in api.gets
+    reference = reference_no_vocals_mix(stems, tmp_path / "separated-preview-control.wav", start_ms=1200, duration_ms=2500)
+    metric = assert_reference_audio(path, reference, "real separated preview AAC vs control")
+    print(f"[separated preview] 1200..3700 ms; {metric}")
