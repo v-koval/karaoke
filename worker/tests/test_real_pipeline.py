@@ -7,14 +7,22 @@ downloaded and checked byte for byte. The test
 plays the editor through the same revision API the UI uses (note, General
 MIDI program and word boundary edits), renders a preview and the package,
 and validates the package (schema, hashes, sizes, durations, streams) and
-that ``final.mp4`` carries only the synthesized accompaniment.
+that ``final.mp4`` carries only the selected synthesized or separated accompaniment.
 
 Run against the acceptance stack (see docs/operations.md, "Real acceptance"):
 
     KARAOKE_ACCEPT_URL=http://localhost:18180 \\
     KARAOKE_ACCEPT_ADMIN_EMAIL=... KARAOKE_ACCEPT_ADMIN_PASSWORD=... \\
     KARAOKE_ACCEPT_SOUNDFONT=/path/FluidR3_GM.sf2 \\
+    KARAOKE_ACCEPT_S3_ENDPOINT=http://127.0.0.1:9210 \\
+    KARAOKE_ACCEPT_S3_ACCESS_KEY=karaoke KARAOKE_ACCEPT_S3_SECRET_KEY=... \\
+    KARAOKE_ACCEPT_S3_BUCKET=karaoke \\
     uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
+
+The S3 endpoint and credential variables are required by separated cases for
+private, acceptance-only reads of the persisted Demucs stems. The bucket and
+region default to ``karaoke`` and ``us-east-1`` and may be overridden with
+``KARAOKE_ACCEPT_S3_BUCKET`` and ``KARAOKE_ACCEPT_S3_REGION``.
 
 Fixtures come from ``scripts/generate_fixtures.py`` (``KARAOKE_ACCEPT_FIXTURES``,
 default ``web/e2e/fixtures``). ffmpeg/ffprobe must be on PATH. Without
@@ -29,6 +37,7 @@ import hmac
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -147,14 +156,27 @@ def private_stem_bytes(storage_key: str) -> bytes:
     return response.content
 
 
-def fetch_actual_stems(separation_output: dict, directory: Path) -> dict[str, Path]:
+def fetch_actual_stems(separation_output: dict, directory: Path, production_id: str) -> dict[str, Path]:
     directory.mkdir(parents=True, exist_ok=True)
     paths = {}
+    descriptors = {}
+    separation_hash = None
+    # Validate every private key before issuing even the first credentialed GET.
     for name in STEM_NAMES:
         descriptor = separation_output[name]
         assert set(descriptor) == {"kind", "storage_key", "mime", "size_bytes", "sha256"}
         assert descriptor["kind"] == f"stem_{name}" and descriptor["mime"] == "audio/wav"
-        assert descriptor["storage_key"].endswith(f"/{name}.wav")
+        match = re.fullmatch(
+            rf"productions/{re.escape(production_id)}/working/separate/([0-9a-f]{{64}})/{name}\.wav",
+            descriptor["storage_key"],
+        )
+        assert match, descriptor["storage_key"]
+        if separation_hash is None:
+            separation_hash = match.group(1)
+        assert match.group(1) == separation_hash, "stems do not share one separation input hash"
+        descriptors[name] = descriptor
+    for name in STEM_NAMES:
+        descriptor = descriptors[name]
         body = private_stem_bytes(descriptor["storage_key"])
         assert len(body) == descriptor["size_bytes"]
         assert hashlib.sha256(body).hexdigest() == descriptor["sha256"]
@@ -223,9 +245,45 @@ def ffprobe(path: Path) -> dict:
 
 
 def pcm(path: Path, rate: int = 16000) -> np.ndarray:
+    """Mono comparison signal retained for the legacy synthesized-audio checks."""
     raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", str(rate), "-f", "f32le", "-"],
                          check=True, capture_output=True).stdout
     return np.frombuffer(raw, dtype="<f4").astype(np.float64)
+
+
+def audio_stream(path: Path) -> dict:
+    streams = [stream for stream in ffprobe(path)["streams"] if stream["codec_type"] == "audio"]
+    assert len(streams) == 1, (path, len(streams))
+    return streams[0]
+
+
+def native_stereo_pcm(path: Path) -> np.ndarray:
+    """Decode without resampling or downmixing; input must be 44.1 kHz stereo."""
+    stream = audio_stream(path)
+    assert stream["sample_rate"] == str(SAMPLE_RATE), (path, stream.get("sample_rate"))
+    assert stream["channels"] == 2, (path, stream.get("channels"))
+    raw = subprocess.run([
+        "ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-f", "f32le", "-"
+    ], check=True, capture_output=True).stdout
+    assert len(raw) % 8 == 0, (path, len(raw))
+    return np.frombuffer(raw, dtype="<f4").reshape(-1, 2).astype(np.float64)
+
+
+def assert_lossless_stereo_equal(actual: Path, reference: Path, label: str) -> dict:
+    """Require exact native stereo PCM and exact lossless frame count."""
+    for path in (actual, reference):
+        stream = audio_stream(path)
+        assert stream["sample_fmt"] == "s16", (path, stream.get("sample_fmt"))
+        if stream.get("bits_per_raw_sample"):
+            assert int(stream["bits_per_raw_sample"]) == 16, (path, stream["bits_per_raw_sample"])
+    got, want = native_stereo_pcm(actual), native_stereo_pcm(reference)
+    for path, stream, samples in ((actual, audio_stream(actual), got), (reference, audio_stream(reference), want)):
+        if stream.get("duration_ts"):
+            assert int(stream["duration_ts"]) == len(samples), (path, stream["duration_ts"], len(samples))
+    assert got.shape == want.shape, (label, got.shape, want.shape)
+    assert np.array_equal(got, want), (label, "lossless stereo PCM differs")
+    return {"label": label, "correlation": 1.0, "relative_difference": 0.0,
+            "actual_frames": len(got), "reference_frames": len(want), "channels": 2, "sample_rate": SAMPLE_RATE}
 
 
 def reference_no_vocals_mix(stems: dict[str, Path], output: Path, *, start_ms: int, duration_ms: int) -> Path:
@@ -255,22 +313,25 @@ def reference_no_vocals_mix(stems: dict[str, Path], output: Path, *, start_ms: i
     output.parent.mkdir(parents=True, exist_ok=True)
     command.extend(["-filter_complex", ";".join(chains), "-map", "[reference]", "-c:a", "pcm_s16le", str(output)])
     subprocess.run(command, check=True, capture_output=True, timeout=300)
-    assert len(pcm(output, SAMPLE_RATE)) == frames
+    assert native_stereo_pcm(output).shape == (frames, 2)
     return output
 
 
 def assert_reference_audio(actual: Path, reference: Path, label: str, *, minimum_correlation: float = 0.999,
                            maximum_difference: float = 0.05) -> dict:
-    got, want = pcm(actual, SAMPLE_RATE), pcm(reference, SAMPLE_RATE)
+    """Codec-tolerant AAC check at native rate, independently per channel."""
+    got, want = native_stereo_pcm(actual), native_stereo_pcm(reference)
     assert len(got) > 0 and abs(len(got) - len(want)) <= 2048, (label, len(got), len(want))
-    corr = correlation(got, want)
-    difference = relative_difference(got, want)
-    assert corr > minimum_correlation, (label, corr, difference)
+    n = min(len(got), len(want))
+    correlations = [correlation(got[:n, channel], want[:n, channel]) for channel in range(2)]
+    differences = [relative_difference(got[:n, channel], want[:n, channel]) for channel in range(2)]
+    assert min(correlations) > minimum_correlation, (label, correlations, differences)
     # AAC quantization can differ by a few percent in RMS even at correlation
-    # >0.999; lossless callers can request a tighter difference bound.
-    assert difference < maximum_difference, (label, corr, difference)
-    return {"label": label, "correlation": corr, "relative_difference": difference,
-            "actual_frames": len(got), "reference_frames": len(want)}
+    # >0.999. Lossless comparisons use assert_lossless_stereo_equal instead.
+    assert max(differences) < maximum_difference, (label, correlations, differences)
+    return {"label": label, "correlation": min(correlations), "relative_difference": max(differences),
+            "channel_correlations": correlations, "channel_relative_differences": differences,
+            "actual_frames": len(got), "reference_frames": len(want), "channels": 2, "sample_rate": SAMPLE_RATE}
 
 
 def correlation(a: np.ndarray, b: np.ndarray) -> float:
@@ -326,6 +387,21 @@ def relative_difference(a: np.ndarray, b: np.ndarray) -> float:
     a, b = a[:n], b[:n]
     scale = max(float(np.linalg.norm(a)), float(np.linalg.norm(b)), 1e-9)
     return float(np.linalg.norm(a - b)) / scale
+
+
+def verify_zip_archive(archive: bytes, manifest: dict) -> bytes:
+    """Verify exact v1/v2 ZIP membership, manifest bytes and payload integrity."""
+    with zipfile.ZipFile(io.BytesIO(archive)) as zipped:
+        assert sorted(zipped.namelist()) == sorted(["manifest.json", *PACKAGE_PATHS])
+        manifest_bytes = zipped.read("manifest.json")
+        assert json.loads(manifest_bytes) == manifest
+        for entry in manifest["files"]:
+            info = zipped.getinfo(entry["path"])
+            assert not info.is_dir() and info.file_size == entry["size_bytes"], entry["path"]
+            body = zipped.read(entry["path"])
+            assert len(body) == entry["size_bytes"], entry["path"]
+            assert hashlib.sha256(body).hexdigest() == entry["sha256"], entry["path"]
+        return manifest_bytes
 
 
 def midi_track(mid_bytes: bytes, name: str, channel: int) -> tuple[set[int], list[tuple[int, int]]]:
@@ -482,8 +558,19 @@ def test_real_cpu_pipeline_to_published_package(fixture, mime, language, media_k
         files[f["path"]] = data
         (tmp_path / f["path"]).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / f["path"]).write_bytes(data)
-    zipped = zipfile.ZipFile(io.BytesIO(api.get(f"/v1/packages/{pkg_id}/download").content))
-    assert sorted(zipped.namelist()) == sorted(["manifest.json", *PACKAGE_PATHS])
+    archive = api.get(f"/v1/packages/{pkg_id}/download")
+    assert archive.status_code == 200, archive.text
+    verify_zip_archive(archive.content, manifest)
+    # A valid ZIP with one changed payload must fail the same v1 integrity check.
+    corrupted = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as source_zip, zipfile.ZipFile(corrupted, "w") as target_zip:
+        for info in source_zip.infolist():
+            data = source_zip.read(info.filename)
+            if info.filename == "score/score.mid":
+                data = b"corruption" + data
+            target_zip.writestr(info, data)
+    with pytest.raises(AssertionError):
+        verify_zip_archive(corrupted.getvalue(), manifest)
 
     # Edited timing and program reached the package.
     words_doc = json.loads(files["lyrics/words.json"])
@@ -578,14 +665,7 @@ def verify_separated_package(api: Api, package_id: str, revision: dict, separati
 
     download = api.get(f"/v1/packages/{package_id}/download")
     assert download.status_code == 200, download.text
-    with zipfile.ZipFile(io.BytesIO(download.content)) as zipped:
-        assert sorted(zipped.namelist()) == sorted(["manifest.json", *PACKAGE_PATHS])
-        manifest_bytes = zipped.read("manifest.json")
-        assert json.loads(manifest_bytes) == manifest
-        for entry in manifest["files"]:
-            info = zipped.getinfo(entry["path"])
-            assert not info.is_dir() and info.file_size == entry["size_bytes"]
-            assert hashlib.sha256(zipped.read(entry["path"])).hexdigest() == entry["sha256"]
+    manifest_bytes = verify_zip_archive(download.content, manifest)
 
     # Score, caption timing and visualizer documents come from this exact revision.
     assert json.loads(files["lyrics/words.json"]) == revision["lyrics"]
@@ -609,8 +689,10 @@ def verify_separated_package(api: Api, package_id: str, revision: dict, separati
 
     reference = reference_no_vocals_mix(stems, directory / "control.wav", start_ms=0, duration_ms=duration_ms)
     metrics = [
-        assert_reference_audio(directory / "audio/accompaniment.flac", reference, "FLAC vs independent stem mix",
-                               maximum_difference=0.02),
+        assert_lossless_stereo_equal(directory / "audio/accompaniment.flac", reference,
+                                     "FLAC vs independent stem mix"),
+        assert_reference_audio(directory / "audio/accompaniment.m4a", reference,
+                               "M4A AAC vs independent stem mix"),
         assert_reference_audio(directory / "video/final.mp4", directory / "audio/accompaniment.flac",
                                "final AAC vs packaged FLAC"),
         assert_reference_audio(directory / "video/final.mp4", reference, "final AAC vs independent stem mix"),
@@ -643,7 +725,7 @@ def test_real_cpu_separated_pipeline_to_v2_package(fixture, mime, language, medi
     assert by_kind["ingest"]["output"]["media_kind"] == media_kind
     separation = by_kind["separate"]["output"]
     assert separation["model"] == "htdemucs"
-    stems = fetch_actual_stems(separation, tmp_path / "private-stems")
+    stems = fetch_actual_stems(separation, tmp_path / "private-stems", pid)
 
     current = next(r for r in api.json("GET", f"/v1/productions/{pid}/revisions")["items"] if r["current"])
     rev = api.json("GET", f"/v1/revisions/{current['id']}")
@@ -693,7 +775,7 @@ def test_real_cpu_separated_pipeline_to_v2_package(fixture, mime, language, medi
     child_response = httpx.get(child_url, timeout=60)
     assert child_response.status_code == 200
     child_preview.write_bytes(child_response.content)
-    np.testing.assert_array_equal(pcm(child_preview, SAMPLE_RATE), pcm(preview_path, SAMPLE_RATE))
+    np.testing.assert_array_equal(native_stereo_pcm(child_preview), native_stereo_pcm(preview_path))
 
     second_pkg, second, second_metrics = publish(child, "score-only-child")
     assert second_pkg["id"] != first_pkg["id"] and second_pkg["version"] == first_pkg["version"] + 1
@@ -701,8 +783,8 @@ def test_real_cpu_separated_pipeline_to_v2_package(fixture, mime, language, medi
     assert second_pkg["render_config_hash"] != first_pkg["render_config_hash"]
     assert second_pkg["manifest"]["accompaniment"] == first_pkg["manifest"]["accompaniment"]
     assert second["files"]["audio/accompaniment.flac"] == first["files"]["audio/accompaniment.flac"]
-    np.testing.assert_array_equal(pcm(tmp_path / "score-only-child/audio/accompaniment.flac", SAMPLE_RATE),
-                                  pcm(tmp_path / "initial/audio/accompaniment.flac", SAMPLE_RATE))
+    np.testing.assert_array_equal(native_stereo_pcm(tmp_path / "score-only-child/audio/accompaniment.flac"),
+                                  native_stereo_pcm(tmp_path / "initial/audio/accompaniment.flac"))
 
     import mido
     import xml.etree.ElementTree as ET

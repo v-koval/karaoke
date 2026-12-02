@@ -122,11 +122,18 @@ reports (`internal/packages/verify.go`):
    source and inserts the package row (next production version) and ten asset
    rows (nine payloads plus manifest).
 
-Any failure is `invalid_output` and publishes nothing: no package row and no
-final package assets. A cancelled, expired or stale render likewise publishes
-nothing. Repeating an identical render returns the existing package; concurrent
-identical completions publish exactly one. A different revision or
-accompaniment configuration has a different render configuration hash.
+Failures before finalization (staged manifest/schema, provenance, file-list,
+size, type or SHA-256 verification) are `invalid_output`: no final copy, package
+row or final package asset is created. Finalization is not an atomic object-set
+operation. A retryable storage/copy/final-verification failure can leave
+unreferenced partial objects under `packages/{production}/{package_id}/`, but
+still no package row or package assets; those objects are not publicly
+published. A retry reuses a verified partial copy or replaces a mismatched
+object under that same unpublished prefix. A cancelled, expired or stale render
+likewise publishes no package row or assets. Repeating an identical completed
+render returns the existing package; concurrent identical completions publish
+exactly one. A different revision or accompaniment configuration has a
+different render configuration hash.
 
 The ZIP contains exactly `manifest.json` and the nine listed paths. While
 streaming, the API re-hashes every entry and checks its size; a mismatch aborts

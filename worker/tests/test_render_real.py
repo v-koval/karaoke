@@ -28,7 +28,8 @@ from karaoke_worker.contracts import validate_contract
 from karaoke_worker.main import JobContext
 from karaoke_worker.pipeline import Settings
 
-from .test_real_pipeline import MIX_VERSION, STEM_NAMES, assert_reference_audio, reference_no_vocals_mix
+from .test_real_pipeline import (MIX_VERSION, STEM_NAMES, assert_lossless_stereo_equal, assert_reference_audio,
+                                 reference_no_vocals_mix)
 
 pytestmark = pytest.mark.slow
 
@@ -231,13 +232,15 @@ def separated_material(tmp_path):
     objects, descriptors, stems = {}, {}, {}
     time_axis = np.arange(DURATION * 44100 // 1000) / 44100
     for name, frequency, amplitude in (("drums", 220, 0.12), ("bass", 330, 0.10), ("other", 440, 0.08)):
-        samples = np.rint(amplitude * np.sin(2 * np.pi * frequency * time_axis) * 32767).astype("<i2")
+        left = amplitude * np.sin(2 * np.pi * frequency * time_axis)
+        right = amplitude * 0.6 * np.sin(2 * np.pi * frequency * 1.5 * time_axis + 0.3)
+        samples = np.rint(np.column_stack((left, right)) * 32767).astype("<i2")
         path = directory / f"{name}.wav"
         with wave.open(str(path), "wb") as out:
             out.setnchannels(2)
             out.setsampwidth(2)
             out.setframerate(44100)
-            out.writeframes(np.repeat(samples[:, None], 2, axis=1).tobytes())
+            out.writeframes(samples.tobytes())
         body = path.read_bytes()
         key = f"productions/{PROD}/working/separate/{separation_hash}/{name}.wav"
         objects[key] = body
@@ -331,10 +334,11 @@ def test_real_separated_package_matches_independent_exact_stem_mix(tmp_path, med
     assert set(api.gets) == expected_downloads and len(api.gets) == len(expected_downloads)
     assert vocals_key not in api.gets
     reference = reference_no_vocals_mix(stems, tmp_path / "separated-control.wav", start_ms=0, duration_ms=DURATION)
-    flac_metric = assert_reference_audio(out / "audio/accompaniment.flac", reference, "real separated FLAC vs control",
-                                         maximum_difference=0.02)
+    flac_metric = assert_lossless_stereo_equal(out / "audio/accompaniment.flac", reference,
+                                               "real separated FLAC vs control")
+    m4a_metric = assert_reference_audio(out / "audio/accompaniment.m4a", reference, "real separated M4A AAC vs control")
     final_metric = assert_reference_audio(out / "video/final.mp4", reference, "real separated final AAC vs control")
-    print(f"[separated {media_kind}] audio evidence: {flac_metric}; {final_metric}")
+    print(f"[separated {media_kind}] audio evidence: {flac_metric}; {m4a_metric}; {final_metric}")
 
     if media_kind == "audio":
         import mido
@@ -344,6 +348,35 @@ def test_real_separated_package_matches_independent_exact_stem_mix(tmp_path, med
         assert (out / "lyrics/cues.vtt").stat().st_size > 0
         assert json.loads((out / "lyrics/words.json").read_text(encoding="utf-8")) == LYRICS
         assert json.loads((out / "visualizer.json").read_text(encoding="utf-8")) == VIS
+
+
+@needs_ffmpeg
+def test_separated_audio_oracles_reject_real_mutations(tmp_path):
+    source = tmp_path / "mutation-source.wav"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i",
+                    f"sine=f=5000:d={DURATION / 1000}:sample_rate=44100", str(source)], check=True)
+    _, out, _, _, stems, _, _, _ = render_separated(tmp_path, "audio", source.read_bytes())
+    reference = reference_no_vocals_mix(stems, tmp_path / "mutation-control.wav", start_ms=0, duration_ms=DURATION)
+    mutations = tmp_path / "mutations"
+    mutations.mkdir()
+
+    for label, arguments in (
+        ("wrong-rate", ["-ar", "32000"]),
+        ("mono", ["-ac", "1"]),
+        ("swapped-channels", ["-af", "channelmap=map=1|0:channel_layout=stereo"]),
+        ("truncated", ["-t", "1"]),
+    ):
+        mutated = mutations / f"{label}.flac"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(out / "audio/accompaniment.flac"),
+                        *arguments, "-c:a", "flac", str(mutated)], check=True)
+        with pytest.raises(AssertionError):
+            assert_lossless_stereo_equal(mutated, reference, label)
+
+    wrong_m4a = mutations / "wrong-content.m4a"
+    subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", str(out / "audio/accompaniment.m4a"),
+                    "-af", "volume=0.5", "-c:a", "aac", str(wrong_m4a)], check=True)
+    with pytest.raises(AssertionError):
+        assert_reference_audio(wrong_m4a, reference, "wrong M4A content")
 
 
 @needs_ffmpeg

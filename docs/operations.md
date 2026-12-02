@@ -334,7 +334,7 @@ docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-
 # Canonical separated parser/mixer and real local FFmpeg coverage.
 uv run --locked --directory worker pytest tests/test_separated.py -q
 
-# Real FluidSynth synth cases plus separated render/preview cases.
+# Real FluidSynth synth cases, separated render/preview, and audio mutations.
 KARAOKE_TEST_SOUNDFONT=/path/FluidR3_GM.sf2 \
   uv run --locked --directory worker pytest tests/test_render_real.py -m slow -q -s
 
@@ -363,9 +363,11 @@ KARAOKE_REAL_SOUNDFONT=/path/FluidR3_GM.sf2 \
 docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-compose.yml down
 ```
 
-`.github/workflows/acceptance.yml` runs the same API matrix nightly and on
-manual dispatch. Browser acceptance is not skipped merely because separated
-mode exists. The manual `score_transcriber=mr_mt3` choice remains an
+`.github/workflows/acceptance.yml` runs the same matrix nightly and on manual
+dispatch as two per-fixture jobs. Each job runs both accompaniment modes with a
+300-minute ceiling (below GitHub's 360-minute job cap) and uploads diagnostics
+under a fixture-unique name. Browser acceptance is not skipped merely because
+separated mode exists. The manual `score_transcriber=mr_mt3` choice remains an
 experimental score-transcriber selection independent of accompaniment mode.
 Failure artifacts contain stack logs and browser diagnostics only, never
 working stems, private MinIO credentials or downloaded user/package media.
