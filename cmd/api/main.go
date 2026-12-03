@@ -21,6 +21,7 @@ import (
 	"karaoke/internal/contracts"
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
+	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
@@ -131,11 +132,12 @@ func run() error {
 
 	// The lease reaper requeues expired leases every 30s (claims also reap);
 	// the deletion janitor retries outstanding storage deletion tasks of
-	// every kind every DELETION_JANITOR_INTERVAL. Both stop with the server
+	// every kind every DELETION_JANITOR_INTERVAL; the challenge janitor
+	// removes expired registration challenges. All stop with the server
 	// and are awaited before run returns.
 	reaperCtx, stopReaper := context.WithCancel(ctx)
 	var background sync.WaitGroup
-	background.Add(2)
+	background.Add(3)
 	go func() {
 		defer background.Done()
 		jobSvc.RunReaper(reaperCtx, jobs.ReaperInterval)
@@ -143,6 +145,10 @@ func run() error {
 	go func() {
 		defer background.Done()
 		productionSvc.RunDeletionJanitor(reaperCtx, productions.JanitorOptions{Interval: cfg.DeletionJanitorInterval})
+	}()
+	go func() {
+		defer background.Done()
+		identity.RunChallengeJanitor(reaperCtx, identity.NewRepository(pool), log.Default())
 	}()
 	defer func() {
 		stopReaper()
