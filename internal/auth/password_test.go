@@ -69,12 +69,20 @@ func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 }
 
 func TestValidateNewPasswordUsesCharacters(t *testing.T) {
-	for _, valid := range []string{strings.Repeat("a", 12), strings.Repeat("ё", 12), strings.Repeat("🔐", 128)} {
+	for _, valid := range []string{
+		strings.Repeat("a", 12), strings.Repeat("a", 128),
+		strings.Repeat("ё", 12), strings.Repeat("ё", 128),
+		strings.Repeat("🔐", 12), strings.Repeat("🔐", 128),
+	} {
 		if err := ValidateNewPassword(valid); err != nil {
 			t.Fatalf("valid password: %v", err)
 		}
 	}
-	for _, invalid := range []string{strings.Repeat("a", 11), strings.Repeat("ё", 11), strings.Repeat("a", 129), strings.Repeat("🔐", 129)} {
+	for _, invalid := range []string{
+		strings.Repeat("a", 11), strings.Repeat("a", 129),
+		strings.Repeat("ё", 11), strings.Repeat("ё", 129),
+		strings.Repeat("🔐", 11), strings.Repeat("🔐", 129),
+	} {
 		if !errors.Is(ValidateNewPassword(invalid), ErrPasswordLength) {
 			t.Fatalf("expected length error for %q", invalid)
 		}
