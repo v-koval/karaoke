@@ -20,6 +20,7 @@ const (
 	RoleParticipant = "participant"
 
 	loginFailureLimit = 5
+	loginIPLimit      = 30
 	loginWindow       = time.Minute
 	limiterMaxKeys    = 10000
 )
@@ -64,15 +65,19 @@ type Store interface {
 }
 
 type Options struct {
-	TTL time.Duration
-	Now func() time.Time
+	TTL        time.Duration
+	Now        func() time.Time
+	ClientIP   *ClientIPResolver
+	RateLimits RateLimits
 }
 
 type Service struct {
-	store   Store
-	ttl     time.Duration
-	now     func() time.Time
-	limiter *limiter
+	store     Store
+	ttl       time.Duration
+	now       func() time.Time
+	limiter   *RateLimiter
+	ipLimiter *RateLimiter
+	clientIP  *ClientIPResolver
 
 	dummyMu   sync.Mutex
 	dummyHash string
@@ -87,7 +92,29 @@ func NewService(store Store, opts Options) *Service {
 	if ttl <= 0 {
 		ttl = 24 * time.Hour
 	}
-	return &Service{store: store, ttl: ttl, now: now, limiter: newLimiter(loginFailureLimit, loginWindow, limiterMaxKeys, now)}
+	clientIP := opts.ClientIP
+	if clientIP == nil {
+		clientIP = NewClientIPResolver(nil)
+	}
+	login := opts.RateLimits.Login
+	if login.Limit <= 0 {
+		login.Limit = loginFailureLimit
+	}
+	if login.Window <= 0 {
+		login.Window = loginWindow
+	}
+	loginIP := opts.RateLimits.LoginIP
+	if loginIP.Limit <= 0 {
+		loginIP.Limit = loginIPLimit
+	}
+	if loginIP.Window <= 0 {
+		loginIP.Window = loginWindow
+	}
+	return &Service{
+		store: store, ttl: ttl, now: now, clientIP: clientIP,
+		limiter:   NewRateLimiter(login.Limit, login.Window, limiterMaxKeys, now),
+		ipLimiter: NewRateLimiter(loginIP.Limit, loginIP.Window, limiterMaxKeys, now),
+	}
 }
 
 // TTL returns the session lifetime.
@@ -125,17 +152,15 @@ type LoginResult struct {
 	ExpiresAt    time.Time
 }
 
-func limiterKey(client, email string) string {
-	h := sha256.Sum256([]byte(client + "\x00" + email))
-	return string(h[:])
-}
-
 func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error) {
 	email := NormalizeEmail(in.Email)
-	key := limiterKey(in.Client, email)
-	// Reserve before any store or Argon2 work so concurrent attempts count.
-	// The reservation stays consumed as a failure unless login succeeds.
-	if !s.limiter.Reserve(key) {
+	ipKey := RateLimitKey(in.Client)
+	key := RateLimitKey(in.Client, email)
+	// Reserve both independent dimensions before any store or Argon2 work so
+	// concurrent attempts count. Reservations stay consumed unless login succeeds.
+	ipReserved := s.ipLimiter.Reserve(ipKey)
+	loginReserved := s.limiter.Reserve(key)
+	if !ipReserved || !loginReserved {
 		return LoginResult{}, ErrRateLimited
 	}
 	u, err := s.store.UserByEmail(ctx, email)
@@ -172,8 +197,17 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if err := s.store.CreateSession(ctx, u.ID, tokenHash, csrfHash, exp); err != nil {
 		return LoginResult{}, err
 	}
+	s.ipLimiter.Reset(ipKey)
 	s.limiter.Reset(key)
 	return LoginResult{User: u.User, SessionToken: token, CSRFToken: csrf, ExpiresAt: exp}, nil
+}
+
+func (s *Service) loginRetryAfter(client, email string) time.Duration {
+	retry := s.limiter.RetryAfter(RateLimitKey(client, NormalizeEmail(email)))
+	if ipRetry := s.ipLimiter.RetryAfter(RateLimitKey(client)); ipRetry > retry {
+		retry = ipRetry
+	}
+	return retry
 }
 
 func (s *Service) dummy(ctx context.Context) (string, error) {
@@ -253,82 +287,4 @@ func (s *Service) BootstrapAdmin(ctx context.Context, email, password string) (b
 		return false, err
 	}
 	return s.store.CreateAdminIfNone(ctx, email, hash)
-}
-
-// ---- login rate limiter ----
-
-type limiter struct {
-	mu      sync.Mutex
-	max     int
-	window  time.Duration
-	maxKeys int
-	now     func() time.Time
-	fails   map[string][]time.Time
-	sweepAt time.Time
-}
-
-func newLimiter(max int, window time.Duration, maxKeys int, now func() time.Time) *limiter {
-	return &limiter{max: max, window: window, maxKeys: maxKeys, now: now, fails: map[string][]time.Time{}}
-}
-
-func (l *limiter) prune(key string, now time.Time) []time.Time {
-	ts := l.fails[key]
-	cut := now.Add(-l.window)
-	i := 0
-	for i < len(ts) && !ts[i].After(cut) {
-		i++
-	}
-	ts = ts[i:]
-	if len(ts) == 0 {
-		delete(l.fails, key)
-		return nil
-	}
-	l.fails[key] = ts
-	return ts
-}
-
-func (l *limiter) sweep(now time.Time) {
-	for k := range l.fails {
-		l.prune(k, now)
-	}
-	l.sweepAt = now.Add(l.window)
-}
-
-// Reserve atomically claims one attempt for key. It returns false when the key
-// already holds max attempts (finished or in flight) in the rolling window.
-// Every reservation counts as a failure until Reset is called on success.
-func (l *limiter) Reserve(key string) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.now()
-	if !now.Before(l.sweepAt) {
-		l.sweep(now)
-	}
-	ts := l.prune(key, now)
-	if len(ts) >= l.max {
-		return false
-	}
-	if len(ts) == 0 && len(l.fails) >= l.maxKeys {
-		l.sweep(now)
-		for k := range l.fails { // still full: evict an arbitrary entry
-			if len(l.fails) < l.maxKeys {
-				break
-			}
-			delete(l.fails, k)
-		}
-	}
-	l.fails[key] = append(ts, now)
-	return true
-}
-
-func (l *limiter) Reset(key string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	delete(l.fails, key)
-}
-
-func (l *limiter) size() int {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return len(l.fails)
 }

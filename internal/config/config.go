@@ -4,12 +4,15 @@ package config
 import (
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"karaoke/internal/auth"
 )
 
 var (
@@ -53,6 +56,10 @@ type Config struct {
 	// SecureCookies forces Secure session/CSRF cookies (SECURE_COOKIES=true)
 	// when TLS terminates at a proxy in front of the API.
 	SecureCookies bool
+	// TrustedProxies is the set of proxy hops allowed to supply X-Forwarded-For.
+	TrustedProxies            []netip.Prefix
+	RegistrationPoWDifficulty int
+	RateLimits                auth.RateLimits
 	// DeletionJanitorInterval is how often the API retries outstanding
 	// storage deletion tasks in the background (DELETION_JANITOR_INTERVAL,
 	// default 5m, between 1s and 24h).
@@ -120,6 +127,75 @@ func databaseURL() (string, error) {
 	return u.String(), nil
 }
 
+func trustedProxies() ([]netip.Prefix, error) {
+	value := os.Getenv("TRUSTED_PROXIES")
+	if value == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if strings.Contains(part, "/") {
+			prefix, err := netip.ParsePrefix(part)
+			if err != nil {
+				return nil, fmt.Errorf("TRUSTED_PROXIES must contain only IP addresses or CIDR prefixes")
+			}
+			prefixes = append(prefixes, prefix)
+			continue
+		}
+		ip, err := netip.ParseAddr(part)
+		if err != nil {
+			return nil, fmt.Errorf("TRUSTED_PROXIES must contain only IP addresses or CIDR prefixes")
+		}
+		prefixes = append(prefixes, netip.PrefixFrom(ip, ip.BitLen()))
+	}
+	return prefixes, nil
+}
+
+func parseRatePolicy(name string, def auth.RatePolicy) (auth.RatePolicy, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return def, nil
+	}
+	if strings.Count(value, "/") != 1 {
+		return auth.RatePolicy{}, fmt.Errorf("%s must be a positive integer/positive duration", name)
+	}
+	limitText, durationText, _ := strings.Cut(value, "/")
+	limit, err := strconv.Atoi(limitText)
+	if err != nil || limit <= 0 {
+		return auth.RatePolicy{}, fmt.Errorf("%s must be a positive integer/positive duration", name)
+	}
+	window, err := time.ParseDuration(durationText)
+	if err != nil || window <= 0 {
+		return auth.RatePolicy{}, fmt.Errorf("%s must be a positive integer/positive duration", name)
+	}
+	return auth.RatePolicy{Limit: limit, Window: window}, nil
+}
+
+func rateLimits() (auth.RateLimits, error) {
+	var limits auth.RateLimits
+	var err error
+	for _, field := range []struct {
+		dst  *auth.RatePolicy
+		name string
+		def  auth.RatePolicy
+	}{
+		{&limits.Login, "RATE_LIMIT_LOGIN", auth.RatePolicy{Limit: 5, Window: time.Minute}},
+		{&limits.LoginIP, "RATE_LIMIT_LOGIN_IP", auth.RatePolicy{Limit: 30, Window: time.Minute}},
+		{&limits.Challenge, "RATE_LIMIT_CHALLENGE", auth.RatePolicy{Limit: 30, Window: time.Hour}},
+		{&limits.RegistrationIP, "RATE_LIMIT_REGISTRATION_IP", auth.RatePolicy{Limit: 20, Window: time.Hour}},
+		{&limits.RegistrationEmail, "RATE_LIMIT_REGISTRATION_EMAIL", auth.RatePolicy{Limit: 5, Window: 24 * time.Hour}},
+		{&limits.Password, "RATE_LIMIT_PASSWORD", auth.RatePolicy{Limit: 10, Window: time.Hour}},
+		{&limits.Admin, "RATE_LIMIT_ADMIN", auth.RatePolicy{Limit: 120, Window: time.Minute}},
+	} {
+		if *field.dst, err = parseRatePolicy(field.name, field.def); err != nil {
+			return auth.RateLimits{}, err
+		}
+	}
+	return limits, nil
+}
+
 // Load reads and validates configuration. Errors never include secret values.
 func Load() (Config, error) {
 	var c Config
@@ -147,6 +223,20 @@ func Load() (Config, error) {
 	}
 	c.S3PublicEndpoint = withDefault("S3_PUBLIC_ENDPOINT", c.S3Endpoint)
 	c.ListenAddress = withDefault("LISTEN_ADDRESS", ":8080")
+	if c.TrustedProxies, err = trustedProxies(); err != nil {
+		return Config{}, err
+	}
+	difficulty, err := positiveInt("REGISTRATION_POW_DIFFICULTY", 20)
+	if err != nil {
+		return Config{}, err
+	}
+	if difficulty < 18 || difficulty > 24 {
+		return Config{}, fmt.Errorf("REGISTRATION_POW_DIFFICULTY must be between 18 and 24")
+	}
+	c.RegistrationPoWDifficulty = int(difficulty)
+	if c.RateLimits, err = rateLimits(); err != nil {
+		return Config{}, err
+	}
 
 	c.SessionTTL = 24 * time.Hour
 	if v := os.Getenv("SESSION_TTL"); v != "" {

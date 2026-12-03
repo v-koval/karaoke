@@ -1,11 +1,16 @@
 package config
 
 import (
+	"net/netip"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"karaoke/internal/auth"
 )
 
 func setValidEnv(t *testing.T) {
@@ -30,6 +35,14 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("SCORE_TRANSCRIBER", "")
 	t.Setenv("SECURE_COOKIES", "")
 	t.Setenv("DELETION_JANITOR_INTERVAL", "")
+	for _, k := range []string{
+		"TRUSTED_PROXIES", "REGISTRATION_POW_DIFFICULTY",
+		"RATE_LIMIT_LOGIN", "RATE_LIMIT_LOGIN_IP", "RATE_LIMIT_CHALLENGE",
+		"RATE_LIMIT_REGISTRATION_IP", "RATE_LIMIT_REGISTRATION_EMAIL",
+		"RATE_LIMIT_PASSWORD", "RATE_LIMIT_ADMIN",
+	} {
+		t.Setenv(k, "")
+	}
 	for _, k := range []string{"DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME", "DB_SSLMODE"} {
 		t.Setenv(k, "")
 	}
@@ -305,5 +318,120 @@ func TestLoadSecureCookies(t *testing.T) {
 	t.Setenv("SECURE_COOKIES", "sometimes")
 	if _, err := Load(); err == nil {
 		t.Fatal("invalid SECURE_COOKIES accepted")
+	}
+}
+
+func TestLoadTrustedProxies(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil || len(cfg.TrustedProxies) != 0 {
+		t.Fatalf("default trusted proxies %v %v", cfg.TrustedProxies, err)
+	}
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.1, 2001:db8::1, 192.168.0.0/16,2001:db8:1::/48")
+	cfg, err = Load()
+	want := []netip.Prefix{
+		netip.PrefixFrom(netip.MustParseAddr("10.0.0.1"), 32),
+		netip.PrefixFrom(netip.MustParseAddr("2001:db8::1"), 128),
+		netip.MustParsePrefix("192.168.0.0/16"),
+		netip.MustParsePrefix("2001:db8:1::/48"),
+	}
+	if err != nil || !slices.Equal(cfg.TrustedProxies, want) {
+		t.Fatalf("trusted proxies %v want %v (%v)", cfg.TrustedProxies, want, err)
+	}
+	for _, bad := range []string{"example.com", "10.0.0.0/33", "10.0.0.1,", "10.0.0.1 192.0.2.1", "10.0.0.1:80"} {
+		t.Run(bad, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv("TRUSTED_PROXIES", bad)
+			if _, err := Load(); err == nil {
+				t.Fatalf("TRUSTED_PROXIES=%q accepted", bad)
+			}
+		})
+	}
+}
+
+func TestLoadRegistrationPoWDifficulty(t *testing.T) {
+	setValidEnv(t)
+	if cfg, err := Load(); err != nil || cfg.RegistrationPoWDifficulty != 20 {
+		t.Fatalf("default difficulty %d %v", cfg.RegistrationPoWDifficulty, err)
+	}
+	for _, valid := range []int{18, 20, 24} {
+		t.Run(strconv.Itoa(valid), func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv("REGISTRATION_POW_DIFFICULTY", strconv.Itoa(valid))
+			if cfg, err := Load(); err != nil || cfg.RegistrationPoWDifficulty != valid {
+				t.Fatalf("difficulty %d %v", cfg.RegistrationPoWDifficulty, err)
+			}
+		})
+	}
+	for _, bad := range []string{"17", "25", "0", "-1", "abc", "20.0"} {
+		t.Run("invalid_"+bad, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv("REGISTRATION_POW_DIFFICULTY", bad)
+			if _, err := Load(); err == nil {
+				t.Fatalf("REGISTRATION_POW_DIFFICULTY=%q accepted", bad)
+			}
+		})
+	}
+}
+
+func TestLoadRateLimitDefaults(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	want := auth.RateLimits{
+		Login:             auth.RatePolicy{Limit: 5, Window: time.Minute},
+		LoginIP:           auth.RatePolicy{Limit: 30, Window: time.Minute},
+		Challenge:         auth.RatePolicy{Limit: 30, Window: time.Hour},
+		RegistrationIP:    auth.RatePolicy{Limit: 20, Window: time.Hour},
+		RegistrationEmail: auth.RatePolicy{Limit: 5, Window: 24 * time.Hour},
+		Password:          auth.RatePolicy{Limit: 10, Window: time.Hour},
+		Admin:             auth.RatePolicy{Limit: 120, Window: time.Minute},
+	}
+	if err != nil || cfg.RateLimits != want {
+		t.Fatalf("rate limits %+v want %+v (%v)", cfg.RateLimits, want, err)
+	}
+}
+
+func TestLoadRateLimitPolicies(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value string
+		want  auth.RatePolicy
+		get   func(auth.RateLimits) auth.RatePolicy
+	}{
+		{"RATE_LIMIT_LOGIN", "5/1m", auth.RatePolicy{Limit: 5, Window: time.Minute}, func(l auth.RateLimits) auth.RatePolicy { return l.Login }},
+		{"RATE_LIMIT_LOGIN_IP", "30/1m", auth.RatePolicy{Limit: 30, Window: time.Minute}, func(l auth.RateLimits) auth.RatePolicy { return l.LoginIP }},
+		{"RATE_LIMIT_CHALLENGE", "30/1h", auth.RatePolicy{Limit: 30, Window: time.Hour}, func(l auth.RateLimits) auth.RatePolicy { return l.Challenge }},
+		{"RATE_LIMIT_REGISTRATION_IP", "20/1h", auth.RatePolicy{Limit: 20, Window: time.Hour}, func(l auth.RateLimits) auth.RatePolicy { return l.RegistrationIP }},
+		{"RATE_LIMIT_REGISTRATION_EMAIL", "5/24h", auth.RatePolicy{Limit: 5, Window: 24 * time.Hour}, func(l auth.RateLimits) auth.RatePolicy { return l.RegistrationEmail }},
+		{"RATE_LIMIT_PASSWORD", "10/1h", auth.RatePolicy{Limit: 10, Window: time.Hour}, func(l auth.RateLimits) auth.RatePolicy { return l.Password }},
+		{"RATE_LIMIT_ADMIN", "120/1m", auth.RatePolicy{Limit: 120, Window: time.Minute}, func(l auth.RateLimits) auth.RatePolicy { return l.Admin }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv(tc.name, tc.value)
+			cfg, err := Load()
+			if err != nil || tc.get(cfg.RateLimits) != tc.want {
+				t.Fatalf("policy %+v want %+v (%v)", tc.get(cfg.RateLimits), tc.want, err)
+			}
+		})
+	}
+}
+
+func TestLoadRejectsInvalidRateLimitPolicies(t *testing.T) {
+	names := []string{
+		"RATE_LIMIT_LOGIN", "RATE_LIMIT_LOGIN_IP", "RATE_LIMIT_CHALLENGE",
+		"RATE_LIMIT_REGISTRATION_IP", "RATE_LIMIT_REGISTRATION_EMAIL",
+		"RATE_LIMIT_PASSWORD", "RATE_LIMIT_ADMIN",
+	}
+	for _, name := range names {
+		for _, bad := range []string{"malformed", "5", "0/1m", "-1/1m", "5/0s", "5/-1m", "5/1m/extra", " 5/1m"} {
+			t.Run(name+"="+bad, func(t *testing.T) {
+				setValidEnv(t)
+				t.Setenv(name, bad)
+				if _, err := Load(); err == nil {
+					t.Fatalf("%s=%q accepted", name, bad)
+				}
+			})
+		}
 	}
 }

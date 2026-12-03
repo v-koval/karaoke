@@ -89,7 +89,11 @@ func run() error {
 		return fmt.Errorf("object storage unavailable at %s: %w", cfg.S3Endpoint, err)
 	}
 
-	authSvc := auth.NewService(auth.NewRepository(pool), auth.Options{TTL: cfg.SessionTTL})
+	authSvc := auth.NewService(auth.NewRepository(pool), auth.Options{
+		TTL:        cfg.SessionTTL,
+		ClientIP:   auth.NewClientIPResolver(cfg.TrustedProxies),
+		RateLimits: cfg.RateLimits,
+	})
 	created, err := authSvc.BootstrapAdmin(ctx, os.Getenv("ADMIN_EMAIL"), os.Getenv("ADMIN_PASSWORD"))
 	if err != nil {
 		return fmt.Errorf("bootstrap admin: %w", err)

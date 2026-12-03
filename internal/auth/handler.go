@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
-	"net"
 	"net/http"
+	"strconv"
 	"time"
 )
 
@@ -46,14 +46,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func clientIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
-}
-
 func (h *Handler) setCookies(w http.ResponseWriter, r *http.Request, session, csrf string, expires time.Time, maxAge int) {
 	secure := h.opts.SecureCookies || r.TLS != nil
 	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: session, Path: "/", HttpOnly: true,
@@ -71,10 +63,16 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid request body")
 		return
 	}
-	res, err := h.svc.Login(r.Context(), LoginInput{Email: body.Email, Password: body.Password, Client: clientIP(r)})
+	client := h.svc.clientIP.ClientIP(r)
+	res, err := h.svc.Login(r.Context(), LoginInput{Email: body.Email, Password: body.Password, Client: client})
 	switch {
 	case errors.Is(err, ErrRateLimited):
-		w.Header().Set("Retry-After", "60")
+		retry := h.svc.loginRetryAfter(client, body.Email)
+		seconds := int64((retry + time.Second - 1) / time.Second)
+		if seconds < 1 {
+			seconds = 1
+		}
+		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many login attempts; try again later")
 		return
 	case errors.Is(err, ErrPasswordServiceBusy):
