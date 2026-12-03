@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -64,5 +65,18 @@ func TestVerifyPasswordRejectsMalformedHashes(t *testing.T) {
 				t.Fatal("malformed hash accepted")
 			}
 		})
+	}
+}
+
+func TestValidateNewPasswordUsesCharacters(t *testing.T) {
+	for _, valid := range []string{strings.Repeat("a", 12), strings.Repeat("ё", 12), strings.Repeat("🔐", 128)} {
+		if err := ValidateNewPassword(valid); err != nil {
+			t.Fatalf("valid password: %v", err)
+		}
+	}
+	for _, invalid := range []string{strings.Repeat("a", 11), strings.Repeat("ё", 11), strings.Repeat("a", 129), strings.Repeat("🔐", 129)} {
+		if !errors.Is(ValidateNewPassword(invalid), ErrPasswordLength) {
+			t.Fatalf("expected length error for %q", invalid)
+		}
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/argon2"
 )
@@ -25,6 +26,16 @@ const (
 
 // ErrPasswordServiceBusy means no Argon2 slot became available in time.
 var ErrPasswordServiceBusy = errors.New("auth: password service busy")
+
+var ErrPasswordLength = errors.New("auth: password must contain 12-128 characters")
+
+func ValidateNewPassword(password string) error {
+	n := utf8.RuneCountInString(password)
+	if n < 12 || n > 128 {
+		return ErrPasswordLength
+	}
+	return nil
+}
 
 const (
 	argonConcurrency = 2 // at most 2 x 64 MiB of Argon2 memory, process-wide

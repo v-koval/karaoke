@@ -19,8 +19,8 @@ var _ Store = (*Repository)(nil)
 func (r *Repository) UserByEmail(ctx context.Context, email string) (UserRecord, error) {
 	var u UserRecord
 	err := r.pool.QueryRow(ctx,
-		`SELECT id::text, email, role::text, password_hash, active FROM users WHERE lower(email) = lower($1)`, email,
-	).Scan(&u.ID, &u.Email, &u.Role, &u.PasswordHash, &u.Active)
+		`SELECT id::text, email, role::text, must_change_password, password_hash, active FROM users WHERE lower(email) = lower($1)`, email,
+	).Scan(&u.ID, &u.Email, &u.Role, &u.MustChangePassword, &u.PasswordHash, &u.Active)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return UserRecord{}, ErrNotFound
 	}
@@ -37,10 +37,10 @@ func (r *Repository) CreateSession(ctx context.Context, userID string, tokenHash
 func (r *Repository) SessionByTokenHash(ctx context.Context, tokenHash []byte) (SessionRecord, error) {
 	var s SessionRecord
 	err := r.pool.QueryRow(ctx, `
-SELECT u.id::text, u.email, u.role::text, u.active, s.csrf_hash, s.expires_at
+SELECT u.id::text, u.email, u.role::text, u.must_change_password, u.active, s.csrf_hash, s.expires_at
 FROM sessions s JOIN users u ON u.id = s.user_id
 WHERE s.token_hash = $1`, tokenHash,
-	).Scan(&s.ID, &s.Email, &s.Role, &s.Active, &s.CSRFHash, &s.ExpiresAt)
+	).Scan(&s.ID, &s.Email, &s.Role, &s.MustChangePassword, &s.Active, &s.CSRFHash, &s.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return SessionRecord{}, ErrNotFound
 	}

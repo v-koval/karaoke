@@ -15,27 +15,29 @@ import (
 )
 
 const (
-	RoleAdmin  = "admin"
-	RoleEditor = "editor"
+	RoleAdmin       = "admin"
+	RoleEditor      = "editor"
+	RoleParticipant = "participant"
 
-	minBootstrapPasswordLen = 12
-	loginFailureLimit       = 5
-	loginWindow             = time.Minute
-	limiterMaxKeys          = 10000
+	loginFailureLimit = 5
+	loginWindow       = time.Minute
+	limiterMaxKeys    = 10000
 )
 
 var (
 	ErrNotFound           = errors.New("auth: not found")
 	ErrInvalidCredentials = errors.New("auth: invalid credentials")
 	ErrUnauthenticated    = errors.New("auth: unauthenticated")
+	ErrAccountDisabled    = errors.New("auth: account disabled")
 	ErrRateLimited        = errors.New("auth: rate limited")
 )
 
 // User is the authenticated identity placed in request contexts.
 type User struct {
-	ID    string `json:"id"`
-	Email string `json:"email"`
-	Role  string `json:"role"`
+	ID                 string `json:"id"`
+	Email              string `json:"email"`
+	Role               string `json:"role"`
+	MustChangePassword bool   `json:"must_change_password"`
 }
 
 type UserRecord struct {
@@ -212,7 +214,7 @@ func (s *Service) Authenticate(ctx context.Context, rawToken string) (Principal,
 		return Principal{}, ErrUnauthenticated
 	}
 	if !rec.Active {
-		return Principal{}, ErrUnauthenticated
+		return Principal{}, ErrAccountDisabled
 	}
 	return Principal{User: rec.User, TokenHash: th, csrfHash: rec.CSRFHash}, nil
 }
@@ -243,8 +245,8 @@ func (s *Service) BootstrapAdmin(ctx context.Context, email, password string) (b
 	if addr, err := mail.ParseAddress(email); err != nil || addr.Address != email {
 		return false, errors.New("ADMIN_EMAIL is not a valid email address")
 	}
-	if len(password) < minBootstrapPasswordLen {
-		return false, fmt.Errorf("ADMIN_PASSWORD must be at least %d characters", minBootstrapPasswordLen)
+	if err := ValidateNewPassword(password); err != nil {
+		return false, err
 	}
 	hash, err := HashPasswordContext(ctx, password)
 	if err != nil {

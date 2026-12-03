@@ -83,6 +83,7 @@ func (f *fakeStore) SessionByTokenHash(_ context.Context, h []byte) (SessionReco
 		return SessionRecord{}, ErrNotFound
 	}
 	if u, ok := f.users[s.Email]; ok {
+		s.User = u.User
 		s.Active = u.Active
 	}
 	return s, nil
@@ -186,7 +187,7 @@ func TestAuthenticateExpiredAndInactive(t *testing.T) {
 	u := st.users["a@example.com"]
 	u.Active = false
 	st.users["a@example.com"] = u
-	if _, err := svc.Authenticate(context.Background(), res.SessionToken); err != ErrUnauthenticated {
+	if _, err := svc.Authenticate(context.Background(), res.SessionToken); err != ErrAccountDisabled {
 		t.Fatalf("inactive: %v", err)
 	}
 	u.Active = true

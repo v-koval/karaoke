@@ -36,8 +36,8 @@ func NewHandler(svc *Service, opts ...HandlerOptions) *Handler {
 // Register adds the auth routes to mux.
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/auth/login", h.login)
-	mux.Handle("POST /v1/auth/logout", RequireRole(RoleAdmin, RoleEditor)(http.HandlerFunc(h.logout)))
-	mux.Handle("GET /v1/auth/me", RequireRole(RoleAdmin, RoleEditor)(http.HandlerFunc(h.me)))
+	mux.Handle("POST /v1/auth/logout", RequireUser(http.HandlerFunc(h.logout)))
+	mux.Handle("GET /v1/auth/me", RequireUser(http.HandlerFunc(h.me)))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

@@ -64,8 +64,16 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
+		if errors.Is(err, ErrAccountDisabled) {
+			writeError(w, http.StatusForbidden, "account_disabled", "Account disabled")
+			return
+		}
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "internal_error", "Internal error")
+			return
+		}
+		if p.User.MustChangePassword && !passwordGateAllowed(r.Method, r.URL.Path) {
+			writeError(w, http.StatusForbidden, "password_change_required", "Password change required")
 			return
 		}
 		if isMutating(r.Method) && !(r.Method == http.MethodPost && r.URL.Path == loginPath) {
@@ -103,4 +111,13 @@ func RequireRole(roles ...string) func(http.Handler) http.Handler {
 // RequireEditor allows admins and editors.
 func RequireEditor(next http.Handler) http.Handler {
 	return RequireRole(RoleAdmin, RoleEditor)(next)
+}
+
+func RequireUser(next http.Handler) http.Handler {
+	return RequireRole(RoleAdmin, RoleEditor, RoleParticipant)(next)
+}
+
+func passwordGateAllowed(method, path string) bool {
+	return (method == http.MethodGet && path == "/v1/auth/me") ||
+		(method == http.MethodPost && (path == "/v1/auth/logout" || path == "/v1/auth/password/change"))
 }

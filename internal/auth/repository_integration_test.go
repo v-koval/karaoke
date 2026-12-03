@@ -152,14 +152,23 @@ func TestServiceAgainstPostgres(t *testing.T) {
 	ctx := context.Background()
 	email := uniqueEmail(t, "svc")
 	insertUser(t, pool, email, "editor", true)
+	if _, err := pool.Exec(ctx, `UPDATE users SET must_change_password=true WHERE email=$1`, email); err != nil {
+		t.Fatal(err)
+	}
 
 	res, err := svc.Login(ctx, LoginInput{Email: "  " + email + "  ", Password: "secret-password-1", Client: "10.0.0.1"})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !res.User.MustChangePassword {
+		t.Fatal("login did not observe the current password-change flag")
+	}
 	p, err := svc.Authenticate(ctx, res.SessionToken)
 	if err != nil || p.User.Email != email || !svc.CheckCSRF(p, res.CSRFToken) || svc.CheckCSRF(p, res.SessionToken) {
 		t.Fatalf("%+v %v", p, err)
+	}
+	if !p.User.MustChangePassword {
+		t.Fatal("new session did not observe the current password-change flag")
 	}
 	if err := svc.Logout(ctx, p); err != nil {
 		t.Fatal(err)

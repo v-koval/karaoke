@@ -26,6 +26,8 @@ func newHarness(t *testing.T) *harness {
 	mux := http.NewServeMux()
 	NewHandler(svc).Register(mux)
 	ok := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.Handle("GET /v1/catalog", RequireUser(ok))
+	mux.Handle("POST /v1/auth/password/change", RequireUser(ok))
 	mux.Handle("GET /v1/productions", RequireEditor(ok))
 	mux.Handle("POST /v1/productions", RequireEditor(ok))
 	mux.Handle("POST /v1/soundfonts", RequireRole("admin")(ok))
@@ -77,9 +79,11 @@ func TestLoginSuccessCookiesAndBody(t *testing.T) {
 	if w.Code != 200 {
 		t.Fatal(w.Code, w.Body)
 	}
-	var body map[string]string
-	_ = json.Unmarshal(w.Body.Bytes(), &body)
-	if body["email"] != "editor@example.com" || body["role"] != "editor" || body["id"] == "" || len(body) != 3 {
+	var body map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body["email"] != "editor@example.com" || body["role"] != "editor" || body["id"] == "" || body["must_change_password"] != false || len(body) != 4 {
 		t.Fatalf("body %v", body)
 	}
 	byName := map[string]*http.Cookie{}
@@ -272,8 +276,8 @@ func TestExpiredAndInactiveOverHTTP(t *testing.T) {
 	u := h.st.users["editor@example.com"]
 	u.Active = false
 	h.st.users["editor@example.com"] = u
-	if w := h.do("GET", "/v1/auth/me", "", nil, s.session); w.Code != 401 {
-		t.Fatal("inactive", w.Code)
+	if w := h.do("GET", "/v1/auth/me", "", nil, s.session); w.Code != 403 || !strings.Contains(w.Body.String(), `"account_disabled"`) {
+		t.Fatal("inactive", w.Code, w.Body)
 	}
 }
 
@@ -332,5 +336,60 @@ func TestCookiesFollowTheConnectionByDefault(t *testing.T) {
 		if c.Secure {
 			t.Fatalf("cookie %s Secure over plain HTTP", c.Name)
 		}
+	}
+}
+
+func TestParticipantRolesAndForcedPasswordGate(t *testing.T) {
+	h := newHarness(t)
+	participant := h.st.addUser("participant@example.com", RoleParticipant, true)
+	temporary := h.st.addUser("temporary@example.com", RoleParticipant, true)
+	temporary.MustChangePassword = true
+	h.st.users[temporary.Email] = temporary
+
+	p := h.login(participant.Email)
+	if w := h.do("GET", "/v1/auth/me", "", nil, p.session); w.Code != 200 ||
+		!strings.Contains(w.Body.String(), `"must_change_password":false`) {
+		t.Fatalf("participant me: %d %s", w.Code, w.Body)
+	}
+	if w := h.do("GET", "/v1/catalog", "", nil, p.session); w.Code != 204 {
+		t.Fatalf("catalog: %d", w.Code)
+	}
+	if w := h.do("GET", "/v1/productions", "", nil, p.session); w.Code != 403 {
+		t.Fatalf("staff gate: %d", w.Code)
+	}
+
+	temp := h.login(temporary.Email)
+	if w := h.do("GET", "/v1/catalog", "", nil, temp.session); w.Code != 403 ||
+		!strings.Contains(w.Body.String(), `"password_change_required"`) {
+		t.Fatalf("password gate: %d %s", w.Code, w.Body)
+	}
+	if w := h.do("GET", "/v1/auth/me", "", nil, temp.session); w.Code != 200 {
+		t.Fatalf("me must stay available: %d", w.Code)
+	}
+	hdr := map[string]string{"X-CSRF-Token": temp.csrf.Value}
+	if w := h.do("POST", "/v1/auth/password/change", `{}`, hdr, temp.session, temp.csrf); w.Code != 204 {
+		t.Fatalf("password change must stay available: %d %s", w.Code, w.Body)
+	}
+	if w := h.do("POST", "/v1/productions", `{}`, hdr, temp.session, temp.csrf); w.Code != 403 ||
+		!strings.Contains(w.Body.String(), `"password_change_required"`) {
+		t.Fatalf("gate must run before staff role check: %d %s", w.Code, w.Body)
+	}
+}
+
+func TestExistingSessionForDisabledAccount(t *testing.T) {
+	h := newHarness(t)
+	u := h.st.addUser("disable-me@example.com", RoleParticipant, true)
+	s := h.login(u.Email)
+	u.Active = false
+	h.st.users[u.Email] = u
+	for token, session := range h.st.sessions {
+		if session.ID == u.ID {
+			session.Active = false
+			h.st.sessions[token] = session
+		}
+	}
+	w := h.do("GET", "/v1/auth/me", "", nil, s.session)
+	if w.Code != 403 || !strings.Contains(w.Body.String(), `"account_disabled"`) {
+		t.Fatalf("disabled session: %d %s", w.Code, w.Body)
 	}
 }
