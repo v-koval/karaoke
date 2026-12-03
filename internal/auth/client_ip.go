@@ -38,10 +38,14 @@ func (r *ClientIPResolver) ClientIP(req *http.Request) string {
 	if !ok {
 		return "unknown"
 	}
-	if !r.isTrusted(current) || req.Header.Get("X-Forwarded-For") == "" {
+	if !r.isTrusted(current) {
 		return current.String()
 	}
-	parts := strings.Split(req.Header.Get("X-Forwarded-For"), ",")
+	forwarded := req.Header.Values("X-Forwarded-For")
+	if len(forwarded) == 0 {
+		return current.String()
+	}
+	parts := strings.Split(strings.Join(forwarded, ","), ",")
 	hops := make([]netip.Addr, len(parts))
 	for i, part := range parts {
 		ip, err := netip.ParseAddr(strings.TrimSpace(part))

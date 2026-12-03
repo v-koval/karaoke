@@ -121,7 +121,12 @@ func (l *RateLimiter) RetryAfter(key string) time.Duration {
 	if retry <= 0 {
 		return 0
 	}
-	return (retry + time.Second - 1) / time.Second * time.Second
+	seconds := (retry-1)/time.Second + 1
+	const maxDuration = time.Duration(1<<63 - 1)
+	if seconds > maxDuration/time.Second {
+		return maxDuration
+	}
+	return seconds * time.Second
 }
 
 func (l *RateLimiter) size() int {

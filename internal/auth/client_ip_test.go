@@ -33,6 +33,30 @@ func TestClientIPTrustsOnlyConfiguredProxyHops(t *testing.T) {
 	}
 }
 
+func TestClientIPReadsAllForwardedFieldLines(t *testing.T) {
+	resolver := NewClientIPResolver([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})
+	t.Run("attacker first line rotation", func(t *testing.T) {
+		for _, attacker := range []string{"203.0.113.99", "203.0.113.100"} {
+			r := httptest.NewRequest("POST", "/v1/auth/login", nil)
+			r.RemoteAddr = "10.0.0.2:1234"
+			r.Header.Add("X-Forwarded-For", attacker)
+			r.Header.Add("X-Forwarded-For", "198.51.100.8")
+			if got := resolver.ClientIP(r); got != "198.51.100.8" {
+				t.Fatalf("attacker %s controlled result %s", attacker, got)
+			}
+		}
+	})
+	t.Run("malformed later line fails closed", func(t *testing.T) {
+		r := httptest.NewRequest("POST", "/v1/auth/login", nil)
+		r.RemoteAddr = "10.0.0.2:1234"
+		r.Header.Add("X-Forwarded-For", "203.0.113.99")
+		r.Header.Add("X-Forwarded-For", "not-an-ip")
+		if got := resolver.ClientIP(r); got != "10.0.0.2" {
+			t.Fatalf("got %s want socket address", got)
+		}
+	})
+}
+
 func TestHandlerUsesInjectedClientIPResolver(t *testing.T) {
 	st := newFakeStore()
 	st.addUser("person@example.com", RoleParticipant, true)

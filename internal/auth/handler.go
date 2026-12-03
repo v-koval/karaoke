@@ -68,9 +68,9 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case errors.Is(err, ErrRateLimited):
 		retry := h.svc.loginRetryAfter(client, body.Email)
-		seconds := int64((retry + time.Second - 1) / time.Second)
-		if seconds < 1 {
-			seconds = 1
+		seconds := int64(1)
+		if retry > 0 {
+			seconds = int64((retry-1)/time.Second + 1)
 		}
 		w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
 		writeError(w, http.StatusTooManyRequests, "rate_limited", "Too many login attempts; try again later")

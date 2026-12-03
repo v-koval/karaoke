@@ -71,6 +71,44 @@ func TestRateLimiterRetryRoundsUpAndExpires(t *testing.T) {
 	}
 }
 
+func TestRateLimiterRetrySubsecondBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		remaining time.Duration
+		want      time.Duration
+	}{
+		{"one nanosecond", time.Nanosecond, time.Second},
+		{"below one second", time.Second - time.Nanosecond, time.Second},
+		{"exactly one second", time.Second, time.Second},
+		{"above one second", time.Second + time.Nanosecond, 2 * time.Second},
+		{"fractional second", 1500 * time.Millisecond, 2 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(1000, 0)
+			l := NewRateLimiter(1, time.Minute, 10, func() time.Time { return now })
+			if !l.Reserve("key") {
+				t.Fatal("reservation failed")
+			}
+			now = now.Add(time.Minute - tc.remaining)
+			if got := l.RetryAfter("key"); got != tc.want {
+				t.Fatalf("remaining=%s retry=%s want=%s", tc.remaining, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRateLimiterRetryAfterSaturatesAtMaxDuration(t *testing.T) {
+	const maxDuration = time.Duration(1<<63 - 1)
+	now := time.Unix(1000, 0)
+	l := NewRateLimiter(1, maxDuration, 10, func() time.Time { return now })
+	if !l.Reserve("key") {
+		t.Fatal("reservation failed")
+	}
+	if got := l.RetryAfter("key"); got != maxDuration {
+		t.Fatalf("retry=%s want saturation at %s", got, maxDuration)
+	}
+}
+
 func TestRateLimiterBoundsKeys(t *testing.T) {
 	now := time.Unix(1000, 0)
 	l := NewRateLimiter(5, time.Minute, 10, func() time.Time { return now })
@@ -272,5 +310,32 @@ func TestLoginRateLimitedHTTPIgnoresNonLimitedWindow(t *testing.T) {
 	}
 	if w := login(); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "60" {
 		t.Fatalf("non-limited IP window inflated retry: %d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
+	}
+}
+
+func TestLoginRateLimitedHTTPMaxDurationRetry(t *testing.T) {
+	const maxDuration = time.Duration(1<<63 - 1)
+	st := newFakeStore()
+	st.addUser("person@example.com", RoleParticipant, true)
+	now := time.Unix(1000, 0)
+	svc := NewService(st, Options{
+		Now: func() time.Time { return now },
+		RateLimits: RateLimits{
+			Login: RatePolicy{Limit: 1, Window: maxDuration},
+		},
+	})
+	mux := http.NewServeMux()
+	NewHandler(svc).Register(mux)
+	login := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("POST", "/v1/auth/login", strings.NewReader(`{"email":"person@example.com","password":"wrong"}`))
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+	if w := login(); w.Code != http.StatusUnauthorized {
+		t.Fatalf("first attempt: %d %s", w.Code, w.Body)
+	}
+	if w := login(); w.Code != http.StatusTooManyRequests || w.Header().Get("Retry-After") != "9223372037" {
+		t.Fatalf("maximum retry: %d Retry-After=%q", w.Code, w.Header().Get("Retry-After"))
 	}
 }
