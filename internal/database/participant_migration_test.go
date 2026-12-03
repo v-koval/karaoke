@@ -1,0 +1,134 @@
+package database
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"net/url"
+	"os"
+	"strings"
+	"testing"
+
+	"github.com/jackc/pgx/v5/pgconn"
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"github.com/pressly/goose/v3"
+	"karaoke/migrations"
+)
+
+func migrationDB(t *testing.T, version int64) (*sql.DB, string) {
+	t.Helper()
+	base := os.Getenv("KARAOKE_TEST_DATABASE_URL")
+	if base == "" {
+		t.Skip("KARAOKE_TEST_DATABASE_URL is not set")
+	}
+	ctx := context.Background()
+	admin, err := sql.Open("pgx", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := make([]byte, 6)
+	if _, err = rand.Read(raw); err != nil {
+		t.Fatal(err)
+	}
+	name := "karaoke_migration_" + hex.EncodeToString(raw)
+	if _, err = admin.ExecContext(ctx, "CREATE DATABASE "+name); err != nil {
+		t.Fatal(err)
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + name
+	db, err := sql.Open("pgx", u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		db.Close()
+		_, _ = admin.ExecContext(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
+		admin.Close()
+	})
+	goose.SetBaseFS(migrations.FS)
+	if err := goose.SetDialect("postgres"); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpToContext(ctx, db, ".", version); err != nil {
+		t.Fatal(err)
+	}
+	return db, u.String()
+}
+
+func TestParticipantMigrationPreservesStaffAndGuardsLibraryData(t *testing.T) {
+	db, _ := migrationDB(t, 7)
+	ctx := context.Background()
+	var staffID string
+	err := db.QueryRowContext(ctx, `INSERT INTO users(email,password_hash,role)
+        VALUES('staff@migration.test','hash','editor') RETURNING id::text`).Scan(&staffID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO sessions(user_id,token_hash,csrf_hash,expires_at)
+        VALUES($1::uuid,decode(repeat('01',32),'hex'),decode(repeat('02',32),'hex'),now()+interval '1 hour')`, staffID); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.UpContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	var survivingSessions int
+	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1::uuid`, staffID).Scan(&survivingSessions); err != nil || survivingSessions != 1 {
+		t.Fatalf("staff sessions=%d err=%v", survivingSessions, err)
+	}
+
+	var participantID string
+	err = db.QueryRowContext(ctx, `INSERT INTO users(email,password_hash,role)
+        VALUES('person@migration.test','hash','participant') RETURNING id::text,must_change_password`).Scan(&participantID, new(bool))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, table := range []string{"registration_challenges", "favorites", "history"} {
+		var exists bool
+		if err := db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, table).Scan(&exists); err != nil || !exists {
+			t.Fatalf("%s: exists=%v err=%v", table, exists, err)
+		}
+	}
+
+	err = goose.DownContext(ctx, db, ".")
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || !strings.Contains(pgErr.Message, "participant or library data exists") {
+		t.Fatalf("participant down guard: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM users WHERE id=$1::uuid`, participantID); err != nil {
+		t.Fatal(err)
+	}
+
+	var productionID string
+	if err := db.QueryRowContext(ctx, `INSERT INTO productions(title,language,created_by)
+        VALUES('Guard','en',$1::uuid) RETURNING id::text`, staffID).Scan(&productionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO favorites(user_id,production_id) VALUES($1::uuid,$2::uuid)`, staffID, productionID); err != nil {
+		t.Fatal(err)
+	}
+	err = goose.DownContext(ctx, db, ".")
+	if !errors.As(err, &pgErr) || pgErr.Code != "P0001" {
+		t.Fatalf("favorite down guard: %v", err)
+	}
+
+	if _, err := db.ExecContext(ctx, `DELETE FROM favorites WHERE user_id=$1::uuid`, staffID); err != nil {
+		t.Fatal(err)
+	}
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	} // migration 9
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	} // migration 8 keeps enum value
+	var roleExists bool
+	if err := db.QueryRowContext(ctx, `SELECT EXISTS(
+        SELECT 1 FROM pg_enum e JOIN pg_type ty ON ty.oid=e.enumtypid
+        WHERE ty.typname='user_role' AND e.enumlabel='participant')`).Scan(&roleExists); err != nil || !roleExists {
+		t.Fatalf("participant enum must remain: exists=%v err=%v", roleExists, err)
+	}
+}

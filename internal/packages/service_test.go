@@ -643,6 +643,12 @@ VALUES ($1::uuid, $2::uuid, $3, $4, $5::uuid, $6::uuid, $7::uuid, 2000, '{"forma
 			}
 		})
 	}
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	} // migration 9
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	} // migration 8
 	err = goose.DownContext(ctx, db, ".")
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) || pgErr.Code != "P0001" || pgErr.Message != "cannot downgrade while separated packages exist" {
