@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/catalog"
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/packages"
@@ -36,6 +37,9 @@ type Dependencies struct {
 	// Packages, when set together with Auth, mounts SoundFont (admin
 	// management, staff listing), preview, render and package routes.
 	Packages packages.API
+	// Catalog mounts the participant-safe latest-package catalog list. Player
+	// registration and participant signing are intentionally separate.
+	Catalog catalog.API
 	// WebDist, when set, serves the built SPA from that directory for every
 	// non-API GET/HEAD request (see SPAHandler). API paths (/v1, /internal,
 	// /healthz) are never answered with the SPA.
@@ -68,6 +72,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.Packages != nil {
 		packages.NewHandler(deps.Packages).Register(mux)
+	}
+	if deps.Catalog != nil {
+		catalog.NewHandler(deps.Catalog).Register(mux)
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.

@@ -1,0 +1,69 @@
+package catalog
+
+import (
+	"encoding/json"
+	"errors"
+	"log"
+	"net/http"
+	"strconv"
+
+	"karaoke/internal/auth"
+)
+
+type Handler struct{ api API }
+
+func NewHandler(api API) *Handler { return &Handler{api: api} }
+
+func (h *Handler) Register(mux *http.ServeMux) {
+	mux.Handle("GET /v1/catalog", noStore(auth.RequireUser(http.HandlerFunc(h.list))))
+}
+
+func noStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
+	query := r.URL.Query()
+	filter := ListFilter{
+		Query: query.Get("q"), Language: query.Get("language"), AccompanimentMode: query.Get("accompaniment_mode"),
+		Sort: query.Get("sort"), Cursor: query.Get("cursor"),
+	}
+	if raw := query.Get("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil {
+			writeCatalogError(w, r, ErrInvalidFilter)
+			return
+		}
+		filter.Limit = limit
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	result, err := h.api.List(r.Context(), actor, filter)
+	if err != nil {
+		writeCatalogError(w, r, err)
+		return
+	}
+	writeCatalogJSON(w, http.StatusOK, result)
+}
+
+func writeCatalogJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeCatalogError(w http.ResponseWriter, r *http.Request, err error) {
+	code, message := "internal_error", "Internal error"
+	status := http.StatusInternalServerError
+	switch {
+	case errors.Is(err, ErrInvalidCursor):
+		code, message, status = "invalid_cursor", "Invalid cursor", http.StatusBadRequest
+	case errors.Is(err, ErrInvalidFilter):
+		code, message, status = "invalid_filter", "Invalid catalog filters", http.StatusBadRequest
+	default:
+		log.Printf("catalog: %s %s: %v", r.Method, r.URL.Path, err)
+	}
+	writeCatalogJSON(w, status, map[string]string{"code": code, "message": message})
+}

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/catalog"
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/packages"
@@ -163,6 +164,47 @@ func TestRouterMountsRevisionRoutes(t *testing.T) {
 }
 
 type noPackages struct{ packages.API }
+
+type participantAuthStore struct {
+	emptyStore
+	user auth.User
+}
+
+func (s participantAuthStore) SessionByTokenHash(context.Context, []byte) (auth.SessionRecord, error) {
+	return auth.SessionRecord{User: s.user, Active: true, ExpiresAt: time.Now().Add(time.Hour)}, nil
+}
+
+type routerCatalog struct{}
+
+func (routerCatalog) List(context.Context, auth.User, catalog.ListFilter) (catalog.ListResult, error) {
+	return catalog.ListResult{Items: []catalog.Item{}}, nil
+}
+
+func TestRouterMountsCatalogForParticipantAndDeniesStaffRoutes(t *testing.T) {
+	participant := auth.User{ID: "11111111-2222-4333-8444-555555555555", Email: "participant@example.com", Role: auth.RoleParticipant}
+	authSvc := auth.NewService(participantAuthStore{user: participant}, auth.Options{TTL: time.Hour})
+	r := NewRouter(Dependencies{Auth: authSvc, Catalog: routerCatalog{}, Productions: noProductions{}, Packages: noPackages{}})
+	request := func(path string, authenticated bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if authenticated {
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "participant-session"})
+		}
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := request("/v1/catalog", false); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous catalog status=%d body=%s", rec.Code, rec.Body)
+	}
+	if rec := request("/v1/catalog", true); rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("participant catalog status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
+	}
+	for _, path := range []string{"/v1/productions", "/v1/packages/11111111-2222-4333-8444-555555555555"} {
+		if rec := request(path, true); rec.Code != http.StatusForbidden {
+			t.Fatalf("participant staff route %s status=%d body=%s", path, rec.Code, rec.Body)
+		}
+	}
+}
 
 func TestRouterMountsPackageRoutesAlongsideJobsAndRevisions(t *testing.T) {
 	const id = "11111111-2222-4333-8444-555555555555"

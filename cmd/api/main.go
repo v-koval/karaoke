@@ -17,6 +17,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/catalog"
 	"karaoke/internal/config"
 	"karaoke/internal/contracts"
 	"karaoke/internal/database"
@@ -132,6 +133,7 @@ func run() error {
 		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
 		Packages: packages.NewService(packages.NewRepository(pool), store, packages.Options{
 			MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion}),
+		Catalog: catalog.NewService(catalog.NewRepository(pool)),
 		WebDist: webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
