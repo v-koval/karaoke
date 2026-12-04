@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -47,16 +46,18 @@ func TestChallengeRepositoryRoundTrip(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	input := Challenge{
 		ID:            "00000000-0000-4000-8000-000000000010",
+		Challenge:     "000102030405060708090a0b0c0d0e0f",
 		ChallengeHash: bytes.Repeat([]byte{1}, 32),
 		Difficulty:    24,
 		ExpiresAt:     now.Add(5 * time.Minute),
 		CreatedAt:     now,
 	}
 	created := createTestChallenge(t, repo, input)
-	if created.ID != input.ID || !bytes.Equal(created.ChallengeHash, input.ChallengeHash) ||
+	if created.ID != input.ID || created.Challenge != input.Challenge ||
+		!bytes.Equal(created.ChallengeHash, input.ChallengeHash) ||
 		created.Difficulty != input.Difficulty || !created.ExpiresAt.Equal(input.ExpiresAt) ||
 		!created.CreatedAt.Equal(input.CreatedAt) || created.ConsumedAt != nil {
-		t.Fatalf("created challenge mismatch: %+v", created)
+		t.Fatal("created challenge metadata mismatch or plaintext was not returned")
 	}
 	got, err := repo.ChallengeByID(ctx, created.ID)
 	if err != nil {
@@ -65,7 +66,7 @@ func TestChallengeRepositoryRoundTrip(t *testing.T) {
 	if got.ID != created.ID || !bytes.Equal(got.ChallengeHash, created.ChallengeHash) ||
 		got.Difficulty != created.Difficulty || !got.ExpiresAt.Equal(created.ExpiresAt) ||
 		!got.CreatedAt.Equal(created.CreatedAt) || got.ConsumedAt != nil || got.Challenge != "" {
-		t.Fatalf("stored challenge mismatch: %+v", got)
+		t.Fatal("stored challenge mismatch or plaintext was persisted")
 	}
 	if _, err := repo.ChallengeByID(ctx, "00000000-0000-4000-8000-000000000099"); !errors.Is(err, ErrInvalidChallenge) {
 		t.Fatalf("missing challenge: %v", err)
@@ -83,29 +84,73 @@ func TestChallengeRepositoryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestChallengeRepositoryRejectsMalformedID(t *testing.T) {
+	repo := NewRepository(testPool(t))
+	ctx := context.Background()
+	now := time.Now()
+	c := createTestChallenge(t, repo, Challenge{
+		ID: "00000000-0000-4000-8000-000000000011", ChallengeHash: bytes.Repeat([]byte{11}, 32),
+		Difficulty: 18, ExpiresAt: now.Add(5 * time.Minute), CreatedAt: now,
+	})
+	if _, err := repo.ChallengeByID(ctx, "not-a-uuid"); !errors.Is(err, ErrInvalidChallenge) {
+		t.Errorf("malformed lookup: %v", err)
+	}
+	if err := repo.ConsumeChallenge(ctx, "not-a-uuid", c.ChallengeHash, c.Difficulty, now); !errors.Is(err, ErrInvalidChallenge) {
+		t.Errorf("malformed consume: %v", err)
+	}
+	got, err := repo.ChallengeByID(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ConsumedAt != nil {
+		t.Fatal("malformed consume updated the stored challenge")
+	}
+}
+
 func TestConsumeChallengeOnlyOnce(t *testing.T) {
 	pool := testPool(t)
 	repo := NewRepository(pool)
 	ctx := context.Background()
+	now := time.Now().UTC().Truncate(time.Microsecond)
 	c := createTestChallenge(t, repo, Challenge{
 		ID:            "00000000-0000-4000-8000-000000000001",
 		ChallengeHash: make([]byte, 32), Difficulty: 18,
-		ExpiresAt: time.Now().Add(5 * time.Minute), CreatedAt: time.Now(),
+		ExpiresAt: now.Add(5 * time.Minute), CreatedAt: now,
 	})
-	var successes atomic.Int32
+	start := make(chan struct{})
+	errs := make(chan error, 8)
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if err := repo.ConsumeChallenge(ctx, c.ID, c.ChallengeHash, c.Difficulty, time.Now()); err == nil {
-				successes.Add(1)
-			}
+			<-start
+			errs <- repo.ConsumeChallenge(ctx, c.ID, c.ChallengeHash, c.Difficulty, now)
 		}()
 	}
+	close(start)
 	wg.Wait()
-	if successes.Load() != 1 {
-		t.Fatalf("successful consumes=%d", successes.Load())
+	close(errs)
+	var successes, invalid int
+	for err := range errs {
+		switch {
+		case err == nil:
+			successes++
+		case errors.Is(err, ErrInvalidChallenge):
+			invalid++
+		default:
+			t.Errorf("unexpected consumer error: %v", err)
+		}
+	}
+	if successes != 1 || invalid != 7 {
+		t.Fatalf("successful consumes=%d, invalid consumes=%d", successes, invalid)
+	}
+	got, err := repo.ChallengeByID(ctx, c.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ConsumedAt == nil || !got.ConsumedAt.Equal(now) {
+		t.Fatal("winning consume did not persist consumed_at")
 	}
 }
 

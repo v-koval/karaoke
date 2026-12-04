@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -25,10 +26,22 @@ func (r *Repository) CreateChallenge(ctx context.Context, c Challenge) (Challeng
 		RETURNING id::text, challenge_hash, difficulty, expires_at, consumed_at, created_at`,
 		c.ID, c.ChallengeHash, c.Difficulty, c.ExpiresAt, c.CreatedAt).
 		Scan(&stored.ID, &stored.ChallengeHash, &stored.Difficulty, &stored.ExpiresAt, &stored.ConsumedAt, &stored.CreatedAt)
-	return stored, err
+	if err != nil {
+		return Challenge{}, err
+	}
+	stored.Challenge = c.Challenge
+	return stored, nil
+}
+
+func validChallengeID(id string) bool {
+	var parsed pgtype.UUID
+	return parsed.Scan(id) == nil
 }
 
 func (r *Repository) ChallengeByID(ctx context.Context, id string) (Challenge, error) {
+	if !validChallengeID(id) {
+		return Challenge{}, ErrInvalidChallenge
+	}
 	var c Challenge
 	err := r.pool.QueryRow(ctx, `
 		SELECT id::text, challenge_hash, difficulty, expires_at, consumed_at, created_at
@@ -42,6 +55,9 @@ func (r *Repository) ChallengeByID(ctx context.Context, id string) (Challenge, e
 }
 
 func (r *Repository) ConsumeChallenge(ctx context.Context, id string, challengeHash []byte, difficulty int, now time.Time) error {
+	if !validChallengeID(id) {
+		return ErrInvalidChallenge
+	}
 	var consumedAt time.Time
 	err := r.pool.QueryRow(ctx, `
 		UPDATE registration_challenges
