@@ -238,7 +238,7 @@ func TestPasswordChangeRejectsRevokedSessionAfterReset(t *testing.T) {
 	}
 }
 
-func TestPasswordChangeRejectsSnapshotInvalidatedByAdminReset(t *testing.T) {
+func TestPasswordChangeRotateSessionsRejectsSnapshotInvalidatedByAdminReset(t *testing.T) {
 	for _, tt := range []struct {
 		name              string
 		temporaryPassword string
