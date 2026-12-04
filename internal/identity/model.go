@@ -12,6 +12,8 @@ var (
 	ErrInvalidChallenge        = errors.New("identity: invalid challenge")
 	ErrRegistrationUnavailable = errors.New("identity: registration unavailable")
 	ErrInvalidEmail            = errors.New("identity: invalid email")
+	ErrForbidden               = errors.New("identity: forbidden")
+	ErrNotFound                = auth.ErrNotFound
 )
 
 type Challenge struct {
@@ -37,7 +39,30 @@ type RegistrationResult struct {
 	Session auth.LoginResult
 }
 
+type ChangePasswordRequest struct {
+	CurrentPassword string `json:"current_password"`
+	NewPassword     string `json:"new_password"`
+}
+
+type ParticipantAccount struct {
+	ID                 string    `json:"id"`
+	Email              string    `json:"email"`
+	Active             bool      `json:"active"`
+	MustChangePassword bool      `json:"must_change_password"`
+	CreatedAt          time.Time `json:"created_at"`
+}
+
 type API interface {
 	IssueChallenge(context.Context, string) (Challenge, error)
 	Register(context.Context, string, RegistrationRequest) (RegistrationResult, error)
+}
+
+// AccountAPI is implemented by identity services that support password and
+// participant administration. It is separate from API so registration-only
+// test doubles and embedders retain their existing narrow dependency.
+type AccountAPI interface {
+	ChangePassword(context.Context, auth.User, string, ChangePasswordRequest) (RegistrationResult, error)
+	ListParticipants(context.Context, auth.User) ([]ParticipantAccount, error)
+	SetParticipantActive(context.Context, auth.User, string, bool) error
+	ResetParticipantPassword(context.Context, auth.User, string, string) (string, error)
 }

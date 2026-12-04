@@ -23,12 +23,14 @@ type HandlerOptions struct {
 
 type Handler struct {
 	api      API
+	account  AccountAPI
 	secure   bool
 	clientIP *auth.ClientIPResolver
 }
 
 func NewHandler(api API, opts ...HandlerOptions) *Handler {
-	h := &Handler{api: api, clientIP: auth.NewClientIPResolver(nil)}
+	account, _ := api.(AccountAPI)
+	h := &Handler{api: api, account: account, clientIP: auth.NewClientIPResolver(nil)}
 	if len(opts) > 0 {
 		h.secure = opts[0].SecureCookies
 		if opts[0].ClientIP != nil {
@@ -66,6 +68,12 @@ func NoStore(next http.Handler) http.Handler {
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /v1/auth/register/challenge", http.HandlerFunc(h.issueChallenge))
 	mux.Handle("POST /v1/auth/register", http.HandlerFunc(h.register))
+	user := auth.RequireUser
+	admin := auth.RequireRole(auth.RoleAdmin)
+	mux.Handle("POST /v1/auth/password/change", user(http.HandlerFunc(h.changePassword)))
+	mux.Handle("GET /v1/admin/participants", admin(http.HandlerFunc(h.listParticipants)))
+	mux.Handle("PATCH /v1/admin/participants/{id}", admin(http.HandlerFunc(h.setParticipantActive)))
+	mux.Handle("POST /v1/admin/participants/{id}/password-reset", admin(http.HandlerFunc(h.resetParticipantPassword)))
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
@@ -164,4 +172,138 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 		auth.WriteSessionCookies(w, r, result.Session, h.secure)
 		writeJSON(w, http.StatusCreated, result.User)
 	}
+}
+
+func (h *Handler) accountService(w http.ResponseWriter, r *http.Request) AccountAPI {
+	if h.account != nil {
+		return h.account
+	}
+	log.Printf("identity: %s %s: account API unavailable", r.Method, r.URL.Path)
+	writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error")
+	return nil
+}
+
+func writeAccountError(w http.ResponseWriter, r *http.Request, err error, retry time.Duration) {
+	switch {
+	case errors.Is(err, auth.ErrRateLimited):
+		w.Header().Set("Retry-After", retryAfterSeconds(retry))
+		writeProblem(w, http.StatusTooManyRequests, "rate_limited", "Too many requests; try again later")
+	case errors.Is(err, auth.ErrPasswordServiceBusy):
+		w.Header().Set("Retry-After", "2")
+		writeProblem(w, http.StatusServiceUnavailable, "password_service_busy", "Service busy; try again shortly")
+	case errors.Is(err, auth.ErrInvalidCredentials):
+		writeProblem(w, http.StatusUnauthorized, "invalid_credentials", "Invalid current password")
+	case errors.Is(err, ErrForbidden):
+		writeProblem(w, http.StatusForbidden, "forbidden", "Insufficient permissions")
+	case errors.Is(err, ErrNotFound):
+		writeProblem(w, http.StatusNotFound, "not_found", "Not found")
+	case errors.Is(err, auth.ErrPasswordLength):
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_password", "Password must contain 12-128 characters")
+	default:
+		log.Printf("identity: %s %s: %v", r.Method, r.URL.Path, err)
+		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error")
+	}
+}
+
+func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	account := h.accountService(w, r)
+	if account == nil {
+		return
+	}
+	var req ChangePasswordRequest
+	if !decodeIdentityJSON(w, r, &req) {
+		return
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	client := h.clientIP.ClientIP(r)
+	result, err := account.ChangePassword(r.Context(), actor, client, req)
+	if err != nil {
+		var retry time.Duration
+		if svc, ok := h.api.(interface {
+			PasswordRetryAfter(string, string) time.Duration
+		}); ok {
+			retry = svc.PasswordRetryAfter(actor.ID, client)
+		}
+		writeAccountError(w, r, err, retry)
+		return
+	}
+	auth.WriteSessionCookies(w, r, result.Session, h.secure)
+	writeJSON(w, http.StatusOK, result.User)
+}
+
+func (h *Handler) listParticipants(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	account := h.accountService(w, r)
+	if account == nil {
+		return
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	accounts, err := account.ListParticipants(r.Context(), actor)
+	if err != nil {
+		var retry time.Duration
+		if svc, ok := h.api.(interface{ AdminRetryAfter(string) time.Duration }); ok {
+			retry = svc.AdminRetryAfter(actor.ID)
+		}
+		writeAccountError(w, r, err, retry)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Items []ParticipantAccount `json:"items"`
+	}{Items: accounts})
+}
+
+func (h *Handler) setParticipantActive(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	account := h.accountService(w, r)
+	if account == nil {
+		return
+	}
+	var req struct {
+		Active *bool `json:"active"`
+	}
+	if !decodeIdentityJSON(w, r, &req) {
+		return
+	}
+	if req.Active == nil {
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_active", "Active must be a boolean")
+		return
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	if err := account.SetParticipantActive(r.Context(), actor, r.PathValue("id"), *req.Active); err != nil {
+		var retry time.Duration
+		if svc, ok := h.api.(interface{ AdminRetryAfter(string) time.Duration }); ok {
+			retry = svc.AdminRetryAfter(actor.ID)
+		}
+		writeAccountError(w, r, err, retry)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) resetParticipantPassword(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	account := h.accountService(w, r)
+	if account == nil {
+		return
+	}
+	var req struct {
+		NewTemporaryPassword string `json:"new_temporary_password"`
+	}
+	if !decodeIdentityJSON(w, r, &req) {
+		return
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	temporaryPassword, err := account.ResetParticipantPassword(r.Context(), actor, r.PathValue("id"), req.NewTemporaryPassword)
+	if err != nil {
+		var retry time.Duration
+		if svc, ok := h.api.(interface{ AdminRetryAfter(string) time.Duration }); ok {
+			retry = svc.AdminRetryAfter(actor.ID)
+		}
+		writeAccountError(w, r, err, retry)
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		TemporaryPassword string `json:"temporary_password"`
+	}{TemporaryPassword: temporaryPassword})
 }

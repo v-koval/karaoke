@@ -112,6 +112,130 @@ func (r *Repository) CreateParticipantSession(ctx context.Context, email, passwo
 	return user, nil
 }
 
+func (r *Repository) ListParticipants(ctx context.Context) ([]ParticipantAccount, error) {
+	rows, err := r.pool.Query(ctx, `
+		SELECT id::text, email, active, must_change_password, created_at
+		FROM users
+		WHERE role = 'participant'
+		ORDER BY created_at DESC, id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	accounts := make([]ParticipantAccount, 0)
+	for rows.Next() {
+		var account ParticipantAccount
+		if err := rows.Scan(&account.ID, &account.Email, &account.Active, &account.MustChangePassword, &account.CreatedAt); err != nil {
+			return nil, err
+		}
+		accounts = append(accounts, account)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return accounts, nil
+}
+
+// beginParticipantMutation locks one participant for an account/session
+// mutation. Missing accounts and non-participant roles are indistinguishable.
+func (r *Repository) beginParticipantMutation(ctx context.Context, id string, requireActive bool) (pgx.Tx, auth.User, error) {
+	if !validChallengeID(id) {
+		return nil, auth.User{}, ErrNotFound
+	}
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return nil, auth.User{}, err
+	}
+	var user auth.User
+	err = tx.QueryRow(ctx, `
+		SELECT id::text, email, role::text, must_change_password
+		FROM users
+		WHERE id = $1::uuid AND role = 'participant' AND (NOT $2 OR active)
+		FOR UPDATE`, id, requireActive).
+		Scan(&user.ID, &user.Email, &user.Role, &user.MustChangePassword)
+	if err != nil {
+		_ = tx.Rollback(ctx)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, auth.User{}, ErrNotFound
+		}
+		return nil, auth.User{}, err
+	}
+	return tx, user, nil
+}
+
+func (r *Repository) SetParticipantActiveAndRevoke(ctx context.Context, id string, active bool) error {
+	tx, _, err := r.beginParticipantMutation(ctx, id, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `UPDATE users SET active = $2 WHERE id = $1::uuid`, id, active); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1::uuid`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repository) ResetParticipantAndRevoke(ctx context.Context, id, passwordHash string) error {
+	tx, _, err := r.beginParticipantMutation(ctx, id, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		UPDATE users SET password_hash = $2, must_change_password = true
+		WHERE id = $1::uuid`, id, passwordHash); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1::uuid`, id); err != nil {
+		return err
+	}
+	return tx.Commit(ctx)
+}
+
+func (r *Repository) RotatePasswordAndSession(ctx context.Context, id, passwordHash string, tokenHash, csrfHash []byte, expiresAt time.Time) (auth.User, error) {
+	tx, user, err := r.beginParticipantMutation(ctx, id, true)
+	if err != nil {
+		return auth.User{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `
+		UPDATE users SET password_hash = $2, must_change_password = false
+		WHERE id = $1::uuid`, id, passwordHash); err != nil {
+		return auth.User{}, err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM sessions WHERE user_id = $1::uuid`, id); err != nil {
+		return auth.User{}, err
+	}
+	if _, err := tx.Exec(ctx, `
+		INSERT INTO sessions(user_id, token_hash, csrf_hash, expires_at)
+		VALUES($1::uuid, $2, $3, $4)`, id, tokenHash, csrfHash, expiresAt); err != nil {
+		return auth.User{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return auth.User{}, err
+	}
+	user.MustChangePassword = false
+	return user, nil
+}
+
+func (r *Repository) activeParticipantByID(ctx context.Context, id string) (auth.UserRecord, error) {
+	if !validChallengeID(id) {
+		return auth.UserRecord{}, ErrNotFound
+	}
+	var user auth.UserRecord
+	err := r.pool.QueryRow(ctx, `
+		SELECT id::text, email, role::text, must_change_password, password_hash, active
+		FROM users WHERE id = $1::uuid AND role = 'participant'`, id).
+		Scan(&user.ID, &user.Email, &user.Role, &user.MustChangePassword, &user.PasswordHash, &user.Active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return auth.UserRecord{}, ErrNotFound
+	}
+	return user, err
+}
+
 func (r *Repository) SweepChallenges(ctx context.Context, now time.Time) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
 		DELETE FROM registration_challenges
