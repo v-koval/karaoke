@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
@@ -67,6 +68,40 @@ func TestRouterMountsAuthRoutes(t *testing.T) {
 	r.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
 	if rec.Code != 200 {
 		t.Fatalf("health %d", rec.Code)
+	}
+}
+
+type routerIdentity struct{}
+
+func (routerIdentity) IssueChallenge(context.Context, string) (identity.Challenge, error) {
+	return identity.Challenge{ID: "challenge-id", Challenge: "challenge", Difficulty: 18}, nil
+}
+
+func (routerIdentity) Register(context.Context, string, identity.RegistrationRequest) (identity.RegistrationResult, error) {
+	user := auth.User{ID: "participant-id", Email: "router@example.com", Role: auth.RoleParticipant}
+	return identity.RegistrationResult{User: user, Session: auth.LoginResult{
+		User: user, SessionToken: "session", CSRFToken: "csrf", ExpiresAt: time.Now().Add(time.Hour), MaxAge: 3600,
+	}}, nil
+}
+
+func TestRouterMountsAnonymousIdentityRoutes(t *testing.T) {
+	r := NewRouter(Dependencies{
+		Auth: auth.NewService(emptyStore{}, auth.Options{}), Identity: routerIdentity{},
+		ClientIP: auth.NewClientIPResolver(nil),
+	})
+	rec := httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/auth/register/challenge", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("challenge status %d %s headers=%v", rec.Code, rec.Body, rec.Header())
+	}
+	rec = httptest.NewRecorder()
+	r.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/v1/auth/register", strings.NewReader(`{
+		"email":"router@example.com","password":"correct-horse-12",
+		"challenge_id":"challenge-id","challenge":"challenge","nonce":"1"
+	}`)))
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"role":"participant"`) ||
+		len(rec.Result().Cookies()) != 2 || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("register status %d %s headers=%v", rec.Code, rec.Body, rec.Header())
 	}
 }
 

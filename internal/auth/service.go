@@ -150,6 +150,7 @@ type LoginResult struct {
 	SessionToken string
 	CSRFToken    string
 	ExpiresAt    time.Time
+	MaxAge       int
 }
 
 func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error) {
@@ -199,7 +200,7 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	}
 	s.ipLimiter.Reset(ipKey)
 	s.limiter.Reset(key)
-	return LoginResult{User: u.User, SessionToken: token, CSRFToken: csrf, ExpiresAt: exp}, nil
+	return LoginResult{User: u.User, SessionToken: token, CSRFToken: csrf, ExpiresAt: exp, MaxAge: int(s.ttl.Seconds())}, nil
 }
 
 func (s *Service) loginRetryAfter(client, email string) time.Duration {

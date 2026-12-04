@@ -376,6 +376,22 @@ func TestParticipantRolesAndForcedPasswordGate(t *testing.T) {
 	}
 }
 
+func TestWriteSessionCookiesUsesLoginResultMaxAge(t *testing.T) {
+	expires := time.Date(2027, 2, 3, 4, 5, 6, 0, time.UTC)
+	result := LoginResult{SessionToken: "session", CSRFToken: "csrf", ExpiresAt: expires, MaxAge: 17}
+	rec := httptest.NewRecorder()
+	WriteSessionCookies(rec, httptest.NewRequest("POST", "/v1/auth/register", nil), result, false)
+	cookies := rec.Result().Cookies()
+	if len(cookies) != 2 {
+		t.Fatalf("cookies: %v", cookies)
+	}
+	for _, cookie := range cookies {
+		if cookie.MaxAge != 17 || !cookie.Expires.Equal(expires) {
+			t.Fatalf("cookie %s: MaxAge=%d Expires=%v", cookie.Name, cookie.MaxAge, cookie.Expires)
+		}
+	}
+}
+
 func TestExistingSessionForDisabledAccount(t *testing.T) {
 	h := newHarness(t)
 	u := h.st.addUser("disable-me@example.com", RoleParticipant, true)

@@ -5,6 +5,7 @@ import (
 	"net/http"
 
 	"karaoke/internal/auth"
+	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
@@ -18,6 +19,10 @@ type Dependencies struct {
 	Auth *auth.Service
 	// SecureCookies forces Secure session/CSRF cookies (see config.SecureCookies).
 	SecureCookies bool
+	// ClientIP is shared by login, challenge, and registration rate limiting.
+	ClientIP *auth.ClientIPResolver
+	// Identity mounts anonymous registration challenge and registration routes.
+	Identity identity.API
 	// Productions, when set together with Auth, mounts /v1/productions routes.
 	Productions productions.API
 	// Jobs, when set together with Auth, mounts the staff /v1/jobs routes and
@@ -47,6 +52,11 @@ func NewRouter(deps Dependencies) http.Handler {
 		return withSPA(jsonNotFound(mux), deps.WebDist)
 	}
 	auth.NewHandler(deps.Auth, auth.HandlerOptions{SecureCookies: deps.SecureCookies}).Register(mux)
+	if deps.Identity != nil {
+		identity.NewHandler(deps.Identity, identity.HandlerOptions{
+			SecureCookies: deps.SecureCookies, ClientIP: deps.ClientIP,
+		}).Register(mux)
+	}
 	if deps.Productions != nil {
 		productions.NewHandler(deps.Productions).Register(mux)
 	}
@@ -61,7 +71,11 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.
-	return withSPA(deps.Auth.Middleware(jsonNotFound(mux)), deps.WebDist)
+	handler := deps.Auth.Middleware(jsonNotFound(mux))
+	if deps.Identity != nil {
+		handler = identity.NoStore(handler)
+	}
+	return withSPA(handler, deps.WebDist)
 }
 
 // withSPA routes API paths to api and everything else to the SPA, when one

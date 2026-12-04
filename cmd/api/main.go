@@ -90,10 +90,15 @@ func run() error {
 		return fmt.Errorf("object storage unavailable at %s: %w", cfg.S3Endpoint, err)
 	}
 
+	resolver := auth.NewClientIPResolver(cfg.TrustedProxies)
 	authSvc := auth.NewService(auth.NewRepository(pool), auth.Options{
 		TTL:        cfg.SessionTTL,
-		ClientIP:   auth.NewClientIPResolver(cfg.TrustedProxies),
+		ClientIP:   resolver,
 		RateLimits: cfg.RateLimits,
+	})
+	identityRepo := identity.NewRepository(pool)
+	identitySvc := identity.NewService(identityRepo, identity.Options{
+		TTL: cfg.SessionTTL, Difficulty: cfg.RegistrationPoWDifficulty, Limits: cfg.RateLimits,
 	})
 	created, err := authSvc.BootstrapAdmin(ctx, os.Getenv("ADMIN_EMAIL"), os.Getenv("ADMIN_PASSWORD"))
 	if err != nil {
@@ -120,7 +125,7 @@ func run() error {
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
-		Auth: authSvc, SecureCookies: cfg.SecureCookies,
+		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
 		Productions: productionSvc,
 		Jobs:        jobSvc,
 		WorkerToken: cfg.WorkerToken,
@@ -148,7 +153,7 @@ func run() error {
 	}()
 	go func() {
 		defer background.Done()
-		identity.RunChallengeJanitor(reaperCtx, identity.NewRepository(pool), log.Default())
+		identity.RunChallengeJanitor(reaperCtx, identityRepo, log.Default())
 	}()
 	defer func() {
 		stopReaper()

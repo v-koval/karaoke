@@ -46,14 +46,6 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-func (h *Handler) setCookies(w http.ResponseWriter, r *http.Request, session, csrf string, expires time.Time, maxAge int) {
-	secure := h.opts.SecureCookies || r.TLS != nil
-	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Value: session, Path: "/", HttpOnly: true,
-		SameSite: http.SameSiteLaxMode, Secure: secure, Expires: expires, MaxAge: maxAge})
-	http.SetCookie(w, &http.Cookie{Name: CSRFCookie, Value: csrf, Path: "/", HttpOnly: false,
-		SameSite: http.SameSiteLaxMode, Secure: secure, Expires: expires, MaxAge: maxAge})
-}
-
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Email    string `json:"email"`
@@ -87,7 +79,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Internal error")
 		return
 	}
-	h.setCookies(w, r, res.SessionToken, res.CSRFToken, res.ExpiresAt, int(h.svc.TTL().Seconds()))
+	WriteSessionCookies(w, r, res, h.opts.SecureCookies)
 	writeJSON(w, http.StatusOK, res.User)
 }
 
@@ -98,7 +90,7 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "internal_error", "Internal error")
 		return
 	}
-	h.setCookies(w, r, "", "", time.Unix(0, 0), -1)
+	ClearSessionCookies(w, r, h.opts.SecureCookies)
 	w.WriteHeader(http.StatusNoContent)
 }
 
