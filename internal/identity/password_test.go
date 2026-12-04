@@ -2,6 +2,7 @@ package identity
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -234,5 +235,91 @@ func TestPasswordChangeRejectsRevokedSessionAfterReset(t *testing.T) {
 	}, participant.Cookies)
 	if old.Code != 401 || !strings.Contains(old.Body.String(), `"unauthenticated"`) {
 		t.Fatalf("reset left old session able to change password: %d %s", old.Code, old.Body)
+	}
+}
+
+func TestPasswordChangeRejectsSnapshotInvalidatedByAdminReset(t *testing.T) {
+	for _, tt := range []struct {
+		name              string
+		temporaryPassword string
+		restoreOldHash    bool
+	}{
+		{name: "changed-hash", temporaryPassword: "temporary-pass-12"},
+		// Restoring the old hash after a same-password reset isolates the
+		// forced-change flag as the only account field changed by the reset.
+		{name: "flag-only", temporaryPassword: "initial-password-12", restoreOldHash: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newIdentityHarness(t)
+			participant := h.register(t, "stale-"+tt.name+"@example.com", "initial-password-12")
+			pool := testPool(t)
+			repo := NewRepository(pool)
+			ctx := context.Background()
+			verified, err := repo.activeParticipantByID(ctx, participant.User.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			matches, err := auth.VerifyPasswordContext(ctx, verified.PasswordHash, "initial-password-12")
+			if err != nil || !matches {
+				t.Fatalf("snapshot verification: matches=%v err=%v", matches, err)
+			}
+
+			// The admin reset happens after password verification but before the
+			// stale caller can rotate the password and create its new session.
+			admin := h.loginAdmin(t, "stale-"+tt.name+"-admin@example.com", "admin-password-12")
+			reset := h.doAs(admin, "POST", "/v1/admin/participants/"+participant.User.ID+"/password-reset",
+				map[string]string{"new_temporary_password": tt.temporaryPassword})
+			if reset.Code != 200 {
+				t.Fatalf("reset: %d %s", reset.Code, reset.Body)
+			}
+			if tt.restoreOldHash {
+				if _, err := pool.Exec(ctx, `UPDATE users SET password_hash = $2 WHERE id = $1::uuid`,
+					participant.User.ID, verified.PasswordHash); err != nil {
+					t.Fatal(err)
+				}
+			}
+			resetState := readParticipantAccountState(t, pool, participant.User.ID)
+			if !resetState.MustChangePassword {
+				t.Fatal("test reset did not force password change")
+			}
+
+			newHash, err := auth.HashPassword("attacker-final-pass-12")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawSession, sessionHash, err := auth.NewToken()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, csrfHash, err := auth.NewToken()
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = repo.RotatePasswordAndSession(ctx, participant.User.ID, newHash, verified.PasswordHash, verified.MustChangePassword,
+				sessionHash, csrfHash, time.Now().Add(time.Hour))
+			if !errors.Is(err, auth.ErrInvalidCredentials) {
+				t.Fatalf("stale rotation: %v, want invalid credentials", err)
+			}
+			if after := readParticipantAccountState(t, pool, participant.User.ID); after != resetState {
+				t.Fatalf("stale rotation overwrote reset: after=%+v reset=%+v", after, resetState)
+			}
+			if old := h.doWithCookies("GET", "/v1/auth/me", nil, participant.Cookies); old.Code != 401 {
+				t.Fatalf("reset-revoked session restored: %d %s", old.Code, old.Body)
+			}
+			if _, err := auth.NewRepository(pool).SessionByTokenHash(ctx, auth.HashToken(rawSession)); !errors.Is(err, auth.ErrNotFound) {
+				t.Fatalf("stale rotation created an unrestricted session: %v", err)
+			}
+			temporary := h.loginParticipant("stale-"+tt.name+"@example.com", tt.temporaryPassword)
+			if temporary.Code != 200 || !strings.Contains(temporary.Body, `"must_change_password":true`) {
+				t.Fatalf("admin temporary password no longer works: %d %s", temporary.Code, temporary.Body)
+			}
+			if catalog := h.doWithCookies("GET", "/v1/catalog", nil, temporary.Cookies); catalog.Code != 403 ||
+				!strings.Contains(catalog.Body.String(), `"password_change_required"`) {
+				t.Fatalf("stale rotation cleared forced gate: %d %s", catalog.Code, catalog.Body)
+			}
+			if attacker := h.loginParticipant("stale-"+tt.name+"@example.com", "attacker-final-pass-12"); attacker.Code != 401 {
+				t.Fatalf("stale caller password works: %d %s", attacker.Code, attacker.Body)
+			}
+		})
 	}
 }

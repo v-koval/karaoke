@@ -138,27 +138,27 @@ func (r *Repository) ListParticipants(ctx context.Context) ([]ParticipantAccount
 
 // beginParticipantMutation locks one participant for an account/session
 // mutation. Missing accounts and non-participant roles are indistinguishable.
-func (r *Repository) beginParticipantMutation(ctx context.Context, id string, requireActive bool) (pgx.Tx, auth.User, error) {
+func (r *Repository) beginParticipantMutation(ctx context.Context, id string, requireActive bool) (pgx.Tx, auth.UserRecord, error) {
 	if !validChallengeID(id) {
-		return nil, auth.User{}, ErrNotFound
+		return nil, auth.UserRecord{}, ErrNotFound
 	}
 	tx, err := r.pool.Begin(ctx)
 	if err != nil {
-		return nil, auth.User{}, err
+		return nil, auth.UserRecord{}, err
 	}
-	var user auth.User
+	var user auth.UserRecord
 	err = tx.QueryRow(ctx, `
-		SELECT id::text, email, role::text, must_change_password
+		SELECT id::text, email, role::text, must_change_password, password_hash, active
 		FROM users
 		WHERE id = $1::uuid AND role = 'participant' AND (NOT $2 OR active)
 		FOR UPDATE`, id, requireActive).
-		Scan(&user.ID, &user.Email, &user.Role, &user.MustChangePassword)
+		Scan(&user.ID, &user.Email, &user.Role, &user.MustChangePassword, &user.PasswordHash, &user.Active)
 	if err != nil {
 		_ = tx.Rollback(ctx)
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, auth.User{}, ErrNotFound
+			return nil, auth.UserRecord{}, ErrNotFound
 		}
-		return nil, auth.User{}, err
+		return nil, auth.UserRecord{}, err
 	}
 	return tx, user, nil
 }
@@ -195,12 +195,17 @@ func (r *Repository) ResetParticipantAndRevoke(ctx context.Context, id, password
 	return tx.Commit(ctx)
 }
 
-func (r *Repository) RotatePasswordAndSession(ctx context.Context, id, passwordHash string, tokenHash, csrfHash []byte, expiresAt time.Time) (auth.User, error) {
-	tx, user, err := r.beginParticipantMutation(ctx, id, true)
+func (r *Repository) RotatePasswordAndSession(ctx context.Context, id, passwordHash, expectedPasswordHash string, expectedMustChangePassword bool, tokenHash, csrfHash []byte, expiresAt time.Time) (auth.User, error) {
+	tx, stored, err := r.beginParticipantMutation(ctx, id, true)
 	if err != nil {
 		return auth.User{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
+	// The verified snapshot must still match under the row lock. An admin reset
+	// may have changed only the forced-change flag, even for the same password.
+	if stored.PasswordHash != expectedPasswordHash || stored.MustChangePassword != expectedMustChangePassword {
+		return auth.User{}, auth.ErrInvalidCredentials
+	}
 	if _, err := tx.Exec(ctx, `
 		UPDATE users SET password_hash = $2, must_change_password = false
 		WHERE id = $1::uuid`, id, passwordHash); err != nil {
@@ -217,8 +222,8 @@ func (r *Repository) RotatePasswordAndSession(ctx context.Context, id, passwordH
 	if err := tx.Commit(ctx); err != nil {
 		return auth.User{}, err
 	}
-	user.MustChangePassword = false
-	return user, nil
+	stored.MustChangePassword = false
+	return stored.User, nil
 }
 
 func (r *Repository) activeParticipantByID(ctx context.Context, id string) (auth.UserRecord, error) {

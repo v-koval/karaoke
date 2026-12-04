@@ -237,7 +237,7 @@ func (s *Service) ChangePassword(ctx context.Context, actor auth.User, client st
 	// Compute expiry only after password verification, hashing, and token
 	// generation so a fresh session receives its full configured lifetime.
 	expiresAt := s.now().Add(s.ttl)
-	user, err := s.repo.RotatePasswordAndSession(ctx, actor.ID, passwordHash, sessionHash, csrfHash, expiresAt)
+	user, err := s.repo.RotatePasswordAndSession(ctx, actor.ID, passwordHash, stored.PasswordHash, stored.MustChangePassword, sessionHash, csrfHash, expiresAt)
 	if err != nil {
 		return RegistrationResult{}, err
 	}
