@@ -19,6 +19,7 @@ JOIN LATERAL (
   SELECT pk.id, pk.duration_ms, pk.accompaniment_mode, pk.created_at
   FROM packages pk
   WHERE pk.production_id = p.id
+    AND pk.created_at <= COALESCE($2::timestamptz, statement_timestamp())
   ORDER BY pk.created_at DESC, pk.id DESC
   LIMIT 1
 ) latest ON true
@@ -26,35 +27,38 @@ LEFT JOIN favorites fav
   ON fav.production_id = p.id AND fav.user_id = $1::uuid`
 
 const catalogItemColumns = `SELECT p.id::text, p.title, p.artist, p.language,
-latest.duration_ms, latest.accompaniment_mode, latest.created_at, (fav.user_id IS NOT NULL)`
+latest.duration_ms, latest.accompaniment_mode, latest.created_at, (fav.user_id IS NOT NULL), statement_timestamp()`
 
 type rowScanner interface{ Scan(...any) error }
 
-func scanItem(row rowScanner) (Item, error) {
+func scanItem(row rowScanner) (Item, time.Time, error) {
 	var item Item
+	var statementAt time.Time
 	err := row.Scan(&item.ProductionID, &item.Title, &item.Artist, &item.Language,
-		&item.DurationMS, &item.AccompanimentMode, &item.PublishedAt, &item.IsFavorite)
-	return item, err
+		&item.DurationMS, &item.AccompanimentMode, &item.PublishedAt, &item.IsFavorite, &statementAt)
+	return item, statementAt, err
 }
 
-func (r *Repository) queryItems(ctx context.Context, query string, args ...any) ([]Item, error) {
+func (r *Repository) queryItems(ctx context.Context, query string, args ...any) ([]Item, time.Time, error) {
 	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
 	defer rows.Close()
 	items := []Item{}
+	var statementAt time.Time
 	for rows.Next() {
-		item, err := scanItem(rows)
+		item, rowStatementAt, err := scanItem(rows)
 		if err != nil {
-			return nil, err
+			return nil, time.Time{}, err
 		}
+		statementAt = rowStatementAt
 		items = append(items, item)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, time.Time{}, err
 	}
-	return items, nil
+	return items, statementAt, nil
 }
 
 func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter) (ListResult, error) {
@@ -65,7 +69,8 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 	if !canonicalUUID(actorID) {
 		return ListResult{}, fmt.Errorf("%w: invalid actor ID", ErrInvalidFilter)
 	}
-	args := []any{actorID}
+	args := []any{actorID, nil}
+	var snapshotAt time.Time
 	argument := func(value any) string {
 		args = append(args, value)
 		return fmt.Sprintf("$%d", len(args))
@@ -87,6 +92,8 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 		if err != nil {
 			return ListResult{}, err
 		}
+		snapshotAt, _ = time.Parse(time.RFC3339Nano, cursor.SnapshotAt)
+		args[1] = snapshotAt
 		id := argument(cursor.ProductionID)
 		switch filter.Sort {
 		case "newest":
@@ -115,11 +122,14 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 		query.WriteString(" ORDER BY lower(p.artist) ASC, lower(p.title) ASC, p.id ASC")
 	}
 	query.WriteString(" LIMIT " + argument(filter.Limit+1))
-	items, err := r.queryItems(ctx, query.String(), args...)
+	items, statementAt, err := r.queryItems(ctx, query.String(), args...)
 	if err != nil {
 		return ListResult{}, err
 	}
-	result := ListResult{Items: items}
+	result := ListResult{Items: items, SnapshotAt: statementAt}
+	if filter.Cursor != "" {
+		result.SnapshotAt = snapshotAt
+	}
 	if len(items) <= filter.Limit {
 		return result, nil
 	}
@@ -136,6 +146,7 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 	}
 	encoded, err := EncodeKeyset(KeysetCursor{
 		Kind: filter.Sort, Values: values, ProductionID: last.ProductionID, Fingerprint: filterFingerprint(filter),
+		SnapshotAt: result.SnapshotAt.UTC().Format(time.RFC3339Nano),
 	})
 	if err != nil {
 		return ListResult{}, err
@@ -154,7 +165,7 @@ func (r *Repository) ListByProductions(ctx context.Context, actorID string, ids 
 	if !canonicalUUID(actorID) {
 		return nil, fmt.Errorf("%w: invalid actor ID", ErrInvalidFilter)
 	}
-	args := []any{actorID}
+	args := []any{actorID, nil}
 	placeholders := make([]string, len(ids))
 	for i, id := range ids {
 		if !canonicalUUID(id) {
@@ -164,7 +175,7 @@ func (r *Repository) ListByProductions(ctx context.Context, actorID string, ids 
 		placeholders[i] = fmt.Sprintf("$%d::uuid", len(args))
 	}
 	query := catalogItemColumns + latestPackageProjection + " WHERE p.id IN (" + strings.Join(placeholders, ",") + ")"
-	items, err := r.queryItems(ctx, query, args...)
+	items, _, err := r.queryItems(ctx, query, args...)
 	if err != nil {
 		return nil, err
 	}

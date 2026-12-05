@@ -151,6 +151,18 @@ func TestCatalogLatestSearchFiltersAndCursor(t *testing.T) {
 	if page2.Items[0].DurationMS != latestFirst.DurationMS || page2.Items[0].DurationMS == 999999 {
 		t.Fatalf("duration must come from latest package: item=%+v package=%d", page2.Items[0], latestFirst.DurationMS)
 	}
+	if page.SnapshotAt.IsZero() || !page2.SnapshotAt.Equal(page.SnapshotAt) || page2.NextCursor == nil {
+		t.Fatalf("snapshot was not preserved: first=%v second=%v", page.SnapshotAt, page2.SnapshotAt)
+	}
+	fingerprint := filterFingerprint(ListFilter{Sort: "newest"})
+	firstCursor, err := DecodeKeyset(*page.NextCursor, "newest", fingerprint, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondCursor, err := DecodeKeyset(*page2.NextCursor, "newest", fingerprint, 1)
+	if err != nil || firstCursor.SnapshotAt == "" || secondCursor.SnapshotAt != firstCursor.SnapshotAt {
+		t.Fatalf("cursor snapshots=%q %q err=%v", firstCursor.SnapshotAt, secondCursor.SnapshotAt, err)
+	}
 
 	escaped, err := repo.List(ctx, f.userID, ListFilter{Query: `100%_\`, Sort: "title", Limit: 24})
 	if err != nil {
@@ -174,7 +186,7 @@ func TestCatalogFiltersCaseInsensitiveSearchAndFavorites(t *testing.T) {
 	ctx := context.Background()
 	ru := f.production("editing", "Небо", "ru", strptr("demucs_no_vocals"))
 	en := f.production("other", "Northern Wind", "en", strptr("synth"))
-	f.production("third", "Another Song", "en", strptr("synth"))
+	third := f.production("third", "Another Song", "en", strptr("synth"))
 	for productionID, artist := range map[string]string{ru: "Артист Заря", en: "Northern Lights"} {
 		if _, err := f.pool.Exec(ctx, `UPDATE productions SET artist=$2 WHERE id=$1::uuid`, productionID, artist); err != nil {
 			t.Fatal(err)
@@ -186,7 +198,7 @@ func TestCatalogFiltersCaseInsensitiveSearchAndFavorites(t *testing.T) {
 		want   []string
 	}{
 		{name: "Russian language", filter: ListFilter{Language: "ru"}, want: []string{ru}},
-		{name: "English language", filter: ListFilter{Language: "en"}, want: []string{en, f.revisions[en], "third"}},
+		{name: "English language", filter: ListFilter{Language: "en"}, want: []string{en, third}},
 		{name: "separated mode", filter: ListFilter{AccompanimentMode: "demucs_no_vocals"}, want: []string{ru}},
 		{name: "synth mode", filter: ListFilter{AccompanimentMode: "synth", Query: "wind"}, want: []string{en}},
 		{name: "Russian title", filter: ListFilter{Query: "нЕБо"}, want: []string{ru}},
@@ -197,22 +209,16 @@ func TestCatalogFiltersCaseInsensitiveSearchAndFavorites(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if tc.name == "English language" {
-				// IDs are easier to compare as a set below.
-				got, err := repo.List(ctx, f.userID, tc.filter)
-				if err != nil || len(got.Items) != 2 {
-					t.Fatalf("items=%+v err=%v", got.Items, err)
-				}
-				for _, item := range got.Items {
-					if item.Language != "en" {
-						t.Fatalf("unexpected item=%+v", item)
-					}
-				}
-				return
-			}
 			got, err := repo.List(ctx, f.userID, tc.filter)
-			if err != nil || len(got.Items) != len(tc.want) || got.Items[0].ProductionID != tc.want[0] {
-				t.Fatalf("items=%+v err=%v", got.Items, err)
+			if err != nil {
+				t.Fatal(err)
+			}
+			gotIDs := productionIDs(got.Items)
+			wantIDs := append([]string(nil), tc.want...)
+			sort.Strings(gotIDs)
+			sort.Strings(wantIDs)
+			if !reflect.DeepEqual(gotIDs, wantIDs) {
+				t.Fatalf("production IDs=%v want=%v", gotIDs, wantIDs)
 			}
 		})
 	}
@@ -335,17 +341,23 @@ func TestCatalogRepublishBetweenCursorPagesDoesNotDuplicateOrSkipOldItems(t *tes
 	ctx := context.Background()
 	first := f.production("first", "First", "en", strptr("synth"))
 	second := f.production("second", "Second", "en", strptr("synth"))
-	third := f.production("third", "Third", "en", strptr("synth"))
 	f.republish(first, "synth", time.Unix(300, 0))
-	f.republish(second, "synth", time.Unix(200, 0))
+	latestSecond := f.republish(second, "synth", time.Unix(200, 0))
 
 	page, err := repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1})
 	if err != nil || len(page.Items) != 1 || page.Items[0].ProductionID != first || page.NextCursor == nil {
 		t.Fatalf("first page=%+v err=%v", page, err)
 	}
 	got := []string{first}
-	f.republish(first, "demucs_no_vocals", time.Unix(400, 0))
+	postSnapshot := time.Now().Add(time.Hour)
+	// Republish both sides of the cursor and create a new production after the
+	// first statement's snapshot. The old second version must remain visible.
+	f.republish(first, "demucs_no_vocals", postSnapshot)
+	f.republish(second, "demucs_no_vocals", postSnapshot)
+	third := f.production("third", "Third", "en", nil)
+	f.republish(third, "synth", postSnapshot)
 	cursor := *page.NextCursor
+	var secondItem Item
 	for {
 		page, err = repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1, Cursor: cursor})
 		if err != nil {
@@ -353,15 +365,68 @@ func TestCatalogRepublishBetweenCursorPagesDoesNotDuplicateOrSkipOldItems(t *tes
 		}
 		for _, item := range page.Items {
 			got = append(got, item.ProductionID)
+			if item.ProductionID == second {
+				secondItem = item
+			}
 		}
 		if page.NextCursor == nil {
 			break
 		}
 		cursor = *page.NextCursor
 	}
-	want := []string{first, second, third}
+	want := []string{first, second}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("republish pagination got=%v want=%v", got, want)
+	}
+	if secondItem.AccompanimentMode != latestSecond.AccompanimentMode ||
+		secondItem.DurationMS != latestSecond.DurationMS || !secondItem.PublishedAt.Equal(latestSecond.CreatedAt) {
+		t.Fatalf("below-cursor item did not use snapshot package: item=%+v want=%+v", secondItem, latestSecond)
+	}
+}
+
+func TestCatalogSnapshotKeepsTitleAndArtistContent(t *testing.T) {
+	for _, sortName := range []string{"title", "artist"} {
+		t.Run(sortName, func(t *testing.T) {
+			f := newCatalogFixture(t)
+			repo := NewRepository(f.pool)
+			ctx := context.Background()
+			titles := []string{"Alpha", "Beta", "Charlie"}
+			artists := []string{"Artist A", "Artist B", "Artist C"}
+			ids := make([]string, len(titles))
+			for i := range titles {
+				ids[i] = f.production(fmt.Sprintf("snapshot-%d", i), titles[i], "en", strptr("synth"))
+				if _, err := f.pool.Exec(ctx, `UPDATE productions SET artist=$2 WHERE id=$1::uuid`, ids[i], artists[i]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			page, err := repo.List(ctx, f.userID, ListFilter{Sort: sortName, Limit: 1})
+			if err != nil || len(page.Items) != 1 || page.Items[0].ProductionID != ids[0] || page.NextCursor == nil {
+				t.Fatalf("first page=%+v err=%v", page, err)
+			}
+			// The last item is below either keyset cursor. Its post-snapshot
+			// publication must not change content observed by this traversal.
+			f.republish(ids[2], "demucs_no_vocals", time.Now().Add(time.Hour))
+			got := append([]Item(nil), page.Items...)
+			cursor := *page.NextCursor
+			for {
+				page, err = repo.List(ctx, f.userID, ListFilter{Sort: sortName, Limit: 1, Cursor: cursor})
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, page.Items...)
+				if page.NextCursor == nil {
+					break
+				}
+				cursor = *page.NextCursor
+			}
+			if gotIDs := productionIDs(got); !reflect.DeepEqual(gotIDs, ids) {
+				t.Fatalf("snapshot IDs=%v want=%v", gotIDs, ids)
+			}
+			last := got[len(got)-1]
+			if last.AccompanimentMode != "synth" || last.DurationMS != 61000 || !last.PublishedAt.Equal(time.Unix(100, 0)) {
+				t.Fatalf("%s returned post-snapshot content: %+v", sortName, last)
+			}
+		})
 	}
 }
 

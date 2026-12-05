@@ -73,7 +73,7 @@ func TestCatalogHandlerReadsFiltersAndAllowsEveryRole(t *testing.T) {
 				ProductionID: "11111111-2222-4333-8444-555555555555", Title: "Nебо", Artist: "Artist",
 				Language: "ru", DurationMS: 61000, AccompanimentMode: "synth",
 				PublishedAt: time.Unix(100, 0).UTC(), IsFavorite: true,
-			}}}}
+			}}, SnapshotAt: time.Unix(500, 0)}}
 			user := auth.User{ID: "11111111-2222-4333-8444-555555555555", Email: role + "@example.com", Role: role}
 			handler, cookie := catalogTestHandler(NewService(repo), user)
 			query := url.Values{
@@ -82,7 +82,7 @@ func TestCatalogHandlerReadsFiltersAndAllowsEveryRole(t *testing.T) {
 			}
 			wantFilter := ListFilter{Query: "nебо", Language: "ru", AccompanimentMode: "synth", Sort: "title", Limit: 7}
 			cursor, err := EncodeKeyset(KeysetCursor{
-				Kind: "title", Values: []string{"nебо"}, ProductionID: testCursorProductionID, Fingerprint: filterFingerprint(wantFilter),
+				Kind: "title", Values: []string{"nебо"}, ProductionID: testCursorProductionID, Fingerprint: filterFingerprint(wantFilter), SnapshotAt: testSnapshotTimestamp,
 			})
 			if err != nil {
 				t.Fatal(err)
@@ -103,7 +103,7 @@ func TestCatalogHandlerReadsFiltersAndAllowsEveryRole(t *testing.T) {
 			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || len(body.Items) != 1 || body.Items[0].DurationMS != 61000 {
 				t.Fatalf("body=%s err=%v", rec.Body, err)
 			}
-			for _, forbidden := range []string{"package_id", "revision", "manifest", "storage", "soundfont"} {
+			for _, forbidden := range []string{"package_id", "revision", "manifest", "storage", "soundfont", "snapshot_at"} {
 				if strings.Contains(strings.ToLower(rec.Body.String()), forbidden) {
 					t.Fatalf("response contains %q: %s", forbidden, rec.Body)
 				}
@@ -165,6 +165,42 @@ func TestCatalogHandlerMapsInvalidFilterAndCursor(t *testing.T) {
 			}
 			if rec.Header().Get("Cache-Control") != "no-store" || repo.calls != 0 {
 				t.Fatalf("headers=%v calls=%d", rec.Header(), repo.calls)
+			}
+		})
+	}
+}
+
+func TestCatalogHandlerRejectsSnapshotAndNULBeforeRepository(t *testing.T) {
+	cases := []struct {
+		name     string
+		sort     string
+		values   []string
+		snapshot string
+	}{
+		{name: "missing snapshot", sort: "newest", values: []string{testCursorTimestamp}},
+		{name: "invalid snapshot", sort: "newest", values: []string{testCursorTimestamp}, snapshot: "invalid"},
+		{name: "NUL title", sort: "title", values: []string{"bad\x00title"}, snapshot: testSnapshotTimestamp},
+		{name: "NUL artist title", sort: "artist", values: []string{"", "bad\x00title"}, snapshot: testSnapshotTimestamp},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := &recordingCatalogRepository{}
+			user := auth.User{ID: "11111111-2222-4333-8444-555555555555", Role: auth.RoleParticipant}
+			handler, cookie := catalogTestHandler(NewService(repo), user)
+			cursor, err := EncodeKeyset(KeysetCursor{
+				Kind: tc.sort, Values: tc.values, ProductionID: testCursorProductionID,
+				Fingerprint: filterFingerprint(ListFilter{Sort: tc.sort}), SnapshotAt: tc.snapshot,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := "/v1/catalog?" + url.Values{"sort": {tc.sort}, "cursor": {cursor}}.Encode()
+			rec := catalogRequest(t, handler, cookie, target)
+			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"code":"invalid_cursor"`) {
+				t.Fatalf("status=%d body=%s", rec.Code, rec.Body)
+			}
+			if repo.calls != 0 {
+				t.Fatalf("repository calls=%d", repo.calls)
 			}
 		})
 	}

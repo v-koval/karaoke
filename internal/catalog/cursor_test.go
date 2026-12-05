@@ -11,12 +11,13 @@ import (
 const (
 	testCursorProductionID = "11111111-2222-4333-8444-555555555555"
 	testCursorTimestamp    = "2026-12-04T10:11:12.123456789Z"
+	testSnapshotTimestamp  = "2026-12-04T10:11:12.987654321Z"
 )
 
 func TestCursorStrictRoundTripPreservesRFC3339Nano(t *testing.T) {
 	want := KeysetCursor{
 		Kind: "newest", Values: []string{testCursorTimestamp},
-		ProductionID: testCursorProductionID, Fingerprint: "fingerprint",
+		ProductionID: testCursorProductionID, Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp,
 	}
 	raw, err := EncodeKeyset(want)
 	if err != nil {
@@ -37,8 +38,8 @@ func TestCursorStrictRoundTripPreservesRFC3339Nano(t *testing.T) {
 
 func TestCursorRejectsUnknownFieldsAndTrailingData(t *testing.T) {
 	cases := []string{
-		`{"sort":"newest","values":["2026-12-04T10:11:12.123456789Z"],"production_id":"11111111-2222-4333-8444-555555555555","fingerprint":"fingerprint","unknown":true}`,
-		`{"sort":"newest","values":["2026-12-04T10:11:12.123456789Z"],"production_id":"11111111-2222-4333-8444-555555555555","fingerprint":"fingerprint"} {}`,
+		`{"sort":"newest","values":["2026-12-04T10:11:12.123456789Z"],"production_id":"11111111-2222-4333-8444-555555555555","fingerprint":"fingerprint","snapshot_at":"2026-12-04T10:11:12.987654321Z","unknown":true}`,
+		`{"sort":"newest","values":["2026-12-04T10:11:12.123456789Z"],"production_id":"11111111-2222-4333-8444-555555555555","fingerprint":"fingerprint","snapshot_at":"2026-12-04T10:11:12.987654321Z"} {}`,
 	}
 	for _, payload := range cases {
 		raw := base64.RawURLEncoding.EncodeToString([]byte(payload))
@@ -51,7 +52,7 @@ func TestCursorRejectsUnknownFieldsAndTrailingData(t *testing.T) {
 func TestCursorRejectsInvalidBase64SortAndFingerprint(t *testing.T) {
 	valid, err := EncodeKeyset(KeysetCursor{
 		Kind: "newest", Values: []string{testCursorTimestamp},
-		ProductionID: testCursorProductionID, Fingerprint: "fingerprint",
+		ProductionID: testCursorProductionID, Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -72,7 +73,7 @@ func TestCursorRejectsInvalidBase64SortAndFingerprint(t *testing.T) {
 func TestCursorRejectsWrongValueCountUUIDAndTimestamp(t *testing.T) {
 	valid, err := EncodeKeyset(KeysetCursor{
 		Kind: "newest", Values: []string{testCursorTimestamp},
-		ProductionID: testCursorProductionID, Fingerprint: "fingerprint",
+		ProductionID: testCursorProductionID, Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +82,7 @@ func TestCursorRejectsWrongValueCountUUIDAndTimestamp(t *testing.T) {
 		t.Fatalf("wrong value count err=%v", err)
 	}
 	cases := []KeysetCursor{
-		{Kind: "newest", Values: []string{testCursorTimestamp}, ProductionID: "not-a-uuid", Fingerprint: "fingerprint"},
+		{Kind: "newest", Values: []string{testCursorTimestamp}, ProductionID: "not-a-uuid", Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp},
 		{Kind: "newest", Values: []string{"2026-12-04 10:11:12"}, ProductionID: testCursorProductionID, Fingerprint: "fingerprint"},
 		{Kind: "newest", Values: nil, ProductionID: testCursorProductionID, Fingerprint: "fingerprint"},
 	}
@@ -93,5 +94,50 @@ func TestCursorRejectsWrongValueCountUUIDAndTimestamp(t *testing.T) {
 		if _, err := DecodeKeyset(raw, "newest", "fingerprint", len(cursor.Values)); !errors.Is(err, ErrInvalidCursor) {
 			t.Fatalf("cursor=%+v err=%v", cursor, err)
 		}
+	}
+}
+
+func TestCursorRequiresValidSnapshot(t *testing.T) {
+	for _, snapshot := range []string{"", "not-a-timestamp", "2026-12-04 10:11:12"} {
+		raw, err := EncodeKeyset(KeysetCursor{
+			Kind: "title", Values: []string{"title"}, ProductionID: testCursorProductionID,
+			Fingerprint: "fingerprint", SnapshotAt: snapshot,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeKeyset(raw, "title", "fingerprint", 1); !errors.Is(err, ErrInvalidCursor) {
+			t.Fatalf("snapshot=%q err=%v", snapshot, err)
+		}
+	}
+}
+
+func TestCursorRejectsNULSortValues(t *testing.T) {
+	for _, cursor := range []KeysetCursor{
+		{Kind: "title", Values: []string{"bad\x00title"}, ProductionID: testCursorProductionID, Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp},
+		{Kind: "artist", Values: []string{"artist", "bad\x00title"}, ProductionID: testCursorProductionID, Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp},
+	} {
+		raw, err := EncodeKeyset(cursor)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := DecodeKeyset(raw, cursor.Kind, "fingerprint", len(cursor.Values)); !errors.Is(err, ErrInvalidCursor) {
+			t.Fatalf("cursor=%+v err=%v", cursor, err)
+		}
+	}
+}
+
+func TestCursorAllowsEmptyArtist(t *testing.T) {
+	want := KeysetCursor{
+		Kind: "artist", Values: []string{"", ""}, ProductionID: testCursorProductionID,
+		Fingerprint: "fingerprint", SnapshotAt: testSnapshotTimestamp,
+	}
+	raw, err := EncodeKeyset(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := DecodeKeyset(raw, "artist", "fingerprint", 2)
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("cursor=%+v err=%v", got, err)
 	}
 }

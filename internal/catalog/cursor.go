@@ -10,6 +10,7 @@ import (
 	"io"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -20,6 +21,7 @@ type KeysetCursor struct {
 	Values       []string `json:"values"`
 	ProductionID string   `json:"production_id"`
 	Fingerprint  string   `json:"fingerprint"`
+	SnapshotAt   string   `json:"snapshot_at"`
 }
 
 func EncodeKeyset(c KeysetCursor) (string, error) {
@@ -60,8 +62,19 @@ func DecodeKeyset(raw, kind, fingerprint string, valueCount int) (KeysetCursor, 
 	if len(cursor.Values) != valueCount {
 		return invalid(fmt.Errorf("wrong sort value count"))
 	}
+	for _, value := range cursor.Values {
+		if strings.ContainsRune(value, '\x00') {
+			return invalid(fmt.Errorf("sort values must not contain NUL"))
+		}
+	}
 	if !canonicalUUID(cursor.ProductionID) {
 		return invalid(fmt.Errorf("invalid production ID"))
+	}
+	if cursor.SnapshotAt == "" {
+		return invalid(fmt.Errorf("snapshot timestamp is required"))
+	}
+	if _, err := time.Parse(time.RFC3339Nano, cursor.SnapshotAt); err != nil {
+		return invalid(fmt.Errorf("invalid snapshot timestamp: %v", err))
 	}
 	if kind == "newest" {
 		if len(cursor.Values) != 1 {
