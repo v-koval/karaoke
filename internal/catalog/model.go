@@ -57,6 +57,12 @@ type PlayerDescriptor struct {
 	Words             packages.SignedURL `json:"words"`
 }
 
+// ProductionLister resolves safe current projections for a set of stable
+// production IDs. The library package uses it without duplicating latest SQL.
+type ProductionLister interface {
+	ListByProductions(ctx context.Context, actorID string, ids []string) (map[string]Item, error)
+}
+
 // API is the read-only catalog surface consumed by HTTP routing.
 type API interface {
 	List(ctx context.Context, actor auth.User, filter ListFilter) (ListResult, error)

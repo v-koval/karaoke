@@ -12,6 +12,7 @@ import (
 	"karaoke/internal/catalog"
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
+	"karaoke/internal/library"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
@@ -180,10 +181,28 @@ func (routerCatalog) List(context.Context, auth.User, catalog.ListFilter) (catal
 	return catalog.ListResult{Items: []catalog.Item{}}, nil
 }
 
+type routerLibrary struct{}
+
+func (routerLibrary) ListFavorites(context.Context, auth.User, string, int) (library.FavoriteList, error) {
+	return library.FavoriteList{Items: []catalog.Item{}}, nil
+}
+func (routerLibrary) AddFavorite(context.Context, auth.User, string) (bool, error) {
+	return true, nil
+}
+func (routerLibrary) RemoveFavorite(context.Context, auth.User, string) error { return nil }
+func (routerLibrary) ListHistory(context.Context, auth.User, string, int) (library.HistoryList, error) {
+	return library.HistoryList{Items: []library.HistoryItem{}}, nil
+}
+func (routerLibrary) RecordOpen(_ context.Context, _ auth.User, productionID string) (library.OpenResult, error) {
+	return library.OpenResult{ProductionID: productionID, LastOpenedAt: time.Now().UTC()}, nil
+}
+func (routerLibrary) DeleteHistory(context.Context, auth.User, string) error { return nil }
+func (routerLibrary) ClearHistory(context.Context, auth.User) error          { return nil }
+
 func TestRouterMountsCatalogForParticipantAndDeniesStaffRoutes(t *testing.T) {
 	participant := auth.User{ID: "11111111-2222-4333-8444-555555555555", Email: "participant@example.com", Role: auth.RoleParticipant}
 	authSvc := auth.NewService(participantAuthStore{user: participant}, auth.Options{TTL: time.Hour})
-	r := NewRouter(Dependencies{Auth: authSvc, Catalog: routerCatalog{}, Productions: noProductions{}, Packages: noPackages{}})
+	r := NewRouter(Dependencies{Auth: authSvc, Catalog: routerCatalog{}, Library: routerLibrary{}, Productions: noProductions{}, Packages: noPackages{}})
 	request := func(path string, authenticated bool) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if authenticated {
@@ -199,9 +218,37 @@ func TestRouterMountsCatalogForParticipantAndDeniesStaffRoutes(t *testing.T) {
 	if rec := request("/v1/catalog", true); rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("participant catalog status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
 	}
+	for _, path := range []string{"/v1/favorites", "/v1/history"} {
+		if rec := request(path, false); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("anonymous library route %s status=%d body=%s", path, rec.Code, rec.Body)
+		}
+		if rec := request(path, true); rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("participant library route %s status=%d headers=%v body=%s", path, rec.Code, rec.Header(), rec.Body)
+		}
+	}
 	for _, path := range []string{"/v1/productions", "/v1/packages/11111111-2222-4333-8444-555555555555"} {
 		if rec := request(path, true); rec.Code != http.StatusForbidden {
 			t.Fatalf("participant staff route %s status=%d body=%s", path, rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestRouterMountsLibraryMutationRoutes(t *testing.T) {
+	r := NewRouter(Dependencies{
+		Auth: auth.NewService(emptyStore{}, auth.Options{}), Library: routerLibrary{},
+	})
+	const id = "11111111-2222-4333-8444-555555555555"
+	for _, route := range [][2]string{
+		{http.MethodPut, "/v1/favorites/" + id},
+		{http.MethodDelete, "/v1/favorites/" + id},
+		{http.MethodPost, "/v1/history/" + id},
+		{http.MethodDelete, "/v1/history/" + id},
+		{http.MethodDelete, "/v1/history"},
+	} {
+		rec := httptest.NewRecorder()
+		r.ServeHTTP(rec, httptest.NewRequest(route[0], route[1], nil))
+		if rec.Code != http.StatusUnauthorized {
+			t.Errorf("anonymous %s %s status=%d body=%s", route[0], route[1], rec.Code, rec.Body)
 		}
 	}
 }

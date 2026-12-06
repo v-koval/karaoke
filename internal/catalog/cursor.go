@@ -70,12 +70,21 @@ func DecodeKeyset(raw, kind, fingerprint string, valueCount int) (KeysetCursor, 
 	if !canonicalUUID(cursor.ProductionID) {
 		return invalid(fmt.Errorf("invalid production ID"))
 	}
-	if !canonicalUUID(cursor.TraversalID) {
-		return invalid(fmt.Errorf("invalid traversal ID"))
+	switch kind {
+	case "newest", "title", "artist":
+		if !canonicalUUID(cursor.TraversalID) {
+			return invalid(fmt.Errorf("invalid traversal ID"))
+		}
+	default:
+		// Actor-scoped library keysets do not use catalog MVCC traversals.
+		if cursor.TraversalID != "" && !canonicalUUID(cursor.TraversalID) {
+			return invalid(fmt.Errorf("invalid traversal ID"))
+		}
 	}
-	if kind == "newest" {
+	switch kind {
+	case "newest", "favorites", "history":
 		if len(cursor.Values) != 1 {
-			return invalid(fmt.Errorf("newest cursor requires one timestamp"))
+			return invalid(fmt.Errorf("%s cursor requires one timestamp", kind))
 		}
 		if _, err := time.Parse(time.RFC3339Nano, cursor.Values[0]); err != nil {
 			return invalid(fmt.Errorf("invalid timestamp: %v", err))

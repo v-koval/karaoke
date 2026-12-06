@@ -8,6 +8,7 @@ import (
 	"karaoke/internal/catalog"
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
+	"karaoke/internal/library"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
@@ -40,6 +41,8 @@ type Dependencies struct {
 	// Catalog mounts the participant-safe latest-package catalog list. Player
 	// registration and participant signing are intentionally separate.
 	Catalog catalog.API
+	// Library mounts only the current actor's favorites and history routes.
+	Library library.API
 	// WebDist, when set, serves the built SPA from that directory for every
 	// non-API GET/HEAD request (see SPAHandler). API paths (/v1, /internal,
 	// /healthz) are never answered with the SPA.
@@ -75,6 +78,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.Catalog != nil {
 		catalog.NewHandler(deps.Catalog).Register(mux)
+	}
+	if deps.Library != nil {
+		library.NewHandler(deps.Library).Register(mux)
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.

@@ -24,6 +24,7 @@ import (
 	"karaoke/internal/httpapi"
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
+	"karaoke/internal/library"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
@@ -127,6 +128,7 @@ func run() error {
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	catalogRepo := catalog.NewRepository(pool)
 	catalogSvc := catalog.NewService(catalogRepo)
+	librarySvc := library.NewService(library.NewRepository(pool, catalogRepo), library.Options{})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
 		Productions: productionSvc,
@@ -136,6 +138,7 @@ func run() error {
 		Packages: packages.NewService(packages.NewRepository(pool), store, packages.Options{
 			MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion}),
 		Catalog: catalogSvc,
+		Library: librarySvc,
 		WebDist: webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
