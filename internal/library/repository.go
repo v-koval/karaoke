@@ -104,11 +104,27 @@ type historyEntry struct {
 	lastOpenedAt time.Time
 }
 
+func libraryCursorTimestamp(cursor *catalog.KeysetCursor) (time.Time, error) {
+	encoded, err := catalog.EncodeKeyset(*cursor)
+	if err != nil {
+		return time.Time{}, err
+	}
+	decoded, err := catalog.DecodeKeyset(encoded, cursor.Kind, cursor.Fingerprint, 1)
+	if err != nil {
+		return time.Time{}, err
+	}
+	// DecodeKeyset has already enforced syntax and PostgreSQL's year range.
+	return time.Parse(time.RFC3339Nano, decoded.Values[0])
+}
+
 func (r *Repository) ListFavorites(ctx context.Context, actorID string, cursor *catalog.KeysetCursor, limit int) (FavoriteList, error) {
 	args := []any{actorID}
 	query := `SELECT production_id::text, created_at FROM favorites WHERE user_id=$1::uuid`
 	if cursor != nil {
-		createdAt, _ := time.Parse(time.RFC3339Nano, cursor.Values[0])
+		createdAt, err := libraryCursorTimestamp(cursor)
+		if err != nil {
+			return FavoriteList{}, err
+		}
 		args = append(args, createdAt, cursor.ProductionID)
 		query += ` AND (created_at,production_id) < ($2::timestamptz,$3::uuid)`
 	}
@@ -164,7 +180,10 @@ func (r *Repository) ListHistory(ctx context.Context, actorID string, cursor *ca
 	args := []any{actorID}
 	query := `SELECT production_id::text, last_opened_at FROM history WHERE user_id=$1::uuid`
 	if cursor != nil {
-		lastOpenedAt, _ := time.Parse(time.RFC3339Nano, cursor.Values[0])
+		lastOpenedAt, err := libraryCursorTimestamp(cursor)
+		if err != nil {
+			return HistoryList{}, err
+		}
 		args = append(args, lastOpenedAt, cursor.ProductionID)
 		query += ` AND (last_opened_at,production_id) < ($2::timestamptz,$3::uuid)`
 	}

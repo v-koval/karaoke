@@ -86,8 +86,14 @@ func DecodeKeyset(raw, kind, fingerprint string, valueCount int) (KeysetCursor, 
 		if len(cursor.Values) != 1 {
 			return invalid(fmt.Errorf("%s cursor requires one timestamp", kind))
 		}
-		if _, err := time.Parse(time.RFC3339Nano, cursor.Values[0]); err != nil {
+		parsed, err := time.Parse(time.RFC3339Nano, cursor.Values[0])
+		if err != nil {
 			return invalid(fmt.Errorf("invalid timestamp: %v", err))
+		}
+		// PostgreSQL timestamptz has no year zero and ends at year 9999.
+		// Check both the written and UTC-normalized years around offsets.
+		if parsed.Year() < 1 || parsed.Year() > 9999 || parsed.UTC().Year() < 1 || parsed.UTC().Year() > 9999 {
+			return invalid(fmt.Errorf("timestamp year must be between 1 and 9999"))
 		}
 	}
 	return cursor, nil

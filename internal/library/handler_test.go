@@ -60,13 +60,14 @@ func newLibraryHarness(t *testing.T) *libraryHarness {
 	authRepo := auth.NewRepository(pool)
 	authSvc := auth.NewService(authRepo, auth.Options{TTL: time.Hour})
 	catalogRepo := catalog.NewRepository(pool)
-	svc := NewService(NewRepository(pool, catalogRepo), Options{})
+	clock := time.Date(2026, 12, 4, 10, 11, 12, 123456789, time.UTC)
+	svc := NewService(NewRepository(pool, catalogRepo), Options{Now: func() time.Time { return clock }})
 	mux := http.NewServeMux()
 	NewHandler(svc).Register(mux)
 	staffOK := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	mux.Handle("GET /v1/productions", auth.RequireEditor(staffOK))
 	mux.Handle("GET /v1/packages/{packageID}", auth.RequireEditor(staffOK))
-	h.handler = noStore(authSvc.Middleware(mux))
+	h.handler = NoStore(authSvc.Middleware(mux))
 	return h
 }
 
@@ -185,7 +186,7 @@ func (h *libraryHarness) do(user auth.User, method, target string, wantStatus in
 	if rec.Code != wantStatus {
 		h.t.Fatalf("%s %s status=%d want=%d body=%s", method, target, rec.Code, wantStatus, rec.Body)
 	}
-	if rec.Header().Get("Cache-Control") != "no-store" {
+	if isLibraryPath(strings.SplitN(target, "?", 2)[0]) && rec.Header().Get("Cache-Control") != "no-store" {
 		h.t.Fatalf("%s %s cache-control=%q", method, target, rec.Header().Get("Cache-Control"))
 	}
 	assertSafeLibraryResponse(h.t, rec.Body.String())
@@ -305,8 +306,14 @@ func TestLibraryIsolationAndLatestFollowing(t *testing.T) {
 	song := h.publishedProduction("Shared song")
 	h.addFavorite(first, song, http.StatusCreated)
 	h.addFavorite(first, song, http.StatusOK)
-	h.recordOpen(first, song, http.StatusOK)
-	h.recordOpen(first, song, http.StatusOK)
+	firstOpen := h.open(first, song, http.StatusOK)
+	secondOpen := h.open(first, song, http.StatusOK)
+	if !secondOpen.LastOpenedAt.Equal(firstOpen.LastOpenedAt.Add(time.Microsecond)) {
+		t.Fatalf("repeated open first=%s second=%s want exact +1 microsecond", firstOpen.LastOpenedAt, secondOpen.LastOpenedAt)
+	}
+	if stored := h.history(first); len(stored.Items) != 1 || !stored.Items[0].LastOpenedAt.Equal(secondOpen.LastOpenedAt) {
+		t.Fatalf("stored repeated open=%+v want=%s", stored.Items, secondOpen.LastOpenedAt)
+	}
 
 	if got := h.favorites(second); len(got.Items) != 0 {
 		t.Fatalf("other favorites=%+v", got.Items)
@@ -398,6 +405,18 @@ func TestLibraryConcurrentUpsertsAreActorScoped(t *testing.T) {
 	}
 	firstOpen := h.open(first, song, http.StatusOK)
 	secondOpen := h.open(second, song, http.StatusOK)
+	firstStored := h.history(first)
+	secondStored := h.history(second)
+	if len(firstStored.Items) != 1 || !firstStored.Items[0].LastOpenedAt.Equal(firstOpen.LastOpenedAt) ||
+		len(secondStored.Items) != 1 || !secondStored.Items[0].LastOpenedAt.Equal(secondOpen.LastOpenedAt) {
+		t.Fatalf("actor history mismatch firstOpen=%s secondOpen=%s first=%+v second=%+v",
+			firstOpen.LastOpenedAt, secondOpen.LastOpenedAt, firstStored.Items, secondStored.Items)
+	}
+	// Out-of-order UPSERT retries can legitimately make equal timestamps across
+	// actors. Distinct values must never appear in the other actor's response.
+	if firstOpen.LastOpenedAt.Equal(secondOpen.LastOpenedAt) {
+		return
+	}
 	firstBody := h.do(first, http.MethodGet, "/v1/history", http.StatusOK).Body.String()
 	secondBody := h.do(second, http.MethodGet, "/v1/history", http.StatusOK).Body.String()
 	if strings.Contains(firstBody, secondOpen.LastOpenedAt.Format(time.RFC3339Nano)) ||
@@ -638,10 +657,45 @@ func TestLibraryCursorRejectsInvalidFingerprintAndKind(t *testing.T) {
 		value["values"] = []any{"not-a-timestamp"}
 	})
 	h.favoritesPage(first, 1, badTimestamp, http.StatusBadRequest)
+	yearZeroFavorites := mutateLibraryCursor(t, valid, func(value map[string]any) {
+		value["values"] = []any{"0000-12-04T10:11:12Z"}
+	})
+	rec := h.do(first, http.MethodGet, "/v1/favorites?limit=1&cursor="+url.QueryEscape(yearZeroFavorites), http.StatusBadRequest)
+	if !strings.Contains(rec.Body.String(), `"code":"invalid_cursor"`) {
+		t.Fatalf("year-zero favorites body=%s", rec.Body)
+	}
+	historyFirst := h.historyPage(first, 1, "", http.StatusOK)
+	if historyFirst.NextCursor == nil {
+		t.Fatal("missing history cursor")
+	}
+	yearZeroHistory := mutateLibraryCursor(t, *historyFirst.NextCursor, func(value map[string]any) {
+		value["values"] = []any{"0000-12-04T10:11:12Z"}
+	})
+	rec = h.do(first, http.MethodGet, "/v1/history?limit=1&cursor="+url.QueryEscape(yearZeroHistory), http.StatusBadRequest)
+	if !strings.Contains(rec.Body.String(), `"code":"invalid_cursor"`) {
+		t.Fatalf("year-zero history body=%s", rec.Body)
+	}
 	badProductionID := mutateLibraryCursor(t, valid, func(value map[string]any) {
 		value["production_id"] = "not-a-uuid"
 	})
 	h.favoritesPage(first, 1, badProductionID, http.StatusBadRequest)
+}
+
+func TestLibraryRepositoryRejectsYearZeroCursor(t *testing.T) {
+	t.Parallel()
+	pool := libraryTestPool(t)
+	repo := NewRepository(pool, catalog.NewRepository(pool))
+	cursor := &catalog.KeysetCursor{
+		Kind: "favorites", Values: []string{"0000-12-04T10:11:12Z"},
+		ProductionID: libraryTestUUID(), Fingerprint: "bound-by-service",
+	}
+	if _, err := repo.ListFavorites(context.Background(), libraryTestUUID(), cursor, 24); !errors.Is(err, catalog.ErrInvalidCursor) {
+		t.Fatalf("favorites year-zero err=%v", err)
+	}
+	cursor.Kind = "history"
+	if _, err := repo.ListHistory(context.Background(), libraryTestUUID(), cursor, 24); !errors.Is(err, catalog.ErrInvalidCursor) {
+		t.Fatalf("history year-zero err=%v", err)
+	}
 }
 
 func TestLibraryDefaultAndMaximumLimits(t *testing.T) {
@@ -667,6 +721,8 @@ func TestLibraryDefaultAndMaximumLimits(t *testing.T) {
 	}
 	h.favoritesPage(user, 101, "", http.StatusBadRequest)
 	h.historyPage(user, 101, "", http.StatusBadRequest)
+	h.do(user, http.MethodGet, "/v1/favorites?limit=0", http.StatusBadRequest)
+	h.do(user, http.MethodGet, "/v1/history?limit=0", http.StatusBadRequest)
 	h.do(user, http.MethodGet, "/v1/favorites?limit=nope", http.StatusBadRequest)
 	h.do(user, http.MethodGet, "/v1/history?limit=nope", http.StatusBadRequest)
 }

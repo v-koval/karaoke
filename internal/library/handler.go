@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"karaoke/internal/auth"
 	"karaoke/internal/catalog"
@@ -26,26 +27,43 @@ func (h *Handler) Register(mux *http.ServeMux) {
 }
 
 func libraryRoute(handler func(http.ResponseWriter, *http.Request)) http.Handler {
-	return noStore(auth.RequireUser(http.HandlerFunc(handler)))
+	return auth.RequireUser(http.HandlerFunc(handler))
 }
 
-func noStore(next http.Handler) http.Handler {
+func isLibraryPath(path string) bool {
+	if path == "/v1/favorites" || path == "/v1/history" {
+		return true
+	}
+	parts := strings.Split(path, "/")
+	return len(parts) == 4 && parts[0] == "" && parts[1] == "v1" &&
+		(parts[2] == "favorites" || parts[2] == "history") && parts[3] != ""
+}
+
+// NoStore applies the library cache contract outside authentication middleware,
+// including forced-password, CSRF, account-disabled, and session-store errors.
+func NoStore(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Cache-Control", "no-store")
+		if isLibraryPath(r.URL.Path) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }
 
 func libraryLimit(r *http.Request) (int, error) {
-	raw := r.URL.Query().Get("limit")
-	if raw == "" {
-		return 0, nil
+	query := r.URL.Query()
+	if _, present := query["limit"]; !present {
+		return 0, nil // Service applies the omitted-limit default.
 	}
-	limit, err := strconv.Atoi(raw)
+	limit, err := strconv.Atoi(query.Get("limit"))
 	if err != nil {
 		return 0, ErrInvalidLimit
 	}
-	return limit, nil
+	// A present value, including zero, must be valid on its own.
+	if limit == 0 {
+		return 0, ErrInvalidLimit
+	}
+	return normalizeLibraryLimit(limit)
 }
 
 func (h *Handler) listFavorites(w http.ResponseWriter, r *http.Request) {

@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -199,6 +200,34 @@ func (routerLibrary) RecordOpen(_ context.Context, _ auth.User, productionID str
 func (routerLibrary) DeleteHistory(context.Context, auth.User, string) error { return nil }
 func (routerLibrary) ClearHistory(context.Context, auth.User) error          { return nil }
 
+type routerLibrarySpy struct {
+	routerLibrary
+	calls int
+}
+
+func (s *routerLibrarySpy) ListFavorites(ctx context.Context, actor auth.User, cursor string, limit int) (library.FavoriteList, error) {
+	s.calls++
+	return s.routerLibrary.ListFavorites(ctx, actor, cursor, limit)
+}
+func (s *routerLibrarySpy) ListHistory(ctx context.Context, actor auth.User, cursor string, limit int) (library.HistoryList, error) {
+	s.calls++
+	return s.routerLibrary.ListHistory(ctx, actor, cursor, limit)
+}
+func (s *routerLibrarySpy) AddFavorite(ctx context.Context, actor auth.User, productionID string) (bool, error) {
+	s.calls++
+	return s.routerLibrary.AddFavorite(ctx, actor, productionID)
+}
+
+type libraryShortCircuitStore struct {
+	emptyStore
+	record auth.SessionRecord
+	err    error
+}
+
+func (s libraryShortCircuitStore) SessionByTokenHash(context.Context, []byte) (auth.SessionRecord, error) {
+	return s.record, s.err
+}
+
 func TestRouterMountsCatalogForParticipantAndDeniesStaffRoutes(t *testing.T) {
 	participant := auth.User{ID: "11111111-2222-4333-8444-555555555555", Email: "participant@example.com", Role: auth.RoleParticipant}
 	authSvc := auth.NewService(participantAuthStore{user: participant}, auth.Options{TTL: time.Hour})
@@ -219,8 +248,8 @@ func TestRouterMountsCatalogForParticipantAndDeniesStaffRoutes(t *testing.T) {
 		t.Fatalf("participant catalog status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
 	}
 	for _, path := range []string{"/v1/favorites", "/v1/history"} {
-		if rec := request(path, false); rec.Code != http.StatusUnauthorized {
-			t.Fatalf("anonymous library route %s status=%d body=%s", path, rec.Code, rec.Body)
+		if rec := request(path, false); rec.Code != http.StatusUnauthorized || rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("anonymous library route %s status=%d headers=%v body=%s", path, rec.Code, rec.Header(), rec.Body)
 		}
 		if rec := request(path, true); rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
 			t.Fatalf("participant library route %s status=%d headers=%v body=%s", path, rec.Code, rec.Header(), rec.Body)
@@ -250,6 +279,55 @@ func TestRouterMountsLibraryMutationRoutes(t *testing.T) {
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("anonymous %s %s status=%d body=%s", route[0], route[1], rec.Code, rec.Body)
 		}
+	}
+}
+
+func TestRouterLibraryNoStoreCoversAuthMiddlewareShortCircuits(t *testing.T) {
+	const productionID = "11111111-2222-4333-8444-555555555555"
+	user := auth.User{ID: productionID, Email: "short-circuit@example.com", Role: auth.RoleParticipant}
+	active := auth.SessionRecord{User: user, Active: true, CSRFHash: auth.HashToken("csrf"), ExpiresAt: time.Now().Add(time.Hour)}
+	forced := active
+	forced.MustChangePassword = true
+	disabled := active
+	disabled.Active = false
+	for _, tc := range []struct {
+		name       string
+		method     string
+		path       string
+		record     auth.SessionRecord
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "forced password", method: http.MethodGet, path: "/v1/favorites", record: forced, wantStatus: http.StatusForbidden, wantCode: "password_change_required"},
+		{name: "CSRF", method: http.MethodPut, path: "/v1/favorites/" + productionID, record: active, wantStatus: http.StatusForbidden, wantCode: "csrf_failed"},
+		{name: "account disabled", method: http.MethodGet, path: "/v1/history", record: disabled, wantStatus: http.StatusForbidden, wantCode: "account_disabled"},
+		{name: "session store error", method: http.MethodGet, path: "/v1/favorites", err: errors.New("secret session store failure"), wantStatus: http.StatusInternalServerError, wantCode: "internal_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			libraryAPI := &routerLibrarySpy{}
+			// Identity is deliberately absent: no other outer NoStore wrapper can
+			// mask the production library middleware contract.
+			router := NewRouter(Dependencies{
+				Auth:    auth.NewService(libraryShortCircuitStore{record: tc.record, err: tc.err}, auth.Options{}),
+				Library: libraryAPI,
+			})
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "session"})
+			req.AddCookie(&http.Cookie{Name: auth.CSRFCookie, Value: "csrf"})
+			rec := httptest.NewRecorder()
+			router.ServeHTTP(rec, req)
+			if rec.Code != tc.wantStatus || rec.Header().Get("Cache-Control") != "no-store" ||
+				!strings.Contains(rec.Body.String(), `"code":"`+tc.wantCode+`"`) {
+				t.Fatalf("status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
+			}
+			if libraryAPI.calls != 0 {
+				t.Fatalf("library API calls=%d", libraryAPI.calls)
+			}
+			if strings.Contains(rec.Body.String(), "secret session store failure") {
+				t.Fatalf("internal error leaked: %s", rec.Body)
+			}
+		})
 	}
 }
 

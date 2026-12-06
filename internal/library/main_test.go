@@ -37,6 +37,7 @@ var libraryIntegrationTests = []string{
 	"TestLibraryFavoriteCursorStableUnderConcurrentInserts",
 	"TestLibraryHistoryCursorStableUnderConcurrentInserts",
 	"TestLibraryCursorRejectsInvalidFingerprintAndKind",
+	"TestLibraryRepositoryRejectsYearZeroCursor",
 	"TestLibraryDefaultAndMaximumLimits",
 	"TestLibraryAuthenticationAndStaffAuthorization",
 }

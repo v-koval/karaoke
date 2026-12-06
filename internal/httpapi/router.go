@@ -88,6 +88,10 @@ func NewRouter(deps Dependencies) http.Handler {
 	if deps.Identity != nil {
 		handler = identity.NoStore(handler)
 	}
+	if deps.Library != nil {
+		// Library cache protection must also cover auth-middleware failures.
+		handler = library.NoStore(handler)
+	}
 	return withSPA(handler, deps.WebDist)
 }
 
