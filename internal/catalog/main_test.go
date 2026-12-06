@@ -4,10 +4,14 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"flag"
 	"fmt"
 	"net/url"
 	"os"
+	"regexp"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -15,7 +19,36 @@ import (
 	"karaoke/internal/database"
 )
 
-var testDatabaseURL string
+type catalogTestDatabase struct {
+	mu   sync.Mutex
+	name string
+	dsn  string
+	pool *pgxpool.Pool
+}
+
+var (
+	testBaseURL     *url.URL
+	testAdmin       *pgx.Conn
+	testAdminMu     sync.Mutex
+	testMigrationMu sync.Mutex
+	testDatabasesMu sync.Mutex
+	testDatabases   map[string]*catalogTestDatabase
+)
+
+var catalogIntegrationTests = []string{
+	"TestCatalogLatestSearchFiltersAndCursor",
+	"TestCatalogFiltersCaseInsensitiveSearchAndFavorites",
+	"TestCatalogTitleAndArtistCursorTieBreakers",
+	"TestCatalogNewestCursorProductionIDTieBreaker",
+	"TestCatalogLatestPackageIDBreaksPublicationTie",
+	"TestCatalogCursorRejectsMalformedAndFingerprintChanges",
+	"TestCatalogRepublishBetweenCursorPagesDoesNotDuplicateOrSkipOldItems",
+	"TestCatalogSnapshotKeepsTitleAndArtistContent",
+	"TestCatalogLateCommitKeepsTraversalItems",
+	"TestCatalogTraversalExpiryAndCleanup",
+	"TestCatalogDefaultAndMaximumLimits",
+	"TestCatalogListByProductionsUsesLatestProjection",
+}
 
 func randHex(n int) string {
 	b := make([]byte, n)
@@ -40,64 +73,128 @@ func TestMain(m *testing.M) {
 	if base == "" {
 		os.Exit(m.Run())
 	}
-	ctx := context.Background()
-	admin, err := pgx.Connect(ctx, base)
+	flag.Parse()
+	u, err := url.Parse(base)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "catalog tests: parse database URL:", err)
+		os.Exit(1)
+	}
+	admin, err := pgx.Connect(context.Background(), base)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "catalog tests:", err)
 		os.Exit(1)
 	}
-	name := "karaoke_catalog_test_" + randHex(6)
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		fmt.Fprintln(os.Stderr, "catalog tests: create scratch database:", err)
-		_ = admin.Close(context.Background())
+	testBaseURL = u
+	testAdmin = admin
+	testDatabases = map[string]*catalogTestDatabase{}
+	setupStarted := time.Now()
+	if err := prepareCatalogTestDatabases(); err != nil {
+		fmt.Fprintln(os.Stderr, "catalog tests: setup:", err)
+		cleanupCatalogTestDatabases()
+		_ = testAdmin.Close(context.Background())
 		os.Exit(1)
 	}
-	u, err := url.Parse(base)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "catalog tests: parse database URL:", err)
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
-		_ = admin.Close(context.Background())
-		os.Exit(1)
-	}
-	u.Path = "/" + name
-	drop := func() {
-		_, _ = admin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)")
-		_ = admin.Close(context.Background())
-	}
-	if err := database.Up(ctx, u.String()); err != nil {
-		drop()
-		fmt.Fprintln(os.Stderr, "catalog tests: migrate:", err)
-		os.Exit(1)
-	}
-	// Durability is irrelevant in this unique, disposable database. Avoid WAL
-	// flush latency dominating the mandated repeated cursor/republish gate.
-	if _, err := admin.Exec(ctx, "ALTER DATABASE "+name+" SET synchronous_commit = OFF"); err != nil {
-		drop()
-		fmt.Fprintln(os.Stderr, "catalog tests: configure scratch database:", err)
-		os.Exit(1)
-	}
-	testDatabaseURL = u.String()
+	setupElapsed := time.Since(setupStarted)
+	runStarted := time.Now()
 	code := m.Run()
-	drop()
+	runElapsed := time.Since(runStarted)
+	cleanupStarted := time.Now()
+	cleanupCatalogTestDatabases()
+	cleanupElapsed := time.Since(cleanupStarted)
+	_ = testAdmin.Close(context.Background())
+	fmt.Fprintf(os.Stderr, "catalog tests: setup=%s m_run=%s cleanup=%s\n", setupElapsed, runElapsed, cleanupElapsed)
 	os.Exit(code)
+}
+
+// prepareCatalogTestDatabases performs every selected migration sequentially
+// before m.Run, so parallel test execution never includes scratch setup work.
+func prepareCatalogTestDatabases() error {
+	var selected *regexp.Regexp
+	if pattern := flag.Lookup("test.run").Value.String(); pattern != "" {
+		var err error
+		selected, err = regexp.Compile(pattern)
+		if err != nil {
+			return err
+		}
+	}
+	ctx := context.Background()
+	for _, testName := range catalogIntegrationTests {
+		if selected != nil && !selected.MatchString(testName) {
+			continue
+		}
+		state := &catalogTestDatabase{name: "karaoke_catalog_" + randHex(8)}
+		u := *testBaseURL
+		u.Path = "/" + state.name
+		state.dsn = u.String()
+		testDatabases[testName] = state
+		testAdminMu.Lock()
+		_, err := testAdmin.Exec(ctx, "CREATE DATABASE "+state.name)
+		testAdminMu.Unlock()
+		if err != nil {
+			return err
+		}
+		testMigrationMu.Lock()
+		err = database.Up(ctx, state.dsn)
+		testMigrationMu.Unlock()
+		if err != nil {
+			return err
+		}
+		testAdminMu.Lock()
+		_, err = testAdmin.Exec(ctx, "ALTER DATABASE "+state.name+" SET synchronous_commit = OFF")
+		testAdminMu.Unlock()
+		if err != nil {
+			return err
+		}
+		config, err := pgxpool.ParseConfig(state.dsn)
+		if err != nil {
+			return err
+		}
+		config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
+		pool, err := pgxpool.NewWithConfig(ctx, config)
+		if err != nil {
+			return err
+		}
+		state.pool = pool
+	}
+	return nil
+}
+
+func cleanupCatalogTestDatabases() {
+	testDatabasesMu.Lock()
+	databases := make([]*catalogTestDatabase, 0, len(testDatabases))
+	for _, db := range testDatabases {
+		databases = append(databases, db)
+	}
+	testDatabasesMu.Unlock()
+	for _, db := range databases {
+		if db.pool != nil {
+			db.pool.Close()
+		}
+	}
+	for _, db := range databases {
+		if db.name == "" {
+			continue
+		}
+		testAdminMu.Lock()
+		_, _ = testAdmin.Exec(context.Background(), "DROP DATABASE IF EXISTS "+db.name+" WITH (FORCE)")
+		testAdminMu.Unlock()
+	}
 }
 
 func testPool(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	if testDatabaseURL == "" {
+	if testBaseURL == nil {
 		t.Skip("KARAOKE_TEST_DATABASE_URL not set; skipping catalog integration test")
 	}
-	config, err := pgxpool.ParseConfig(testDatabaseURL)
-	if err != nil {
-		t.Fatal(err)
+	testDatabasesMu.Lock()
+	state := testDatabases[t.Name()]
+	testDatabasesMu.Unlock()
+	if state == nil || state.pool == nil {
+		t.Fatalf("catalog scratch database was not prepared for %s", t.Name())
 	}
-	// Multi-statement fixture transactions use one simple-protocol round trip.
-	// Repository values remain quoted and escaped by pgx.
-	config.ConnConfig.DefaultQueryExecMode = pgx.QueryExecModeSimpleProtocol
-	pool, err := pgxpool.NewWithConfig(context.Background(), config)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(pool.Close)
-	return pool
+	// -count repetitions of one test share its prepared DB/pool but cannot
+	// overlap. Different top-level tests run against independent DBs in parallel.
+	state.mu.Lock()
+	t.Cleanup(state.mu.Unlock)
+	return state.pool
 }

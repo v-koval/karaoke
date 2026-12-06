@@ -55,6 +55,22 @@ func (f *catalogFixture) soundFontIDFor(mode string) *string {
 	return nil
 }
 
+func (f *catalogFixture) setArtists(ids, artists []string) {
+	f.t.Helper()
+	if len(ids) != len(artists) {
+		f.t.Fatalf("artist fixture length mismatch")
+	}
+	var query strings.Builder
+	args := []any{}
+	for i, id := range ids {
+		fmt.Fprintf(&query, "UPDATE productions SET artist=$%d WHERE id=$%d::uuid;", len(args)+1, len(args)+2)
+		args = append(args, artists[i], id)
+	}
+	if _, err := f.pool.Exec(context.Background(), query.String(), args...); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func (f *catalogFixture) production(key, title, language string, initialMode *string) string {
 	f.t.Helper()
 	status := "uploaded"
@@ -127,9 +143,10 @@ func (f *catalogFixture) publish(productionID, mode string, publishedAt time.Tim
 }
 
 func TestCatalogLatestSearchFiltersAndCursor(t *testing.T) {
-	repo := NewRepository(testPool(t))
-	ctx := context.Background()
+	t.Parallel()
 	f := newCatalogFixture(t)
+	repo := NewRepository(f.pool)
+	ctx := context.Background()
 	f.production("unpublished", "Nothing", "en", nil)
 	first := f.production("editing", "Nебо", "ru", strptr("demucs_no_vocals"))
 	second := f.production("other", "Northern Wind", "en", strptr("synth"))
@@ -151,8 +168,8 @@ func TestCatalogLatestSearchFiltersAndCursor(t *testing.T) {
 	if page2.Items[0].DurationMS != latestFirst.DurationMS || page2.Items[0].DurationMS == 999999 {
 		t.Fatalf("duration must come from latest package: item=%+v package=%d", page2.Items[0], latestFirst.DurationMS)
 	}
-	if page.SnapshotAt.IsZero() || !page2.SnapshotAt.Equal(page.SnapshotAt) || page2.NextCursor == nil {
-		t.Fatalf("snapshot was not preserved: first=%v second=%v", page.SnapshotAt, page2.SnapshotAt)
+	if page.TraversalID == "" || page2.TraversalID != page.TraversalID || page2.NextCursor == nil {
+		t.Fatalf("traversal was not preserved: first=%q second=%q", page.TraversalID, page2.TraversalID)
 	}
 	fingerprint := filterFingerprint(ListFilter{Sort: "newest"})
 	firstCursor, err := DecodeKeyset(*page.NextCursor, "newest", fingerprint, 1)
@@ -160,8 +177,8 @@ func TestCatalogLatestSearchFiltersAndCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	secondCursor, err := DecodeKeyset(*page2.NextCursor, "newest", fingerprint, 1)
-	if err != nil || firstCursor.SnapshotAt == "" || secondCursor.SnapshotAt != firstCursor.SnapshotAt {
-		t.Fatalf("cursor snapshots=%q %q err=%v", firstCursor.SnapshotAt, secondCursor.SnapshotAt, err)
+	if err != nil || firstCursor.TraversalID == "" || secondCursor.TraversalID != firstCursor.TraversalID {
+		t.Fatalf("cursor traversals=%q %q err=%v", firstCursor.TraversalID, secondCursor.TraversalID, err)
 	}
 
 	escaped, err := repo.List(ctx, f.userID, ListFilter{Query: `100%_\`, Sort: "title", Limit: 24})
@@ -181,6 +198,7 @@ func TestCatalogLatestSearchFiltersAndCursor(t *testing.T) {
 }
 
 func TestCatalogFiltersCaseInsensitiveSearchAndFavorites(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	ctx := context.Background()
@@ -241,18 +259,16 @@ func TestCatalogFiltersCaseInsensitiveSearchAndFavorites(t *testing.T) {
 }
 
 func TestCatalogTitleAndArtistCursorTieBreakers(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
-	ctx := context.Background()
 	artists := []string{"Same", "Alpha", "Same", "Same"}
 	titles := []string{"beta", "Alpha", "alpha", "Alpha"}
 	ids := make([]string, len(titles))
 	for i := range titles {
 		ids[i] = f.production(fmt.Sprintf("sort-%d", i), titles[i], "en", strptr("synth"))
-		if _, err := f.pool.Exec(ctx, `UPDATE productions SET artist=$2 WHERE id=$1::uuid`, ids[i], artists[i]); err != nil {
-			t.Fatal(err)
-		}
 	}
+	f.setArtists(ids, artists)
 	for _, sortName := range []string{"title", "artist"} {
 		want := append([]string(nil), ids...)
 		sort.Slice(want, func(i, j int) bool {
@@ -277,6 +293,7 @@ func TestCatalogTitleAndArtistCursorTieBreakers(t *testing.T) {
 }
 
 func TestCatalogNewestCursorProductionIDTieBreaker(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	first := f.production("first", "First", "en", strptr("synth"))
@@ -291,6 +308,7 @@ func TestCatalogNewestCursorProductionIDTieBreaker(t *testing.T) {
 }
 
 func TestCatalogLatestPackageIDBreaksPublicationTie(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	productionID := f.production("editing", "Tied", "en", strptr("synth"))
@@ -311,6 +329,7 @@ func TestCatalogLatestPackageIDBreaksPublicationTie(t *testing.T) {
 }
 
 func TestCatalogCursorRejectsMalformedAndFingerprintChanges(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	f.production("first", "First", "en", strptr("synth"))
@@ -336,6 +355,7 @@ func TestCatalogCursorRejectsMalformedAndFingerprintChanges(t *testing.T) {
 }
 
 func TestCatalogRepublishBetweenCursorPagesDoesNotDuplicateOrSkipOldItems(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	ctx := context.Background()
@@ -385,52 +405,154 @@ func TestCatalogRepublishBetweenCursorPagesDoesNotDuplicateOrSkipOldItems(t *tes
 }
 
 func TestCatalogSnapshotKeepsTitleAndArtistContent(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFixture(t)
+	repo := NewRepository(f.pool)
+	ctx := context.Background()
+	titles := []string{"Alpha", "Beta", "Charlie"}
+	artists := []string{"Artist A", "Artist B", "Artist C"}
+	ids := make([]string, len(titles))
+	for i := range titles {
+		ids[i] = f.production(fmt.Sprintf("snapshot-%d", i), titles[i], "en", strptr("synth"))
+	}
+	f.setArtists(ids, artists)
 	for _, sortName := range []string{"title", "artist"} {
-		t.Run(sortName, func(t *testing.T) {
-			f := newCatalogFixture(t)
-			repo := NewRepository(f.pool)
-			ctx := context.Background()
-			titles := []string{"Alpha", "Beta", "Charlie"}
-			artists := []string{"Artist A", "Artist B", "Artist C"}
-			ids := make([]string, len(titles))
-			for i := range titles {
-				ids[i] = f.production(fmt.Sprintf("snapshot-%d", i), titles[i], "en", strptr("synth"))
-				if _, err := f.pool.Exec(ctx, `UPDATE productions SET artist=$2 WHERE id=$1::uuid`, ids[i], artists[i]); err != nil {
-					t.Fatal(err)
-				}
+		before, err := repo.ListByProductions(ctx, f.userID, []string{ids[2]})
+		if err != nil || len(before) != 1 {
+			t.Fatalf("before %s=%+v err=%v", sortName, before, err)
+		}
+		wantLatest := before[ids[2]]
+		page, err := repo.List(ctx, f.userID, ListFilter{Sort: sortName, Limit: 1})
+		if err != nil || len(page.Items) != 1 || page.Items[0].ProductionID != ids[0] || page.NextCursor == nil {
+			t.Fatalf("first %s page=%+v err=%v", sortName, page, err)
+		}
+		// The last item is below either keyset cursor. Its post-traversal
+		// publication must not change content observed by this traversal.
+		mode := "demucs_no_vocals"
+		if wantLatest.AccompanimentMode == mode {
+			mode = "synth"
+		}
+		f.republish(ids[2], mode, time.Now().Add(time.Hour))
+		got := append([]Item(nil), page.Items...)
+		cursor := *page.NextCursor
+		for {
+			page, err = repo.List(ctx, f.userID, ListFilter{Sort: sortName, Limit: 1, Cursor: cursor})
+			if err != nil {
+				t.Fatal(err)
 			}
-			page, err := repo.List(ctx, f.userID, ListFilter{Sort: sortName, Limit: 1})
-			if err != nil || len(page.Items) != 1 || page.Items[0].ProductionID != ids[0] || page.NextCursor == nil {
-				t.Fatalf("first page=%+v err=%v", page, err)
+			got = append(got, page.Items...)
+			if page.NextCursor == nil {
+				break
 			}
-			// The last item is below either keyset cursor. Its post-snapshot
-			// publication must not change content observed by this traversal.
-			f.republish(ids[2], "demucs_no_vocals", time.Now().Add(time.Hour))
-			got := append([]Item(nil), page.Items...)
-			cursor := *page.NextCursor
-			for {
-				page, err = repo.List(ctx, f.userID, ListFilter{Sort: sortName, Limit: 1, Cursor: cursor})
-				if err != nil {
-					t.Fatal(err)
-				}
-				got = append(got, page.Items...)
-				if page.NextCursor == nil {
-					break
-				}
-				cursor = *page.NextCursor
-			}
-			if gotIDs := productionIDs(got); !reflect.DeepEqual(gotIDs, ids) {
-				t.Fatalf("snapshot IDs=%v want=%v", gotIDs, ids)
-			}
-			last := got[len(got)-1]
-			if last.AccompanimentMode != "synth" || last.DurationMS != 61000 || !last.PublishedAt.Equal(time.Unix(100, 0)) {
-				t.Fatalf("%s returned post-snapshot content: %+v", sortName, last)
-			}
-		})
+			cursor = *page.NextCursor
+		}
+		if gotIDs := productionIDs(got); !reflect.DeepEqual(gotIDs, ids) {
+			t.Fatalf("%s IDs=%v want=%v", sortName, gotIDs, ids)
+		}
+		last := got[len(got)-1]
+		if last.AccompanimentMode != wantLatest.AccompanimentMode || last.DurationMS != wantLatest.DurationMS ||
+			!last.PublishedAt.Equal(wantLatest.PublishedAt) {
+			t.Fatalf("%s returned post-traversal content: item=%+v want=%+v", sortName, last, wantLatest)
+		}
+	}
+}
+
+func TestCatalogLateCommitKeepsTraversalItems(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFixture(t)
+	repo := NewRepository(f.pool)
+	ctx := context.Background()
+	first := f.production("first", "First", "en", strptr("synth"))
+	second := f.production("second", "Second", "en", strptr("synth"))
+	f.republish(first, "synth", time.Unix(300, 0))
+	latestSecond := f.republish(second, "synth", time.Unix(200, 0))
+
+	// This separate transaction commits only after page 1. Its package sorts
+	// above the cursor, reproducing the late-commit MVCC visibility race.
+	tx, err := f.pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(context.Background()) }()
+	manifest := `{"files":[],"fixture_version":3}`
+	assetID, packageID := testUUID(), testUUID()
+	if _, err := tx.Exec(ctx, `INSERT INTO assets(id,production_id,revision_id,kind,storage_key,mime,size_bytes,sha256,created_at)
+		VALUES($1::uuid,$2::uuid,$3::uuid,'manifest',$4,'application/json',$5,$6,$7);
+		INSERT INTO packages(id,production_id,revision_id,version,render_config_hash,manifest_asset_id,created_by,created_at,
+			soundfont_id,duration_ms,manifest,accompaniment_mode)
+		VALUES($8::uuid,$2::uuid,$3::uuid,3,$9,$1::uuid,$10::uuid,$7,NULL,63000,$11::jsonb,'demucs_no_vocals')`,
+		assetID, second, f.revisions[second], fmt.Sprintf("packages/%s/%s/manifest.json", second, randHex(16)),
+		len(manifest), randHex(32), time.Unix(400, 0), packageID, randHex(32), f.userID, manifest); err != nil {
+		t.Fatal(err)
+	}
+	page, err := repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ProductionID != first || page.NextCursor == nil {
+		t.Fatalf("first page=%+v err=%v", page, err)
+	}
+	if err := tx.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	page2, err := repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1, Cursor: *page.NextCursor})
+	if err != nil || len(page2.Items) != 1 || page2.Items[0].ProductionID != second {
+		t.Fatalf("late commit changed traversal membership: page=%+v err=%v", page2, err)
+	}
+	if page2.Items[0].AccompanimentMode != latestSecond.AccompanimentMode ||
+		page2.Items[0].DurationMS != latestSecond.DurationMS || !page2.Items[0].PublishedAt.Equal(latestSecond.CreatedAt) {
+		t.Fatalf("late commit changed persisted item: item=%+v want=%+v", page2.Items[0], latestSecond)
+	}
+}
+
+func TestCatalogTraversalExpiryAndCleanup(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFixture(t)
+	repo := NewRepository(f.pool)
+	ctx := context.Background()
+	first := f.production("first", "First", "en", strptr("synth"))
+	f.production("second", "Second", "en", strptr("synth"))
+	page, err := repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1})
+	if err != nil || page.TraversalID == "" || page.NextCursor == nil {
+		t.Fatalf("first page=%+v err=%v", page, err)
+	}
+	if _, err := repo.List(ctx, testUUID(), ListFilter{Sort: "newest", Limit: 1, Cursor: *page.NextCursor}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("actor mismatch err=%v", err)
+	}
+	cursor, err := DecodeKeyset(*page.NextCursor, "newest", filterFingerprint(ListFilter{Sort: "newest"}), 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	missing := cursor
+	missing.TraversalID = testUUID()
+	missingRaw, err := EncodeKeyset(missing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1, Cursor: missingRaw}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("missing traversal err=%v", err)
+	}
+	if _, err := f.pool.Exec(ctx, `INSERT INTO favorites(user_id,production_id) VALUES($1::uuid,$2::uuid);
+		INSERT INTO history(user_id,production_id,last_opened_at) VALUES($1::uuid,$2::uuid,now())`, f.userID, first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pool.Exec(ctx, `UPDATE catalog_traversals SET expires_at=now()-interval '1 minute' WHERE id=$1::uuid`, page.TraversalID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := repo.List(ctx, f.userID, ListFilter{Sort: "newest", Limit: 1, Cursor: *page.NextCursor}); !errors.Is(err, ErrInvalidCursor) {
+		t.Fatalf("expired traversal err=%v", err)
+	}
+	deleted, err := repo.SweepTraversals(ctx, time.Now())
+	if err != nil || deleted != 1 {
+		t.Fatalf("sweep deleted=%d err=%v", deleted, err)
+	}
+	for table, want := range map[string]int{"catalog_traversals": 0, "favorites": 1, "history": 1} {
+		var got int
+		if err := f.pool.QueryRow(ctx, `SELECT count(*) FROM `+table).Scan(&got); err != nil || got != want {
+			t.Fatalf("%s count=%d want=%d err=%v", table, got, want, err)
+		}
 	}
 }
 
 func TestCatalogDefaultAndMaximumLimits(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	for i := 0; i < 25; i++ {
@@ -452,6 +574,7 @@ func TestCatalogDefaultAndMaximumLimits(t *testing.T) {
 }
 
 func TestCatalogListByProductionsUsesLatestProjection(t *testing.T) {
+	t.Parallel()
 	f := newCatalogFixture(t)
 	repo := NewRepository(f.pool)
 	ctx := context.Background()

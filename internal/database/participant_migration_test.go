@@ -60,6 +60,41 @@ func migrationDB(t *testing.T, version int64) (*sql.DB, string) {
 	return db, u.String()
 }
 
+func TestCatalogTraversalMigration(t *testing.T) {
+	db, _ := migrationDB(t, 9)
+	ctx := context.Background()
+	if err := goose.UpContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	var exists bool
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('catalog_traversals') IS NOT NULL`).Scan(&exists); err != nil || !exists {
+		t.Fatalf("catalog_traversals exists=%v err=%v", exists, err)
+	}
+	for _, index := range []string{"catalog_traversals_lookup_idx", "catalog_traversals_expiry_idx"} {
+		if err := db.QueryRowContext(ctx, `SELECT to_regclass($1) IS NOT NULL`, index).Scan(&exists); err != nil || !exists {
+			t.Fatalf("%s exists=%v err=%v", index, exists, err)
+		}
+	}
+	var userID, traversalID string
+	if err := db.QueryRowContext(ctx, `INSERT INTO users(email,password_hash,role)
+		VALUES('traversal@migration.test','hash','editor') RETURNING id::text`).Scan(&userID); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO catalog_traversals(user_id,filter_fingerprint,items,expires_at)
+		VALUES($1::uuid,$2,'[]',now()+interval '1 hour') RETURNING id::text`, userID, strings.Repeat("ab", 32)).Scan(&traversalID); err != nil {
+		t.Fatal(err)
+	}
+	if traversalID == "" {
+		t.Fatal("traversal UUID was not generated")
+	}
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT to_regclass('catalog_traversals') IS NULL`).Scan(&exists); err != nil || !exists {
+		t.Fatalf("catalog_traversals down exists=%v err=%v", exists, err)
+	}
+}
+
 func TestParticipantMigrationPreservesStaffAndGuardsLibraryData(t *testing.T) {
 	db, _ := migrationDB(t, 7)
 	ctx := context.Background()
@@ -76,6 +111,9 @@ func TestParticipantMigrationPreservesStaffAndGuardsLibraryData(t *testing.T) {
 	if err := goose.UpContext(ctx, db, "."); err != nil {
 		t.Fatal(err)
 	}
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	} // migration 10 does not affect participant/library compatibility checks
 	var survivingSessions int
 	if err := db.QueryRowContext(ctx, `SELECT count(*) FROM sessions WHERE user_id=$1::uuid`, staffID).Scan(&survivingSessions); err != nil || survivingSessions != 1 {
 		t.Fatalf("staff sessions=%d err=%v", survivingSessions, err)

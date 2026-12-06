@@ -125,6 +125,8 @@ func run() error {
 		WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel, ScoreTranscriber: cfg.ScoreTranscriber})
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
+	catalogRepo := catalog.NewRepository(pool)
+	catalogSvc := catalog.NewService(catalogRepo)
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
 		Productions: productionSvc,
@@ -133,18 +135,19 @@ func run() error {
 		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
 		Packages: packages.NewService(packages.NewRepository(pool), store, packages.Options{
 			MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion}),
-		Catalog: catalog.NewService(catalog.NewRepository(pool)),
+		Catalog: catalogSvc,
 		WebDist: webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
 	// The lease reaper requeues expired leases every 30s (claims also reap);
 	// the deletion janitor retries outstanding storage deletion tasks of
 	// every kind every DELETION_JANITOR_INTERVAL; the challenge janitor
-	// removes expired registration challenges. All stop with the server
+	// removes expired registration challenges; the catalog janitor removes
+	// expired traversals in bounded batches. All stop with the server
 	// and are awaited before run returns.
 	reaperCtx, stopReaper := context.WithCancel(ctx)
 	var background sync.WaitGroup
-	background.Add(3)
+	background.Add(4)
 	go func() {
 		defer background.Done()
 		jobSvc.RunReaper(reaperCtx, jobs.ReaperInterval)
@@ -156,6 +159,10 @@ func run() error {
 	go func() {
 		defer background.Done()
 		identity.RunChallengeJanitor(reaperCtx, identityRepo, log.Default())
+	}()
+	go func() {
+		defer background.Done()
+		catalog.RunTraversalJanitor(reaperCtx, catalogRepo, log.Default())
 	}()
 	defer func() {
 		stopReaper()

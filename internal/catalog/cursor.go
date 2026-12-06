@@ -21,7 +21,7 @@ type KeysetCursor struct {
 	Values       []string `json:"values"`
 	ProductionID string   `json:"production_id"`
 	Fingerprint  string   `json:"fingerprint"`
-	SnapshotAt   string   `json:"snapshot_at"`
+	TraversalID  string   `json:"traversal_id"`
 }
 
 func EncodeKeyset(c KeysetCursor) (string, error) {
@@ -70,11 +70,8 @@ func DecodeKeyset(raw, kind, fingerprint string, valueCount int) (KeysetCursor, 
 	if !canonicalUUID(cursor.ProductionID) {
 		return invalid(fmt.Errorf("invalid production ID"))
 	}
-	if cursor.SnapshotAt == "" {
-		return invalid(fmt.Errorf("snapshot timestamp is required"))
-	}
-	if _, err := time.Parse(time.RFC3339Nano, cursor.SnapshotAt); err != nil {
-		return invalid(fmt.Errorf("invalid snapshot timestamp: %v", err))
+	if !canonicalUUID(cursor.TraversalID) {
+		return invalid(fmt.Errorf("invalid traversal ID"))
 	}
 	if kind == "newest" {
 		if len(cursor.Values) != 1 {

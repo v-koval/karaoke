@@ -37,9 +37,9 @@ type ListFilter struct {
 }
 
 type ListResult struct {
-	Items      []Item    `json:"items"`
-	NextCursor *string   `json:"next_cursor"`
-	SnapshotAt time.Time `json:"-"`
+	Items       []Item  `json:"items"`
+	NextCursor  *string `json:"next_cursor"`
+	TraversalID string  `json:"-"`
 }
 
 // PlayerDescriptor is the shared safe DTO used by the participant player

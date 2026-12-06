@@ -2,10 +2,12 @@ package catalog
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -13,13 +15,17 @@ type Repository struct{ pool *pgxpool.Pool }
 
 func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: pool} }
 
+const (
+	traversalTTL          = time.Hour
+	traversalCleanupLimit = 100
+)
+
 const latestPackageProjection = `
 FROM productions p
 JOIN LATERAL (
   SELECT pk.id, pk.duration_ms, pk.accompaniment_mode, pk.created_at
   FROM packages pk
   WHERE pk.production_id = p.id
-    AND pk.created_at <= COALESCE($2::timestamptz, statement_timestamp())
   ORDER BY pk.created_at DESC, pk.id DESC
   LIMIT 1
 ) latest ON true
@@ -27,38 +33,23 @@ LEFT JOIN favorites fav
   ON fav.production_id = p.id AND fav.user_id = $1::uuid`
 
 const catalogItemColumns = `SELECT p.id::text, p.title, p.artist, p.language,
-latest.duration_ms, latest.accompaniment_mode, latest.created_at, (fav.user_id IS NOT NULL), statement_timestamp()`
+latest.duration_ms, latest.accompaniment_mode, latest.created_at, (fav.user_id IS NOT NULL)`
+
+const traversalEntryColumns = `entry.production_id::text, entry.title, entry.artist, entry.language,
+entry.duration_ms, entry.accompaniment_mode, entry.published_at, entry.is_favorite`
+
+const traversalEntryTypes = `jsonb_to_recordset(t.items) AS entry(
+  production_id uuid, title text, artist text, language text, duration_ms bigint,
+  accompaniment_mode text, published_at timestamptz, is_favorite boolean
+)`
 
 type rowScanner interface{ Scan(...any) error }
 
-func scanItem(row rowScanner) (Item, time.Time, error) {
+func scanItem(row rowScanner) (Item, error) {
 	var item Item
-	var statementAt time.Time
 	err := row.Scan(&item.ProductionID, &item.Title, &item.Artist, &item.Language,
-		&item.DurationMS, &item.AccompanimentMode, &item.PublishedAt, &item.IsFavorite, &statementAt)
-	return item, statementAt, err
-}
-
-func (r *Repository) queryItems(ctx context.Context, query string, args ...any) ([]Item, time.Time, error) {
-	rows, err := r.pool.Query(ctx, query, args...)
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	defer rows.Close()
-	items := []Item{}
-	var statementAt time.Time
-	for rows.Next() {
-		item, rowStatementAt, err := scanItem(rows)
-		if err != nil {
-			return nil, time.Time{}, err
-		}
-		statementAt = rowStatementAt
-		items = append(items, item)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, time.Time{}, err
-	}
-	return items, statementAt, nil
+		&item.DurationMS, &item.AccompanimentMode, &item.PublishedAt, &item.IsFavorite)
+	return item, err
 }
 
 func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter) (ListResult, error) {
@@ -69,8 +60,54 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 	if !canonicalUUID(actorID) {
 		return ListResult{}, fmt.Errorf("%w: invalid actor ID", ErrInvalidFilter)
 	}
-	args := []any{actorID, nil}
-	var snapshotAt time.Time
+	fingerprint := filterFingerprint(filter)
+	if filter.Cursor == "" {
+		return r.startTraversal(ctx, actorID, filter, fingerprint)
+	}
+	cursor, err := DecodeKeyset(filter.Cursor, filter.Sort, fingerprint, sortValueCount(filter.Sort))
+	if err != nil {
+		return ListResult{}, err
+	}
+	result, err := readTraversalPage(ctx, r.pool, actorID, cursor.TraversalID, fingerprint, filter, &cursor)
+	if err != nil {
+		return ListResult{}, err
+	}
+	if len(result.Items) == 0 {
+		valid, err := r.traversalValid(ctx, actorID, cursor.TraversalID, fingerprint)
+		if err != nil {
+			return ListResult{}, err
+		}
+		if !valid {
+			return ListResult{}, fmt.Errorf("%w: traversal is missing, expired, or does not match the actor and filters", ErrInvalidCursor)
+		}
+	}
+	return result, nil
+}
+
+func (r *Repository) startTraversal(ctx context.Context, actorID string, filter ListFilter, fingerprint string) (ListResult, error) {
+	traversalID, err := newTraversalID()
+	if err != nil {
+		return ListResult{}, err
+	}
+	return r.insertTraversalPage(ctx, actorID, traversalID, filter, fingerprint)
+}
+
+func newTraversalID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("generate traversal ID: %w", err)
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
+}
+
+// insertTraversalPage persists every matching item and reads the first page in
+// one statement/implicit transaction. Its single MVCC statement snapshot keeps
+// late-committing publications out regardless of their created_at values.
+func (r *Repository) insertTraversalPage(ctx context.Context, actorID, traversalID string,
+	filter ListFilter, fingerprint string) (ListResult, error) {
+	args := []any{actorID, traversalID, fingerprint, time.Now().UTC().Add(traversalTTL)}
 	argument := func(value any) string {
 		args = append(args, value)
 		return fmt.Sprintf("$%d", len(args))
@@ -87,49 +124,97 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 		where = append(where, `(lower(p.title) LIKE '%' || `+placeholder+` || '%' ESCAPE '\' OR `+
 			`lower(p.artist) LIKE '%' || `+placeholder+` || '%' ESCAPE '\')`)
 	}
-	if filter.Cursor != "" {
-		cursor, err := DecodeKeyset(filter.Cursor, filter.Sort, filterFingerprint(filter), sortValueCount(filter.Sort))
+	query := `WITH traversal AS (
+INSERT INTO catalog_traversals(id,user_id,filter_fingerprint,items,expires_at)
+SELECT $2::uuid, $1::uuid, $3, COALESCE(jsonb_agg(jsonb_build_object(
+  'production_id', p.id::text, 'title', p.title, 'artist', p.artist, 'language', p.language,
+  'duration_ms', latest.duration_ms, 'accompaniment_mode', latest.accompaniment_mode,
+  'published_at', latest.created_at, 'is_favorite', (fav.user_id IS NOT NULL)
+)), '[]'::jsonb), $4::timestamptz` + latestPackageProjection
+	if len(where) != 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += ` RETURNING id,user_id,filter_fingerprint,items,expires_at
+) SELECT ` + traversalEntryColumns + `
+FROM traversal t CROSS JOIN LATERAL ` + traversalEntryTypes + `
+WHERE t.user_id=$1::uuid AND t.id=$2::uuid AND t.filter_fingerprint=$3 AND t.expires_at > statement_timestamp()`
+	query += traversalOrderAndLimit(filter, argument)
+	rows, err := r.pool.Query(ctx, query, args...)
+	if err != nil {
+		return ListResult{}, err
+	}
+	return scanTraversalRows(rows, traversalID, filter)
+}
+
+type queryer interface {
+	Query(context.Context, string, ...any) (pgx.Rows, error)
+}
+
+func traversalOrderAndLimit(filter ListFilter, argument func(any) string) string {
+	query := ""
+	switch filter.Sort {
+	case "newest":
+		query = " ORDER BY entry.published_at DESC, entry.production_id DESC"
+	case "title":
+		query = " ORDER BY lower(entry.title) ASC, entry.production_id ASC"
+	case "artist":
+		query = " ORDER BY lower(entry.artist) ASC, lower(entry.title) ASC, entry.production_id ASC"
+	}
+	return query + " LIMIT " + argument(filter.Limit+1)
+}
+
+func scanTraversalRows(rows pgx.Rows, traversalID string, filter ListFilter) (ListResult, error) {
+	defer rows.Close()
+	items := []Item{}
+	for rows.Next() {
+		item, err := scanItem(rows)
 		if err != nil {
 			return ListResult{}, err
 		}
-		snapshotAt, _ = time.Parse(time.RFC3339Nano, cursor.SnapshotAt)
-		args[1] = snapshotAt
+		items = append(items, item)
+	}
+	if err := rows.Err(); err != nil {
+		return ListResult{}, err
+	}
+	return makeTraversalPage(items, traversalID, filter)
+}
+
+func readTraversalPage(ctx context.Context, db queryer, actorID, traversalID, fingerprint string,
+	filter ListFilter, cursor *KeysetCursor) (ListResult, error) {
+	args := []any{actorID, traversalID, fingerprint}
+	argument := func(value any) string {
+		args = append(args, value)
+		return fmt.Sprintf("$%d", len(args))
+	}
+	where := []string{
+		"t.user_id = $1::uuid", "t.id = $2::uuid", "t.filter_fingerprint = $3", "t.expires_at > statement_timestamp()",
+	}
+	if cursor != nil {
 		id := argument(cursor.ProductionID)
 		switch filter.Sort {
 		case "newest":
 			publishedAt, _ := time.Parse(time.RFC3339Nano, cursor.Values[0])
-			where = append(where, "(latest.created_at, p.id) < ("+argument(publishedAt)+"::timestamptz, "+id+"::uuid)")
+			where = append(where, "(entry.published_at, entry.production_id) < ("+argument(publishedAt)+"::timestamptz, "+id+"::uuid)")
 		case "title":
-			where = append(where, "(lower(p.title), p.id) > ("+argument(cursor.Values[0])+", "+id+"::uuid)")
+			where = append(where, "(lower(entry.title), entry.production_id) > ("+argument(cursor.Values[0])+", "+id+"::uuid)")
 		case "artist":
-			where = append(where, "(lower(p.artist), lower(p.title), p.id) > ("+
+			where = append(where, "(lower(entry.artist), lower(entry.title), entry.production_id) > ("+
 				argument(cursor.Values[0])+", "+argument(cursor.Values[1])+", "+id+"::uuid)")
 		}
 	}
-	var query strings.Builder
-	query.WriteString(catalogItemColumns)
-	query.WriteString(latestPackageProjection)
-	if len(where) != 0 {
-		query.WriteString(" WHERE ")
-		query.WriteString(strings.Join(where, " AND "))
-	}
-	switch filter.Sort {
-	case "newest":
-		query.WriteString(" ORDER BY latest.created_at DESC, p.id DESC")
-	case "title":
-		query.WriteString(" ORDER BY lower(p.title) ASC, p.id ASC")
-	case "artist":
-		query.WriteString(" ORDER BY lower(p.artist) ASC, lower(p.title) ASC, p.id ASC")
-	}
-	query.WriteString(" LIMIT " + argument(filter.Limit+1))
-	items, statementAt, err := r.queryItems(ctx, query.String(), args...)
+	query := `SELECT ` + traversalEntryColumns + `
+FROM catalog_traversals t CROSS JOIN LATERAL ` + traversalEntryTypes + `
+WHERE ` + strings.Join(where, " AND ")
+	query += traversalOrderAndLimit(filter, argument)
+	rows, err := db.Query(ctx, query, args...)
 	if err != nil {
 		return ListResult{}, err
 	}
-	result := ListResult{Items: items, SnapshotAt: statementAt}
-	if filter.Cursor != "" {
-		result.SnapshotAt = snapshotAt
-	}
+	return scanTraversalRows(rows, traversalID, filter)
+}
+
+func makeTraversalPage(items []Item, traversalID string, filter ListFilter) (ListResult, error) {
+	result := ListResult{Items: items, TraversalID: traversalID}
 	if len(items) <= filter.Limit {
 		return result, nil
 	}
@@ -145,8 +230,8 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 		values = []string{strings.ToLower(last.Artist), strings.ToLower(last.Title)}
 	}
 	encoded, err := EncodeKeyset(KeysetCursor{
-		Kind: filter.Sort, Values: values, ProductionID: last.ProductionID, Fingerprint: filterFingerprint(filter),
-		SnapshotAt: result.SnapshotAt.UTC().Format(time.RFC3339Nano),
+		Kind: filter.Sort, Values: values, ProductionID: last.ProductionID,
+		Fingerprint: filterFingerprint(filter), TraversalID: traversalID,
 	})
 	if err != nil {
 		return ListResult{}, err
@@ -155,8 +240,17 @@ func (r *Repository) List(ctx context.Context, actorID string, filter ListFilter
 	return result, nil
 }
 
-// ListByProductions resolves the same safe latest-package projection for the
-// library composer. Productions without any package are omitted.
+func (r *Repository) traversalValid(ctx context.Context, actorID, traversalID, fingerprint string) (bool, error) {
+	var valid bool
+	err := r.pool.QueryRow(ctx, `SELECT EXISTS(
+		SELECT 1 FROM catalog_traversals
+		WHERE user_id=$1::uuid AND id=$2::uuid AND filter_fingerprint=$3 AND expires_at > statement_timestamp()
+	)`, actorID, traversalID, fingerprint).Scan(&valid)
+	return valid, err
+}
+
+// ListByProductions resolves the current safe latest-package projection for
+// the library composer. Productions without any package are omitted.
 func (r *Repository) ListByProductions(ctx context.Context, actorID string, ids []string) (map[string]Item, error) {
 	result := map[string]Item{}
 	if len(ids) == 0 {
@@ -165,7 +259,7 @@ func (r *Repository) ListByProductions(ctx context.Context, actorID string, ids 
 	if !canonicalUUID(actorID) {
 		return nil, fmt.Errorf("%w: invalid actor ID", ErrInvalidFilter)
 	}
-	args := []any{actorID, nil}
+	args := []any{actorID}
 	placeholders := make([]string, len(ids))
 	for i, id := range ids {
 		if !canonicalUUID(id) {
@@ -174,15 +268,31 @@ func (r *Repository) ListByProductions(ctx context.Context, actorID string, ids 
 		args = append(args, id)
 		placeholders[i] = fmt.Sprintf("$%d::uuid", len(args))
 	}
-	query := catalogItemColumns + latestPackageProjection + " WHERE p.id IN (" + strings.Join(placeholders, ",") + ")"
-	items, _, err := r.queryItems(ctx, query, args...)
+	rows, err := r.pool.Query(ctx, catalogItemColumns+latestPackageProjection+
+		" WHERE p.id IN ("+strings.Join(placeholders, ",")+")", args...)
 	if err != nil {
 		return nil, err
 	}
-	for _, item := range items {
+	defer rows.Close()
+	for rows.Next() {
+		item, err := scanItem(rows)
+		if err != nil {
+			return nil, err
+		}
 		result[item.ProductionID] = item
 	}
-	return result, nil
+	return result, rows.Err()
+}
+
+// SweepTraversals deletes one bounded batch and never touches library rows.
+func (r *Repository) SweepTraversals(ctx context.Context, now time.Time) (int64, error) {
+	tag, err := r.pool.Exec(ctx, `WITH expired AS (
+		SELECT id FROM catalog_traversals WHERE expires_at <= $1 ORDER BY expires_at, id LIMIT `+fmt.Sprint(traversalCleanupLimit)+`
+	) DELETE FROM catalog_traversals t USING expired WHERE t.id=expired.id`, now)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
 }
 
 func escapeLike(value string) string {

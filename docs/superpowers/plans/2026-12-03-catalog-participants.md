@@ -1237,7 +1237,7 @@ type Item struct {
 }
 
 type ListFilter struct { Query, Language, AccompanimentMode, Sort, Cursor string; Limit int }
-type ListResult struct { Items []Item `json:"items"`; NextCursor *string `json:"next_cursor"`; SnapshotAt time.Time `json:"-"` }
+type ListResult struct { Items []Item `json:"items"`; NextCursor *string `json:"next_cursor"`; TraversalID string `json:"-"` }
 
 type PlayerDescriptor struct {
     ProductionID string             `json:"production_id"`
@@ -1252,9 +1252,9 @@ type PlayerDescriptor struct {
 }
 ```
 
-Cursor payload contains `sort`, `values`, `production_id`, `fingerprint`, and required `snapshot_at` (RFC3339Nano). Encode strict JSON with base64.RawURLEncoding. Fingerprint is SHA-256 of normalized query/language/mode/sort. Decode with `DisallowUnknownFields`, reject trailing data, validate value count and UUID/timestamp/snapshot formats, reject NUL-containing sort values before PostgreSQL, and never treat cursor possession as authorization. `ListResult.SnapshotAt` is internal traversal state and is never serialized.
+Cursor payload contains `sort`, `values`, `production_id`, `fingerprint`, and required `traversal_id` (UUID). Encode strict JSON with base64.RawURLEncoding. Fingerprint is SHA-256 of normalized query/language/mode/sort. Decode with `DisallowUnknownFields`, reject trailing data, validate value count and UUID/timestamp formats, reject NUL-containing sort values before PostgreSQL, and never treat cursor possession as authorization. `ListResult.TraversalID` is internal traversal state and is never serialized. Missing, expired, actor-mismatched, or fingerprint-mismatched traversals return `ErrInvalidCursor`.
 
-- [ ] **Step 4: Implement one latest-package query for all reads**
+- [ ] **Step 4: Persist latest-package traversal membership for catalog pages**
 
 Use this projection in `Repository.List`, `ListByProductions`, and the player lookup:
 
@@ -1264,7 +1264,6 @@ JOIN LATERAL (
   SELECT pk.id, pk.duration_ms, pk.accompaniment_mode, pk.created_at
   FROM packages pk
   WHERE pk.production_id = p.id
-    AND pk.created_at <= COALESCE($snapshot::timestamptz, statement_timestamp())
   ORDER BY pk.created_at DESC, pk.id DESC
   LIMIT 1
 ) latest ON true
@@ -1274,16 +1273,16 @@ LEFT JOIN favorites fav
 
 Select only the safe `Item` fields plus `latest.id` when resolving a player. Do **not** filter `p.status='published'`.
 
-The first-page `SELECT` also returns `statement_timestamp()` from the same statement that drives the as-of lateral projection. Its value is stored in `ListResult.SnapshotAt` and every emitted cursor. Subsequent pages decode and reuse that original timestamp; they must never replace it with their own statement timestamp or a separate racy query. Apply the snapshot inside the lateral selection before `ORDER BY ... LIMIT 1` for every sort. Thus a package published after traversal began is excluded from every page, a republished item below the cursor remains visible at its old snapshot version, and title/artist pages return content consistent with newest pages.
+The first page runs in one transaction: an `INSERT ... SELECT` into migration 10 `catalog_traversals` stores a `jsonb_agg` of every matching safe latest-package item visible to that statement, then the requested page is read from that persisted array before commit. A unique traversal UUID and one-hour expiry are stored with actor and filter fingerprint. This is an MVCC membership snapshot, not a `created_at`/`statement_timestamp` cutoff: a late-committing package is excluded even when its timestamp predates page 1. Subsequent pages preserve `traversal_id` and read only `catalog_traversals.items` via `jsonb_to_recordset`, applying actor/fingerprint/expiry checks and the existing keyset ordering. They never requery latest packages. Republishes and new productions cannot alter membership or item content on any sort. A bounded cleanup janitor deletes expired traversals in batches of 100 without touching favorites or history.
 
 Normalize query with trim/lowercase, then escape backslash first and `%`/`_` second; pass the escaped value as a parameter and use `LIKE '%' || $n || '%' ESCAPE '\'` on `lower(title)`/`lower(artist)`. Add only whitelisted filter/sort fragments; all values remain parameters.
 
 Keyset predicates:
 
 ```text
-newest: (latest.created_at, p.id) <  ($time::timestamptz, $id::uuid)
-title:  (lower(p.title), p.id) >  ($title, $id::uuid)
-artist: (lower(p.artist), lower(p.title), p.id) > ($artist, $title, $id::uuid)
+newest: (entry.published_at, entry.production_id) <  ($time::timestamptz, $id::uuid)
+title:  (lower(entry.title), entry.production_id) >  ($title, $id::uuid)
+artist: (lower(entry.artist), lower(entry.title), entry.production_id) > ($artist, $title, $id::uuid)
 ```
 
 Order with the same columns/directions and `LIMIT limit+1`; emit a cursor only from the last returned row. Defaults: `sort=newest`, `limit=24`, maximum 100. `ListByProductions(ctx, actorID string, ids []string)` returns `map[string]Item` using the same projection and is reserved for library composition in Task 8.
