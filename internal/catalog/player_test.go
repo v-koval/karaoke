@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -22,6 +23,7 @@ type recordingPlayerSigner struct {
 	selected []packages.Package
 	ttls     []time.Duration
 	before   func()
+	err      error
 }
 
 func (s *recordingPlayerSigner) ParticipantMedia(_ context.Context, actor auth.User, selected packages.Package, ttl time.Duration) (packages.ParticipantMedia, error) {
@@ -32,6 +34,9 @@ func (s *recordingPlayerSigner) ParticipantMedia(_ context.Context, actor auth.U
 	}
 	if actor.ID == "" || (actor.Role != auth.RoleAdmin && actor.Role != auth.RoleEditor && actor.Role != auth.RoleParticipant) {
 		return packages.ParticipantMedia{}, packages.ErrForbidden
+	}
+	if s.err != nil {
+		return packages.ParticipantMedia{}, s.err
 	}
 	s.selected = append(s.selected, selected)
 	s.ttls = append(s.ttls, ttl)
@@ -142,7 +147,7 @@ func TestCatalogPlayerReturnsLatestSafePackageForEveryRole(t *testing.T) {
 	signer := &recordingPlayerSigner{}
 	svc := playerService(f, signer)
 	participant := auth.User{ID: testUUID(), Email: "participant@example.com", Role: auth.RoleParticipant}
-	handler, cookie := catalogTestHandler(svc, participant)
+	handler, cookie := catalogTestHandler(svc, participant, svc)
 	target := "/v1/catalog/" + productionID + "/player"
 	rec := catalogRequest(t, handler, cookie, target)
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || rec.Header().Get("Content-Type") != "application/json" {
@@ -167,7 +172,7 @@ func TestCatalogPlayerReturnsLatestSafePackageForEveryRole(t *testing.T) {
 	for _, role := range []string{auth.RoleAdmin, auth.RoleEditor} {
 		t.Run(role, func(t *testing.T) {
 			actor := auth.User{ID: testUUID(), Email: role + "@example.com", Role: role}
-			roleHandler, roleCookie := catalogTestHandler(svc, actor)
+			roleHandler, roleCookie := catalogTestHandler(svc, actor, svc)
 			roleRec := catalogRequest(t, roleHandler, roleCookie, target)
 			if roleRec.Code != http.StatusOK || roleRec.Header().Get("Cache-Control") != "no-store" {
 				t.Fatalf("%s player status=%d headers=%v body=%s", role, roleRec.Code, roleRec.Header(), roleRec.Body)
@@ -215,7 +220,7 @@ func TestCatalogPlayerSnapshotStaysConsistentDuringPublication(t *testing.T) {
 	}
 	svc := playerService(f, signer)
 	actor := auth.User{ID: testUUID(), Role: auth.RoleParticipant}
-	handler, cookie := catalogTestHandler(svc, actor)
+	handler, cookie := catalogTestHandler(svc, actor, svc)
 	target := "/v1/catalog/" + productionID + "/player"
 
 	first := catalogRequest(t, handler, cookie, target)
@@ -237,4 +242,32 @@ func TestCatalogPlayerSnapshotStaysConsistentDuringPublication(t *testing.T) {
 	if len(signer.selected) != 2 || signer.selected[1].ID != publishedDuringSigning.ID {
 		t.Fatalf("next request did not resolve the newer package: %+v", signer.selected)
 	}
+}
+
+func TestCatalogPlayerMissingSelectedPackageMapsNotFound(t *testing.T) {
+	productionID := testUUID()
+	newService := func() *Service {
+		repo := &recordingCatalogRepository{playerSnapshot: PlayerSnapshot{
+			ProductionID: productionID, PackageID: testUUID(), Title: "Missing", Artist: "Package",
+			Language: "en", DurationMS: 1000, AccompanimentMode: packages.AccompanimentSynth,
+		}}
+		return NewService(repo, Options{PlayerSigner: &recordingPlayerSigner{err: packages.ErrNotFound}, PlayerMediaTTL: 25 * time.Minute})
+	}
+	t.Run("service", func(t *testing.T) {
+		actor := auth.User{ID: testUUID(), Role: auth.RoleParticipant}
+		_, err := newService().Player(context.Background(), actor, productionID, 25*time.Minute)
+		if !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Player error=%v, want catalog ErrNotFound", err)
+		}
+	})
+	t.Run("HTTP", func(t *testing.T) {
+		actor := auth.User{ID: testUUID(), Role: auth.RoleParticipant}
+		svc := newService()
+		handler, cookie := catalogTestHandler(svc, actor, svc)
+		rec := catalogRequest(t, handler, cookie, "/v1/catalog/"+productionID+"/player")
+		if rec.Code != http.StatusNotFound || rec.Header().Get("Cache-Control") != "no-store" ||
+			!strings.Contains(rec.Body.String(), `"code":"not_found"`) || strings.Contains(rec.Body.String(), "internal_error") {
+			t.Fatalf("status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
+		}
+	})
 }

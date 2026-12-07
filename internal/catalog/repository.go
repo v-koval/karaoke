@@ -21,15 +21,17 @@ const (
 	traversalCleanupLimit = 100
 )
 
-const latestPackageProjection = `
-FROM productions p
-JOIN LATERAL (
+const latestPackageLateral = `JOIN LATERAL (
   SELECT pk.id, pk.duration_ms, pk.accompaniment_mode, pk.created_at
   FROM packages pk
   WHERE pk.production_id = p.id
   ORDER BY pk.created_at DESC, pk.id DESC
   LIMIT 1
-) latest ON true
+) latest ON true`
+
+const latestPackageProjection = `
+FROM productions p
+` + latestPackageLateral + `
 LEFT JOIN favorites fav
   ON fav.production_id = p.id AND fav.user_id = $1::uuid`
 
@@ -295,13 +297,7 @@ func (r *Repository) Player(ctx context.Context, productionID string) (PlayerSna
 	err := r.pool.QueryRow(ctx, `SELECT p.id::text, latest.id::text, p.title, p.artist, p.language,
 		latest.duration_ms, latest.accompaniment_mode
 	FROM productions p
-	JOIN LATERAL (
-		SELECT pk.id, pk.duration_ms, pk.accompaniment_mode
-		FROM packages pk
-		WHERE pk.production_id = p.id
-		ORDER BY pk.created_at DESC, pk.id DESC
-		LIMIT 1
-	) latest ON true
+	`+latestPackageLateral+`
 	WHERE p.id = $1::uuid`, productionID).Scan(&snapshot.ProductionID, &snapshot.PackageID,
 		&snapshot.Title, &snapshot.Artist, &snapshot.Language, &snapshot.DurationMS, &snapshot.AccompanimentMode)
 	if errors.Is(err, pgx.ErrNoRows) {

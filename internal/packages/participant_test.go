@@ -16,14 +16,16 @@ import (
 
 type participantSigningStore struct {
 	ObjectStore
-	getKeys []string
-	getTTLs []time.Duration
-	puts    int
+	getKeys      []string
+	getTTLs      []time.Duration
+	getAudiences []storage.Audience
+	puts         int
 }
 
 func (s *participantSigningStore) PresignGet(ctx context.Context, audience storage.Audience, key string, ttl time.Duration) (storage.PresignedRequest, error) {
 	s.getKeys = append(s.getKeys, key)
 	s.getTTLs = append(s.getTTLs, ttl)
+	s.getAudiences = append(s.getAudiences, audience)
 	return s.ObjectStore.PresignGet(ctx, audience, key, ttl)
 }
 
@@ -36,6 +38,18 @@ func recordParticipantSigning(e *env) *participantSigningStore {
 	store := &participantSigningStore{ObjectStore: e.svc.store}
 	e.svc.store = store
 	return store
+}
+
+func assertTwoPublicSigningCalls(t *testing.T, store *participantSigningStore) {
+	t.Helper()
+	if len(store.getAudiences) != 2 {
+		t.Fatalf("signing audiences=%v, want exactly two calls", store.getAudiences)
+	}
+	for _, audience := range store.getAudiences {
+		if audience != storage.Public {
+			t.Fatalf("signing audiences=%v, want only storage.Public", store.getAudiences)
+		}
+	}
 }
 
 func TestParticipantMediaSignsOnlyVideoAndWords(t *testing.T) {
@@ -74,6 +88,7 @@ func TestParticipantMediaSignsOnlyVideoAndWords(t *testing.T) {
 	if len(store.getKeys) != 2 || store.getKeys[0] != wantKeys[0] || store.getKeys[1] != wantKeys[1] || store.puts != 0 {
 		t.Fatalf("signing calls GET=%v PUT=%d", store.getKeys, store.puts)
 	}
+	assertTwoPublicSigningCalls(t, store)
 	for _, ttl := range store.getTTLs {
 		if ttl != 25*time.Minute {
 			t.Fatalf("signed TTL=%s", ttl)
@@ -161,6 +176,7 @@ func TestParticipantMediaSignsSeparatedPackageV2(t *testing.T) {
 	if len(store.getKeys) != 2 || store.getKeys[0] != prefix+"video/final.mp4" || store.getKeys[1] != prefix+"lyrics/words.json" || store.puts != 0 {
 		t.Fatalf("v2 signing calls GET=%v PUT=%d", store.getKeys, store.puts)
 	}
+	assertTwoPublicSigningCalls(t, store)
 	for path, signed := range map[string]SignedURL{"video/final.mp4": got.Video, "lyrics/words.json": got.Words} {
 		if !strings.Contains(signed.URL, "X-Amz-Expires=1500") {
 			t.Fatalf("v2 %s wrong TTL: %q", path, signed.URL)

@@ -22,6 +22,11 @@ var (
 	demucsModelRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
 )
 
+// MAX_DURATION_MS is converted to a participant media TTL by adding five
+// minutes. Keep that conversion positive and the resulting SigV4 URL within
+// its seven-day maximum.
+const maximumDurationMS = int64((7*24*time.Hour - 5*time.Minute) / time.Millisecond)
+
 type Config struct {
 	DatabaseURL      string
 	S3Endpoint       string
@@ -254,6 +259,9 @@ func Load() (Config, error) {
 	}
 	if c.MaxDurationMS, err = positiveInt("MAX_DURATION_MS", 1200000); err != nil {
 		return Config{}, err
+	}
+	if c.MaxDurationMS > maximumDurationMS {
+		return Config{}, fmt.Errorf("MAX_DURATION_MS must be at most %d to keep participant signed URLs within seven days", maximumDurationMS)
 	}
 	if c.MaxSoundFontBytes, err = positiveInt("MAX_SOUNDFONT_BYTES", 2147483648); err != nil {
 		return Config{}, err

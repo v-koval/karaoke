@@ -134,14 +134,15 @@ func run() error {
 	librarySvc := library.NewService(library.NewRepository(pool, catalogRepo), library.Options{})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
-		Productions: productionSvc,
-		Jobs:        jobSvc,
-		WorkerToken: cfg.WorkerToken,
-		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
-		Packages:    packageSvc,
-		Catalog:     catalogSvc,
-		Library:     librarySvc,
-		WebDist:     webDist,
+		Productions:   productionSvc,
+		Jobs:          jobSvc,
+		WorkerToken:   cfg.WorkerToken,
+		Revisions:     revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
+		Packages:      packageSvc,
+		Catalog:       catalogSvc,
+		CatalogPlayer: catalogSvc,
+		Library:       librarySvc,
+		WebDist:       webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
 	// The lease reaper requeues expired leases every 30s (claims also reap);

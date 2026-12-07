@@ -15,11 +15,13 @@ import (
 )
 
 type recordingCatalogRepository struct {
-	filter  ListFilter
-	actorID string
-	result  ListResult
-	err     error
-	calls   int
+	filter         ListFilter
+	actorID        string
+	result         ListResult
+	err            error
+	calls          int
+	playerSnapshot PlayerSnapshot
+	playerErr      error
 }
 
 func (r *recordingCatalogRepository) List(_ context.Context, actorID string, filter ListFilter) (ListResult, error) {
@@ -27,6 +29,10 @@ func (r *recordingCatalogRepository) List(_ context.Context, actorID string, fil
 	r.actorID = actorID
 	r.filter = filter
 	return r.result, r.err
+}
+
+func (r *recordingCatalogRepository) Player(context.Context, string) (PlayerSnapshot, error) {
+	return r.playerSnapshot, r.playerErr
 }
 
 type catalogSessionStore struct{ record auth.SessionRecord }
@@ -45,12 +51,12 @@ func (catalogSessionStore) CreateAdminIfNone(context.Context, string, string) (b
 	return false, nil
 }
 
-func catalogTestHandler(api API, user auth.User) (http.Handler, *http.Cookie) {
+func catalogTestHandler(api API, user auth.User, player ...PlayerAPI) (http.Handler, *http.Cookie) {
 	store := catalogSessionStore{record: auth.SessionRecord{
 		User: user, Active: true, CSRFHash: []byte("csrf"), ExpiresAt: time.Now().Add(time.Hour),
 	}}
 	mux := http.NewServeMux()
-	NewHandler(api).Register(mux)
+	NewHandler(api, player...).Register(mux)
 	handler := auth.NewService(store, auth.Options{TTL: time.Hour}).Middleware(mux)
 	return handler, &http.Cookie{Name: auth.SessionCookie, Value: "catalog-session"}
 }
@@ -64,6 +70,31 @@ func catalogRequest(t *testing.T, handler http.Handler, cookie *http.Cookie, tar
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 	return rec
+}
+
+func TestCatalogNoStoreMatchesOnlyExactCatalogPaths(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want bool
+	}{
+		{path: "/v1/catalog", want: true},
+		{path: "/v1/catalog/11111111-2222-4333-8444-555555555555/player", want: true},
+		{path: "/v1/catalog/"},
+		{path: "/v1/catalog/11111111-2222-4333-8444-555555555555"},
+		{path: "/v1/catalog/11111111-2222-4333-8444-555555555555/other"},
+		{path: "/v1/catalog/11111111-2222-4333-8444-555555555555/player/"},
+		{path: "/v1/catalogue"},
+		{path: "/v1/favorites"},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			handler := NoStore(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.path, nil))
+			if got := rec.Header().Get("Cache-Control") == "no-store"; got != tc.want {
+				t.Fatalf("path %q no-store=%v, want %v", tc.path, got, tc.want)
+			}
+		})
+	}
 }
 
 func TestCatalogHandlerReadsFiltersAndAllowsEveryRole(t *testing.T) {

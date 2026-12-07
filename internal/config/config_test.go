@@ -244,6 +244,38 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestLoadMaxDurationMSParticipantSigningBound(t *testing.T) {
+	maxDurationMS := int64((7*24*time.Hour - 5*time.Minute) / time.Millisecond)
+	t.Run("seven day signed URL boundary", func(t *testing.T) {
+		setValidEnv(t)
+		t.Setenv("MAX_DURATION_MS", strconv.FormatInt(maxDurationMS, 10))
+		cfg, err := Load()
+		if err != nil || cfg.MaxDurationMS != maxDurationMS {
+			t.Fatalf("boundary config=%+v err=%v", cfg, err)
+		}
+		participantTTL := time.Duration(cfg.MaxDurationMS)*time.Millisecond + 5*time.Minute
+		if participantTTL != 7*24*time.Hour {
+			t.Fatalf("participant TTL=%s, want exactly seven days", participantTTL)
+		}
+	})
+	for _, tc := range []struct {
+		name  string
+		value string
+	}{
+		{name: "boundary plus one", value: strconv.FormatInt(maxDurationMS+1, 10)},
+		{name: "duration conversion overflow", value: "9223372036854775807"},
+		{name: "integer parse overflow", value: "9223372036854775808"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setValidEnv(t)
+			t.Setenv("MAX_DURATION_MS", tc.value)
+			if _, err := Load(); err == nil || !strings.Contains(err.Error(), "MAX_DURATION_MS") {
+				t.Fatalf("MAX_DURATION_MS=%s error=%v", tc.value, err)
+			}
+		})
+	}
+}
+
 func TestLoadRejectsInvalidValues(t *testing.T) {
 	cases := map[string][2]string{
 		"malformed max source": {"MAX_SOURCE_BYTES", "abc"},

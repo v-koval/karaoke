@@ -38,9 +38,11 @@ type Dependencies struct {
 	// Packages, when set together with Auth, mounts SoundFont (admin
 	// management, staff listing), preview, render and package routes.
 	Packages packages.API
-	// Catalog mounts the participant-safe latest-package catalog list. Player
-	// registration and participant signing are intentionally separate.
+	// Catalog mounts only the participant-safe latest-package catalog list.
 	Catalog catalog.API
+	// CatalogPlayer explicitly mounts the player route. It is normally the same
+	// configured service as Catalog, but list-only services never mount it implicitly.
+	CatalogPlayer catalog.PlayerAPI
 	// Library mounts only the current actor's favorites and history routes.
 	Library library.API
 	// WebDist, when set, serves the built SPA from that directory for every
@@ -77,7 +79,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		packages.NewHandler(deps.Packages).Register(mux)
 	}
 	if deps.Catalog != nil {
-		catalog.NewHandler(deps.Catalog).Register(mux)
+		catalog.NewHandler(deps.Catalog, deps.CatalogPlayer).Register(mux)
 	}
 	if deps.Library != nil {
 		library.NewHandler(deps.Library).Register(mux)
@@ -91,6 +93,10 @@ func NewRouter(deps Dependencies) http.Handler {
 	if deps.Library != nil {
 		// Library cache protection must also cover auth-middleware failures.
 		handler = library.NoStore(handler)
+	}
+	if deps.Catalog != nil {
+		// Catalog cache protection also covers auth-middleware failures.
+		handler = catalog.NoStore(handler)
 	}
 	return withSPA(handler, deps.WebDist)
 }

@@ -6,19 +6,29 @@ import (
 	"log"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"karaoke/internal/auth"
 )
 
-type Handler struct{ api API }
+type Handler struct {
+	api       API
+	playerAPI PlayerAPI
+}
 
-func NewHandler(api API) *Handler { return &Handler{api: api} }
+func NewHandler(api API, player ...PlayerAPI) *Handler {
+	h := &Handler{api: api}
+	if len(player) != 0 {
+		h.playerAPI = player[0]
+	}
+	return h
+}
 
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /v1/catalog", noStore(auth.RequireUser(http.HandlerFunc(h.list))))
-	if player, ok := h.api.(PlayerAPI); ok {
+	if h.playerAPI != nil {
 		mux.Handle("GET /v1/catalog/{productionID}/player", noStore(auth.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.player(w, r, player)
+			h.player(w, r, h.playerAPI)
 		}))))
 	}
 }
@@ -26,6 +36,26 @@ func (h *Handler) Register(mux *http.ServeMux) {
 func noStore(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func isCatalogPath(path string) bool {
+	if path == "/v1/catalog" {
+		return true
+	}
+	parts := strings.Split(path, "/")
+	return len(parts) == 5 && parts[0] == "" && parts[1] == "v1" && parts[2] == "catalog" &&
+		parts[3] != "" && parts[4] == "player"
+}
+
+// NoStore applies the catalog cache contract outside authentication middleware,
+// including forced-password, disabled-account and session-store failures.
+func NoStore(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if isCatalogPath(r.URL.Path) {
+			w.Header().Set("Cache-Control", "no-store")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

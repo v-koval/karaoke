@@ -248,6 +248,19 @@ func (routerCatalog) List(context.Context, auth.User, catalog.ListFilter) (catal
 	return catalog.ListResult{Items: []catalog.Item{}}, nil
 }
 
+type routerCatalogLister struct{}
+
+func (routerCatalogLister) List(context.Context, string, catalog.ListFilter) (catalog.ListResult, error) {
+	return catalog.ListResult{Items: []catalog.Item{}}, nil
+}
+
+type routerPlayer struct{ calls int }
+
+func (p *routerPlayer) Player(_ context.Context, _ auth.User, productionID string, _ time.Duration) (catalog.PlayerDescriptor, error) {
+	p.calls++
+	return catalog.PlayerDescriptor{ProductionID: productionID, PackageID: "22222222-3333-4333-8444-666666666666"}, nil
+}
+
 type routerLibrary struct{}
 
 func (routerLibrary) ListFavorites(context.Context, auth.User, string, int) (library.FavoriteList, error) {
@@ -394,6 +407,87 @@ func TestRouterMountsLibraryMutationRoutes(t *testing.T) {
 		r.ServeHTTP(rec, httptest.NewRequest(route[0], route[1], nil))
 		if rec.Code != http.StatusUnauthorized {
 			t.Errorf("anonymous %s %s status=%d body=%s", route[0], route[1], rec.Code, rec.Body)
+		}
+	}
+}
+
+func TestRouterListOnlyCatalogServiceDoesNotMountPlayer(t *testing.T) {
+	participant := auth.User{ID: "11111111-2222-4333-8444-555555555555", Role: auth.RoleParticipant}
+	catalogService := catalog.NewService(routerCatalogLister{})
+	router := NewRouter(Dependencies{
+		Auth:    auth.NewService(participantAuthStore{user: participant}, auth.Options{TTL: time.Hour}),
+		Catalog: catalogService,
+	})
+	request := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "participant-session"})
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		return rec
+	}
+	if rec := request("/v1/catalog"); rec.Code != http.StatusOK {
+		t.Fatalf("list-only catalog status=%d body=%s", rec.Code, rec.Body)
+	}
+	if rec := request("/v1/catalog/11111111-2222-4333-8444-555555555555/player"); rec.Code != http.StatusNotFound {
+		t.Fatalf("list-only player status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
+	}
+}
+
+func TestRouterConfiguredCatalogPlayerMounts(t *testing.T) {
+	participant := auth.User{ID: "11111111-2222-4333-8444-555555555555", Role: auth.RoleParticipant}
+	player := &routerPlayer{}
+	router := NewRouter(Dependencies{
+		Auth:    auth.NewService(participantAuthStore{user: participant}, auth.Options{TTL: time.Hour}),
+		Catalog: catalog.NewService(routerCatalogLister{}), CatalogPlayer: player,
+	})
+	req := httptest.NewRequest(http.MethodGet, "/v1/catalog/11111111-2222-4333-8444-555555555555/player", nil)
+	req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "participant-session"})
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" || player.calls != 1 {
+		t.Fatalf("configured player status=%d headers=%v body=%s calls=%d", rec.Code, rec.Header(), rec.Body, player.calls)
+	}
+}
+
+func TestRouterCatalogNoStoreCoversAuthMiddlewareShortCircuits(t *testing.T) {
+	const productionID = "11111111-2222-4333-8444-555555555555"
+	user := auth.User{ID: productionID, Email: "catalog-short-circuit@example.com", Role: auth.RoleParticipant}
+	active := auth.SessionRecord{User: user, Active: true, CSRFHash: auth.HashToken("csrf"), ExpiresAt: time.Now().Add(time.Hour)}
+	forced := active
+	forced.MustChangePassword = true
+	disabled := active
+	disabled.Active = false
+	cases := []struct {
+		name       string
+		record     auth.SessionRecord
+		err        error
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "forced password", record: forced, wantStatus: http.StatusForbidden, wantCode: "password_change_required"},
+		{name: "account disabled", record: disabled, wantStatus: http.StatusForbidden, wantCode: "account_disabled"},
+		{name: "session store error", err: errors.New("secret catalog session store failure"), wantStatus: http.StatusInternalServerError, wantCode: "internal_error"},
+	}
+	for _, tc := range cases {
+		for _, path := range []string{"/v1/catalog", "/v1/catalog/" + productionID + "/player"} {
+			t.Run(tc.name+" "+path, func(t *testing.T) {
+				router := NewRouter(Dependencies{
+					Auth:    auth.NewService(libraryShortCircuitStore{record: tc.record, err: tc.err}, auth.Options{}),
+					Catalog: routerCatalog{},
+					// Other outer wrappers are deliberately absent.
+				})
+				req := httptest.NewRequest(http.MethodGet, path, nil)
+				req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "session"})
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, req)
+				if rec.Code != tc.wantStatus || rec.Header().Get("Cache-Control") != "no-store" ||
+					!strings.Contains(rec.Body.String(), `"code":"`+tc.wantCode+`"`) {
+					t.Fatalf("status=%d headers=%v body=%s", rec.Code, rec.Header(), rec.Body)
+				}
+				if strings.Contains(rec.Body.String(), "secret catalog session store failure") {
+					t.Fatalf("internal error leaked: %s", rec.Body)
+				}
+			})
 		}
 	}
 }

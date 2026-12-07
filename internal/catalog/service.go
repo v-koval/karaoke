@@ -2,6 +2,7 @@ package catalog
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -102,6 +103,9 @@ func (s *Service) Player(ctx context.Context, actor auth.User, productionID stri
 	media, err := s.signer.ParticipantMedia(ctx, actor, packages.Package{
 		ID: snapshot.PackageID, ProductionID: snapshot.ProductionID,
 	}, mediaTTL)
+	if errors.Is(err, packages.ErrNotFound) {
+		return PlayerDescriptor{}, ErrNotFound
+	}
 	if err != nil {
 		return PlayerDescriptor{}, err
 	}
