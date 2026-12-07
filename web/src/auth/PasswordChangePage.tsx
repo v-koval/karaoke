@@ -1,6 +1,6 @@
-import { useState, type FormEvent } from 'react'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
-import { ApiError } from '../api/client'
+import { ApiError, isAbort } from '../api/client'
 import { useAuth } from './AuthProvider'
 
 function characterCount(value: string): number {
@@ -22,6 +22,14 @@ export function PasswordChangePage() {
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const [logoutError, setLogoutError] = useState(false)
+  const mounted = useRef(true)
+
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
 
   const participant = state.status === 'authenticated' && state.user.role === 'participant'
   const fallback = participant ? '/catalog' : '/productions'
@@ -46,10 +54,12 @@ export function PasswordChangePage() {
     setSubmitting(true)
     try {
       await changePassword(currentPassword, newPassword)
+      if (!mounted.current) return
       setCurrentPassword('')
       setNewPassword('')
       navigate(target, { replace: true })
     } catch (err) {
+      if (!mounted.current || isAbort(err)) return
       setCurrentPassword('')
       if (err instanceof ApiError && err.status === 401 && err.code === 'unauthenticated') {
         expire()
@@ -61,7 +71,7 @@ export function PasswordChangePage() {
         setError('Не удалось сменить пароль. Повторите попытку.')
       }
     } finally {
-      setSubmitting(false)
+      if (mounted.current) setSubmitting(false)
     }
   }
 

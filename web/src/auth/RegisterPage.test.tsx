@@ -66,6 +66,7 @@ describe('RegisterPage', () => {
   })
 
   afterEach(() => {
+    vi.useRealTimers()
     expect(storageWrite).not.toHaveBeenCalled()
     expect(localStorage.length).toBe(0)
     expect(sessionStorage.length).toBe(0)
@@ -240,6 +241,35 @@ describe('RegisterPage', () => {
     await user.click(screen.getByRole('button', { name: 'Повторить' }))
     await waitFor(() => expect(FakeWorker.instances).toHaveLength(2))
     expect(callsTo(fetchMock, 'POST', '/v1/auth/register/challenge')).toHaveLength(2)
+  })
+
+  it('expires the cooldown from the wall clock on visibility updates', async () => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'POST /v1/auth/register/challenge': { status: 200, body: challenge('challenge-1') },
+      'POST /v1/auth/register': () =>
+        new Response(JSON.stringify({ code: 'rate_limited', message: 'private limiter detail' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '30' },
+        }),
+    })
+    renderRegister()
+    const user = await fillForm()
+    await user.click(screen.getByRole('button', { name: 'Зарегистрироваться' }))
+    await waitFor(() => expect(FakeWorker.instances).toHaveLength(1))
+    solveLatest()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Повторите через 30 с.')
+    expect(screen.getByRole('button', { name: 'Повторить позже' })).toBeDisabled()
+
+    const now = Date.now()
+    vi.useFakeTimers()
+    act(() => {
+      vi.setSystemTime(now + 31_000)
+      document.dispatchEvent(new Event('visibilitychange'))
+    })
+
+    expect(screen.getByRole('button', { name: 'Повторить' })).toBeEnabled()
+    vi.useRealTimers()
   })
 
   it('offers retry when Worker is unavailable and does not register without proof', async () => {

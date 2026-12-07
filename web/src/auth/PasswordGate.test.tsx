@@ -1,10 +1,11 @@
-import { act, render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, Outlet, RouterProvider } from 'react-router-dom'
 import { describe, expect, it } from 'vitest'
 import { routes } from '../App'
 import { callsTo, json, stubFetch } from '../test/fetchRoutes'
 import { AuthContext, AuthProvider, useAuth } from './AuthProvider'
+import { PasswordChangePage } from './PasswordChangePage'
 import { RequireAdmin, RequireUser } from './RequireUser'
 
 const temporaryAdmin = {
@@ -130,6 +131,88 @@ describe('PasswordGate and PasswordChangePage', () => {
     })
     expect(new Headers(request.headers).get('X-CSRF-Token')).toBe('csrf-password')
     expect(callsTo(fetchMock, 'GET', '/v1/productions')).toHaveLength(1)
+  })
+
+  it('revokes a late rotation session after an explicit logout and stays anonymous', async () => {
+    function LogoutProbe() {
+      const { state, logout } = useAuth()
+      return (
+        <>
+          <p>{state.status}</p>
+          <button type="button" onClick={() => void logout()}>
+            Logout probe
+          </button>
+        </>
+      )
+    }
+
+    let resolveChange!: (response: Response) => void
+    const change = new Promise<Response>((resolve) => {
+      resolveChange = resolve
+    })
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 200, body: temporaryAdmin },
+      'POST /v1/auth/password/change': () => change,
+      'POST /v1/auth/logout': () => new Response(null, { status: 204 }),
+    })
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/account/password',
+          element: (
+            <AuthProvider>
+              <PasswordChangePage />
+              <LogoutProbe />
+            </AuthProvider>
+          ),
+        },
+        { path: '/productions', element: <p>Unexpected staff destination</p> },
+      ],
+      { initialEntries: ['/account/password'] },
+    )
+    render(<RouterProvider router={router} />)
+    const user = await fillPasswordForm()
+    await user.click(screen.getByRole('button', { name: 'Сменить пароль' }))
+    await user.click(screen.getByRole('button', { name: 'Logout probe' }))
+    expect(await screen.findByText('anonymous')).toBeInTheDocument()
+    expect(callsTo(fetchMock, 'POST', '/v1/auth/logout')).toHaveLength(1)
+
+    await act(async () => {
+      resolveChange(json(200, activeAdmin))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    await waitFor(() => expect(callsTo(fetchMock, 'POST', '/v1/auth/logout')).toHaveLength(2))
+    expect(screen.getByText('anonymous')).toBeInTheDocument()
+    expect(screen.queryByText('Unexpected staff destination')).not.toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/account/password')
+  })
+
+  it('suppresses password-change navigation after the page unmounts', async () => {
+    let resolveChange!: (response: Response) => void
+    const change = new Promise<Response>((resolve) => {
+      resolveChange = resolve
+    })
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: temporaryAdmin },
+      'POST /v1/auth/password/change': () => change,
+    })
+    const router = createMemoryRouter(routes, { initialEntries: ['/account/password'] })
+    render(<RouterProvider router={router} />)
+    const user = await fillPasswordForm()
+    await user.click(screen.getByRole('button', { name: 'Сменить пароль' }))
+
+    await act(async () => {
+      await router.navigate('/elsewhere')
+    })
+    expect(router.state.location.pathname).toBe('/elsewhere')
+
+    await act(async () => {
+      resolveChange(json(200, activeAdmin))
+      await new Promise((resolve) => setTimeout(resolve, 0))
+    })
+
+    expect(router.state.location.pathname).toBe('/elsewhere')
   })
 
   it('expires a revoked session instead of treating it as a wrong current password', async () => {

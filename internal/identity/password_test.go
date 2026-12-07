@@ -144,20 +144,23 @@ func TestPasswordChangeValidationAndRateLimit(t *testing.T) {
 	}
 }
 
-func TestPasswordChangeAllowsForcedStaff(t *testing.T) {
+func TestPasswordChangeAllowsStaff(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		role  string
-		login func(*identityHarness, *testing.T, string, string) registered
+		name       string
+		role       string
+		mustChange bool
+		login      func(*identityHarness, *testing.T, string, string) registered
 	}{
-		{name: "editor", role: auth.RoleEditor, login: (*identityHarness).loginStaff},
-		{name: "admin", role: auth.RoleAdmin, login: (*identityHarness).loginAdmin},
+		{name: "forced-editor", role: auth.RoleEditor, mustChange: true, login: (*identityHarness).loginStaff},
+		{name: "forced-admin", role: auth.RoleAdmin, mustChange: true, login: (*identityHarness).loginAdmin},
+		{name: "active-editor", role: auth.RoleEditor, mustChange: false, login: (*identityHarness).loginStaff},
+		{name: "active-admin", role: auth.RoleAdmin, mustChange: false, login: (*identityHarness).loginAdmin},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			h := newIdentityHarness(t)
-			email := "forced-" + tt.name + "@example.com"
+			email := tt.name + "@example.com"
 			actor := tt.login(h, t, email, "initial-password-12")
-			if _, err := testPool(t).Exec(context.Background(), `UPDATE users SET must_change_password = true WHERE id = $1::uuid`, actor.User.ID); err != nil {
+			if _, err := testPool(t).Exec(context.Background(), `UPDATE users SET must_change_password = $2 WHERE id = $1::uuid`, actor.User.ID, tt.mustChange); err != nil {
 				t.Fatal(err)
 			}
 

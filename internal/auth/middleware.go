@@ -48,7 +48,8 @@ func isMutating(method string) bool {
 // Middleware resolves the session cookie into a request-context principal and
 // enforces CSRF on mutating /v1/ requests (except login). Requests without a
 // valid session continue anonymously; use RequireRole to reject them.
-func (s *Service) Middleware(next http.Handler) http.Handler {
+func (s *Service) Middleware(next http.Handler, options ...HandlerOptions) http.Handler {
+	secureCookies := len(options) > 0 && options[0].SecureCookies
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/v1/") {
 			next.ServeHTTP(w, r)
@@ -65,6 +66,8 @@ func (s *Service) Middleware(next http.Handler) http.Handler {
 			return
 		}
 		if errors.Is(err, ErrAccountDisabled) {
+			w.Header().Set("Cache-Control", "no-store")
+			ClearSessionCookies(w, r, secureCookies)
 			writeError(w, http.StatusForbidden, "account_disabled", "Account disabled")
 			return
 		}

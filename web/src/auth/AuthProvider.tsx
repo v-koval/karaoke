@@ -35,6 +35,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [state, setState] = useState<AuthState>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const probeGeneration = useRef(0)
+  const logoutGeneration = useRef(0)
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -76,22 +77,36 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     return user
   }, [acceptUser])
 
-  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
-    const user = await requestPasswordChange(currentPassword, newPassword)
-    acceptUser(user)
-    return user
-  }, [acceptUser])
-
-  const logout = useCallback(async () => {
+  const revokeSession = useCallback(async () => {
     try {
       await apiFetch<void>('/v1/auth/logout', { method: 'POST' })
     } catch (err) {
       // An already-expired session is logged out anyway.
       if (!(err instanceof ApiError && err.status === 401)) throw err
     }
+  }, [])
+
+  const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
+    const generation = logoutGeneration.current
+    const user = await requestPasswordChange(currentPassword, newPassword)
+    if (generation !== logoutGeneration.current) {
+      // The late response issued a new cookie after the explicit logout. Revoke
+      // that session too; merely ignoring the user would leave it authenticated.
+      await revokeSession()
+      probeGeneration.current += 1
+      setState({ status: 'anonymous' })
+      throw new DOMException('Password change finished after logout', 'AbortError')
+    }
+    acceptUser(user)
+    return user
+  }, [acceptUser, revokeSession])
+
+  const logout = useCallback(async () => {
+    logoutGeneration.current += 1
+    await revokeSession()
     probeGeneration.current += 1
     setState({ status: 'anonymous' })
-  }, [])
+  }, [revokeSession])
 
   const expire = useCallback(() => {
     probeGeneration.current += 1

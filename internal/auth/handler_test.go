@@ -376,6 +376,58 @@ func TestParticipantRolesAndForcedPasswordGate(t *testing.T) {
 	}
 }
 
+func TestDisabledSessionClearsCookiesAndAllowsFreshLogin(t *testing.T) {
+	h := newHarness(t)
+	disabled := h.login("editor@example.com")
+	u := h.st.users["editor@example.com"]
+	u.Active = false
+	h.st.users[u.Email] = u
+	for token, session := range h.st.sessions {
+		if session.ID == u.ID {
+			session.Active = false
+			h.st.sessions[token] = session
+		}
+	}
+
+	assertCleared := func(w *httptest.ResponseRecorder) {
+		t.Helper()
+		cookies := w.Result().Cookies()
+		if len(cookies) != 2 {
+			t.Fatalf("clearing cookies: %v", cookies)
+		}
+		byName := map[string]*http.Cookie{}
+		for _, cookie := range cookies {
+			byName[cookie.Name] = cookie
+		}
+		for _, name := range []string{SessionCookie, CSRFCookie} {
+			cookie := byName[name]
+			if cookie == nil || cookie.Value != "" || cookie.Path != "/" || cookie.MaxAge != -1 ||
+				cookie.HttpOnly != (name == SessionCookie) || cookie.SameSite != http.SameSiteLaxMode {
+				t.Fatalf("cookie %s was not cleared with matching attributes: %+v", name, cookie)
+			}
+		}
+	}
+
+	me := h.do("GET", "/v1/auth/me", "", nil, disabled.session, disabled.csrf)
+	if me.Code != http.StatusForbidden || !strings.Contains(me.Body.String(), `"account_disabled"`) ||
+		me.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("disabled me: %d %s headers=%v", me.Code, me.Body, me.Header())
+	}
+	assertCleared(me)
+
+	logout := h.do("POST", "/v1/auth/logout", "", map[string]string{CSRFHeader: disabled.csrf.Value}, disabled.session, disabled.csrf)
+	if logout.Code != http.StatusForbidden || !strings.Contains(logout.Body.String(), `"account_disabled"`) {
+		t.Fatalf("disabled logout: %d %s", logout.Code, logout.Body)
+	}
+	assertCleared(logout)
+
+	// The browser applies the clearing Set-Cookie pairs before this fresh login.
+	fresh := h.do("POST", "/v1/auth/login", `{"email":"admin@example.com","password":"secret-password-1"}`, nil)
+	if fresh.Code != http.StatusOK {
+		t.Fatalf("fresh active-account login: %d %s", fresh.Code, fresh.Body)
+	}
+}
+
 func TestWriteSessionCookiesUsesLoginResultMaxAge(t *testing.T) {
 	expires := time.Date(2027, 2, 3, 4, 5, 6, 0, time.UTC)
 	result := LoginResult{SessionToken: "session", CSRFToken: "csrf", ExpiresAt: expires, MaxAge: 17}

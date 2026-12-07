@@ -86,7 +86,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.
-	handler := deps.Auth.Middleware(jsonNotFound(mux))
+	handler := deps.Auth.Middleware(jsonNotFound(mux), auth.HandlerOptions{SecureCookies: deps.SecureCookies})
 	if deps.Identity != nil {
 		handler = identity.NoStore(handler)
 	}

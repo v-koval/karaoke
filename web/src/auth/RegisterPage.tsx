@@ -21,6 +21,7 @@ export function RegisterPage() {
   const [attempted, setAttempted] = useState(false)
   const [complete, setComplete] = useState(false)
   const [rateLimited, setRateLimited] = useState(false)
+  const [retryDeadline, setRetryDeadline] = useState<number | null>(null)
   const [cooldown, setCooldown] = useState<number | null>(null)
   const attemptRef = useRef(0)
   const workerRef = useRef<CancellablePromise<string> | null>(null)
@@ -29,10 +30,21 @@ export function RegisterPage() {
   const waiting = cooldown !== null && cooldown > 0
 
   useEffect(() => {
-    if (cooldown === null || cooldown <= 0) return
-    const timer = setTimeout(() => setCooldown((seconds) => (seconds === null ? null : seconds - 1)), 1000)
-    return () => clearTimeout(timer)
-  }, [cooldown])
+    if (retryDeadline === null) {
+      setCooldown(null)
+      return
+    }
+    const update = () => {
+      setCooldown(Math.max(0, Math.ceil((retryDeadline - Date.now()) / 1000)))
+    }
+    update()
+    const timer = setInterval(update, 1000)
+    document.addEventListener('visibilitychange', update)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', update)
+    }
+  }, [retryDeadline])
 
   useEffect(
     () => () => {
@@ -49,6 +61,7 @@ export function RegisterPage() {
     setPasswordError(null)
     setError(null)
     setRateLimited(false)
+    setRetryDeadline(null)
     setCooldown(null)
 
     const normalizedEmail = email.trim()
@@ -96,6 +109,7 @@ export function RegisterPage() {
         setError('Фоновые вычисления недоступны. Повторите попытку.')
       } else if (err instanceof ApiError && err.status === 429) {
         setRateLimited(true)
+        setRetryDeadline(err.retryAfterSeconds === undefined ? null : Date.now() + err.retryAfterSeconds * 1000)
         setCooldown(err.retryAfterSeconds ?? null)
       } else if (err instanceof ApiError && err.status === 422 && err.code === 'invalid_email') {
         setEmailError('Введите корректный адрес электронной почты.')
