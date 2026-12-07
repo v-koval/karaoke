@@ -6,8 +6,18 @@ import { routes } from '../App'
 import { callsTo, stubFetch } from '../test/fetchRoutes'
 
 const admin = { id: 'u1', email: 'admin@example.com', role: 'admin' }
+const participant = { id: 'participant-1', email: 'person@example.com', role: 'participant', must_change_password: false }
 
-function renderApp(path = '/login') {
+const catalogRoutes = {
+  'GET /v1/catalog?q=&language=&accompaniment_mode=&sort=newest&limit=24': {
+    status: 200,
+    body: { items: [], next_cursor: null },
+  },
+  'GET /v1/favorites': { status: 200, body: { items: [], next_cursor: null } },
+  'GET /v1/history': { status: 200, body: { items: [], next_cursor: null } },
+}
+
+function renderApp(path: string | { pathname: string; state?: { from?: string } } = '/login') {
   return render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [path] })} />)
 }
 
@@ -86,5 +96,105 @@ describe('LoginPage', () => {
     stubFetch({ 'GET /v1/auth/me': { status: 200, body: { id: 'u2', email: 'v@example.com', role: 'viewer' } } })
     renderApp('/productions')
     expect(await screen.findByText('Нет доступа: требуется роль администратора или редактора.')).toBeInTheDocument()
+  })
+
+  it('logs a participant into the catalog with prefix identity and no staff navigation', async () => {
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'POST /v1/auth/login': { status: 200, body: participant },
+      ...catalogRoutes,
+    })
+    renderApp('/login')
+    await fillAndSubmit(participant.email, 'participant-password')
+
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
+    expect(screen.getByText('person')).toBeInTheDocument()
+    expect(screen.queryByText(participant.email)).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Каталог' })).toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Постановки' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Новая постановка' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Пакеты' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('link', { name: 'Участники' })).not.toBeInTheDocument()
+    expect(callsTo(fetchMock, 'GET', '/v1/productions')).toHaveLength(0)
+    expect(localStorage.length).toBe(0)
+    expect(sessionStorage.length).toBe(0)
+  })
+
+  it('uses /catalog as the participant root default', async () => {
+    stubFetch({ 'GET /v1/auth/me': { status: 200, body: participant }, ...catalogRoutes })
+    renderApp('/')
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
+  })
+
+  it.each(['/productions', '/admin/participants', '//evil.example', '/login'])(
+    'replaces unsafe or staff-only participant redirect %s with the catalog',
+    async (from) => {
+      const fetchMock = stubFetch({
+        'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+        'POST /v1/auth/login': { status: 200, body: participant },
+        ...catalogRoutes,
+      })
+      renderApp({ pathname: '/login', state: { from } })
+      await fillAndSubmit(participant.email, 'participant-password')
+      expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
+      expect(callsTo(fetchMock, 'GET', '/v1/productions')).toHaveLength(0)
+      expect(callsTo(fetchMock, 'GET', '/v1/admin/participants')).toHaveLength(0)
+    },
+  )
+
+  it('does not redirect staff into an authentication route with a query string', async () => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'POST /v1/auth/login': { status: 200, body: admin },
+      'GET /v1/productions': { status: 200, body: { items: [] } },
+    })
+    renderApp({ pathname: '/login', state: { from: '/register?next=/productions' } })
+    await fillAndSubmit(admin.email, 'admin-password')
+    expect(await screen.findByRole('heading', { name: 'Постановки' })).toBeInTheDocument()
+    expect(screen.queryByRole('heading', { name: 'Регистрация' })).not.toBeInTheDocument()
+  })
+
+  it('preserves a safe participant catalog redirect including its query', async () => {
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'POST /v1/auth/login': { status: 200, body: participant },
+      ...catalogRoutes,
+      'GET /v1/catalog': { status: 200, body: { items: [], next_cursor: null } },
+    })
+    renderApp({ pathname: '/login', state: { from: '/catalog?q=folk&sort=title' } })
+    await fillAndSubmit(participant.email, 'participant-password')
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Поиск')).toHaveValue('folk')
+    expect(screen.getByLabelText('Сортировка')).toHaveValue('title')
+    expect(
+      fetchMock.mock.calls.some(([url]) =>
+        String(url).includes('/v1/catalog?q=folk&language=&accompaniment_mode=&sort=title&limit=24'),
+      ),
+    ).toBe(true)
+  })
+
+  it.each([
+    { role: 'editor', adminLink: false },
+    { role: 'admin', adminLink: true },
+  ])('shows catalog and role-appropriate shell links to $role', async ({ role, adminLink }) => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: { ...admin, role } },
+      ...catalogRoutes,
+    })
+    renderApp('/catalog')
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Каталог' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Постановки' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Новая постановка' })).toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Пакеты' })).toBeInTheDocument()
+    if (adminLink) expect(screen.getByRole('link', { name: 'Участники' })).toHaveAttribute('href', '/admin/participants')
+    else expect(screen.queryByRole('link', { name: 'Участники' })).not.toBeInTheDocument()
+  })
+
+  it('does not mount the participant player route before Task 12', async () => {
+    const fetchMock = stubFetch({ 'GET /v1/auth/me': { status: 200, body: participant }, ...catalogRoutes })
+    renderApp('/catalog/p1')
+    expect(await screen.findByText('Страница не найдена.')).toBeInTheDocument()
+    expect(callsTo(fetchMock, 'GET', '/v1/catalog/p1/player')).toHaveLength(0)
   })
 })

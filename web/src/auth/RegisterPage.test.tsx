@@ -4,6 +4,7 @@ import { Outlet } from 'react-router-dom'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { callsTo, stubFetch } from '../test/fetchRoutes'
+import { routes } from '../App'
 import { FakeWorker } from '../test/fakeWorker'
 import { AuthProvider } from './AuthProvider'
 import { RegisterPage } from './RegisterPage'
@@ -33,7 +34,10 @@ function renderRegister() {
             <Outlet />
           </AuthProvider>
         ),
-        children: [{ path: '/register', element: <RegisterPage /> }],
+        children: [
+          { path: '/register', element: <RegisterPage /> },
+          { path: '/catalog', element: <h1>Каталог</h1> },
+        ],
       },
     ],
     { initialEntries: ['/register'] },
@@ -88,7 +92,7 @@ describe('RegisterPage', () => {
     expect(screen.getByRole('button', { name: 'Регистрация…' })).toBeDisabled()
     solveLatest()
 
-    expect(await screen.findByText('Регистрация завершена.')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
     const registration = callsTo(fetchMock, 'POST', '/v1/auth/register')[0][1]!
     expect(JSON.parse(String(registration.body))).toEqual({
       email: 'person@example.com',
@@ -129,7 +133,7 @@ describe('RegisterPage', () => {
     await user.click(screen.getByRole('button', { name: 'Зарегистрироваться' }))
     await waitFor(() => expect(FakeWorker.instances).toHaveLength(1))
     solveLatest()
-    expect(await screen.findByText('Регистрация завершена.')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
   })
 
   it.each([
@@ -324,5 +328,28 @@ describe('RegisterPage', () => {
     expect(alert).toHaveTextContent('Не удалось зарегистрироваться. Повторите попытку.')
     expect(alert).not.toHaveTextContent('private host')
     expect(FakeWorker.instances).toHaveLength(0)
+  })
+
+  it('mounts the app registration route and navigates a new participant to the real catalog', async () => {
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'POST /v1/auth/register/challenge': { status: 200, body: challenge('challenge-1') },
+      'POST /v1/auth/register': { status: 200, body: participant },
+      'GET /v1/catalog?q=&language=&accompaniment_mode=&sort=newest&limit=24': {
+        status: 200,
+        body: { items: [], next_cursor: null },
+      },
+      'GET /v1/favorites': { status: 200, body: { items: [], next_cursor: null } },
+      'GET /v1/history': { status: 200, body: { items: [], next_cursor: null } },
+    })
+    render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: ['/register'] })} />)
+    const user = await fillForm()
+    await user.click(screen.getByRole('button', { name: 'Зарегистрироваться' }))
+    await waitFor(() => expect(FakeWorker.instances).toHaveLength(1))
+    solveLatest()
+
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
+    expect(screen.getByText('person')).toBeInTheDocument()
+    expect(callsTo(fetchMock, 'GET', '/v1/productions')).toHaveLength(0)
   })
 })

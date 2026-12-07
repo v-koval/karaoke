@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Navigate, useLocation, useNavigate } from 'react-router-dom'
+import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client'
+import type { User } from '../api/identity'
 import { useAuth } from './AuthProvider'
 
 // Never echo server messages: they may carry internal details.
@@ -13,17 +14,36 @@ function loginErrorText(err: unknown): string {
   return 'Не удалось войти. Повторите попытку позже.'
 }
 
-function safeRedirect(from: unknown): string {
-  return typeof from === 'string' && from.startsWith('/') && !from.startsWith('//') && from !== '/login'
-    ? from
-    : '/productions'
+export function defaultRouteFor(user: Pick<User, 'role'>): string {
+  return user.role === 'participant' ? '/catalog' : '/productions'
+}
+
+function safeRedirect(from: unknown, user: User): string {
+  const fallback = defaultRouteFor(user)
+  if (
+    typeof from !== 'string' ||
+    !from.startsWith('/') ||
+    from.startsWith('//') ||
+    from.includes('\\')
+  ) {
+    return fallback
+  }
+  const pathname = from.split(/[?#]/, 1)[0]
+  if (pathname === '/login' || pathname === '/register') return fallback
+  if (user.role === 'participant') {
+    return pathname === '/catalog' || pathname.startsWith('/catalog/') || pathname === '/account/password'
+      ? from
+      : fallback
+  }
+  if (user.role === 'editor' && (pathname === '/admin' || pathname.startsWith('/admin/'))) return fallback
+  return from
 }
 
 export function LoginPage() {
   const { state, login } = useAuth()
   const navigate = useNavigate()
   const location = useLocation()
-  const target = safeRedirect((location.state as { from?: unknown } | null)?.from)
+  const from = (location.state as { from?: unknown } | null)?.from
 
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
@@ -34,7 +54,7 @@ export function LoginPage() {
 
   useEffect(() => emailRef.current?.focus(), [])
 
-  if (state.status === 'authenticated' && !submitting) return <Navigate to={target} replace />
+  if (state.status === 'authenticated' && !submitting) return <Navigate to={safeRedirect(from, state.user)} replace />
 
   const submit = async (e: FormEvent) => {
     e.preventDefault()
@@ -42,9 +62,9 @@ export function LoginPage() {
     setSubmitting(true)
     setError(null)
     try {
-      await login(email.trim(), password)
+      const user = await login(email.trim(), password)
       setPassword('')
-      navigate(target, { replace: true })
+      navigate(safeRedirect(from, user), { replace: true })
     } catch (err) {
       setPassword('')
       setError(loginErrorText(err))
@@ -86,6 +106,9 @@ export function LoginPage() {
         <button type="submit" className="primary" disabled={submitting || !email || !password}>
           {submitting ? 'Вход…' : 'Войти'}
         </button>
+        <p className="muted">
+          Нет аккаунта? <Link to="/register">Регистрация</Link>
+        </p>
       </form>
     </main>
   )

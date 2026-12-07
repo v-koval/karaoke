@@ -68,6 +68,12 @@ describe('PasswordGate and PasswordChangePage', () => {
         status: 200,
         body: { id: 'participant-1', email: 'person@example.com', role: 'participant', must_change_password: false },
       },
+      'GET /v1/catalog?q=&language=&accompaniment_mode=&sort=newest&limit=24': {
+        status: 200,
+        body: { items: [], next_cursor: null },
+      },
+      'GET /v1/favorites': { status: 200, body: { items: [], next_cursor: null } },
+      'GET /v1/history': { status: 200, body: { items: [], next_cursor: null } },
     })
     const router = createMemoryRouter(routes, { initialEntries: ['/productions'] })
     render(<RouterProvider router={router} />)
@@ -75,7 +81,7 @@ describe('PasswordGate and PasswordChangePage', () => {
 
     await user.click(screen.getByRole('button', { name: 'Сменить пароль' }))
 
-    expect(await screen.findByText('Страница не найдена.')).toBeInTheDocument()
+    expect(await screen.findByRole('heading', { name: 'Каталог' })).toBeInTheDocument()
     expect(router.state.location.pathname).toBe('/catalog')
     expect(screen.queryByText('Нет доступа: требуется роль администратора или редактора.')).not.toBeInTheDocument()
     expect(callsTo(fetchMock, 'GET', '/v1/productions')).toHaveLength(0)

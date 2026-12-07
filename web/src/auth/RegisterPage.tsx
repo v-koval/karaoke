@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { Navigate } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { issueRegistrationChallenge } from '../api/identity'
 import { useAuth } from './AuthProvider'
@@ -129,16 +130,7 @@ export function RegisterPage() {
     }
   }
 
-  if (complete) {
-    return (
-      <main className="login-page">
-        <section className="card login-card">
-          <h1>Регистрация</h1>
-          <p role="status">Регистрация завершена.</p>
-        </section>
-      </main>
-    )
-  }
+  if (complete) return <Navigate to="/catalog" replace />
 
   const progress =
     phase === 'challenge'

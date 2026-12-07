@@ -1,11 +1,12 @@
-import { useState } from 'react'
+import { lazy, Suspense, useState } from 'react'
 import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, type RouteObject } from 'react-router-dom'
 import { AuthProvider, useAuth } from './auth/AuthProvider'
-import { LoginPage } from './auth/LoginPage'
+import { defaultRouteFor, LoginPage } from './auth/LoginPage'
 import { PasswordChangePage } from './auth/PasswordChangePage'
 import { PasswordGate } from './auth/PasswordGate'
 import { RequireStaff } from './auth/RequireStaff'
 import { RequireUser } from './auth/RequireUser'
+import { CatalogPage } from './catalog/CatalogPage'
 import { EditorPage } from './editor/EditorPage'
 import { PackagePlayerPage } from './packages/KaraokePlayer'
 import { PackagesPage } from './packages/PackagesPage'
@@ -13,14 +14,16 @@ import { ProductionPage } from './productions/ProductionPage'
 import { ProductionsPage } from './productions/ProductionsPage'
 import { UploadPage } from './productions/UploadPage'
 
-// Task 11 adds the route. Preloading the page packages its local Worker/WASM
-// assets now without mounting /register or starting a worker.
-void import('./auth/RegisterPage')
+const RegisterPage = lazy(() => import('./auth/RegisterPage').then((module) => ({ default: module.RegisterPage })))
 
 function Shell() {
   const { state, logout } = useAuth()
   const [logoutError, setLogoutError] = useState(false)
-  const email = state.status === 'authenticated' ? state.user.email : ''
+  const user = state.status === 'authenticated' ? state.user : null
+  const email = user?.email ?? ''
+  const participant = user?.role === 'participant'
+  const staff = user?.role === 'admin' || user?.role === 'editor'
+  const identity = participant ? email.split('@', 1)[0] : email
 
   const onLogout = async () => {
     setLogoutError(false)
@@ -39,17 +42,25 @@ function Shell() {
       <header className="topbar">
         <span className="brand">Karaoke</span>
         <nav aria-label="Основная навигация">
-          <NavLink to="/productions" end>
-            Постановки
+          <NavLink to="/catalog" end>
+            Каталог
           </NavLink>
-          <NavLink to="/productions/new">Новая постановка</NavLink>
-          <NavLink to="/packages" end>
-            Пакеты
-          </NavLink>
+          {staff && (
+            <>
+              <NavLink to="/productions" end>
+                Постановки
+              </NavLink>
+              <NavLink to="/productions/new">Новая постановка</NavLink>
+              <NavLink to="/packages" end>
+                Пакеты
+              </NavLink>
+            </>
+          )}
+          {user?.role === 'admin' && <NavLink to="/admin/participants">Участники</NavLink>}
         </nav>
         <div className="account">
-          <span className="user-email" title={email}>
-            {email}
+          <span className="user-email" title={identity}>
+            {identity}
           </span>
           <button type="button" onClick={() => void onLogout()}>
             Выйти
@@ -68,6 +79,11 @@ function Shell() {
   )
 }
 
+function HomeRedirect() {
+  const { state } = useAuth()
+  return <Navigate to={state.status === 'authenticated' ? defaultRouteFor(state.user) : '/login'} replace />
+}
+
 /**
  * The app's route tree. A data router (createBrowserRouter in the app,
  * createMemoryRouter in tests) is required: the editor blocks navigation
@@ -83,12 +99,41 @@ export const routes: RouteObject[] = [
     children: [
       { path: '/login', element: <LoginPage /> },
       {
+        path: '/register',
+        element: (
+          <Suspense fallback={<p className="page muted" role="status">Загрузка…</p>}>
+            <RegisterPage />
+          </Suspense>
+        ),
+      },
+      {
         path: '/account/password',
         element: (
           <RequireUser>
             <PasswordChangePage />
           </RequireUser>
         ),
+      },
+      {
+        path: '/',
+        element: (
+          <PasswordGate>
+            <RequireUser>
+              <HomeRedirect />
+            </RequireUser>
+          </PasswordGate>
+        ),
+      },
+      {
+        path: '/catalog',
+        element: (
+          <PasswordGate>
+            <RequireUser>
+              <Shell />
+            </RequireUser>
+          </PasswordGate>
+        ),
+        children: [{ index: true, element: <CatalogPage /> }],
       },
       {
         element: (
@@ -107,7 +152,6 @@ export const routes: RouteObject[] = [
           { path: '/packages/:id', element: <PackagePlayerPage /> },
         ],
       },
-      { path: '/', element: <Navigate to="/productions" replace /> },
       { path: '*', element: <p className="page">Страница не найдена.</p> },
     ],
   },

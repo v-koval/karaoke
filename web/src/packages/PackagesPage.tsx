@@ -5,8 +5,11 @@ import { listPackages, type Package } from '../api/packages'
 import { accompanimentLabels } from '../accompaniment'
 import { listProductions, type Production } from '../api/productions'
 import { useOptionalAuth } from '../auth/AuthProvider'
+import { formatDuration } from '../format'
 import { formatDateTime } from '../productions/labels'
 import './player.css'
+
+export { formatDuration } from '../format'
 
 interface Row {
   pkg: Package
@@ -14,14 +17,6 @@ interface Row {
 }
 
 type Load = { status: 'loading' } | { status: 'error' } | { status: 'ready'; rows: Row[] }
-
-export function formatDuration(ms: number): string {
-  const total = Math.round(ms / 1000)
-  const h = Math.floor(total / 3600)
-  const m = Math.floor((total % 3600) / 60)
-  const s = String(total % 60).padStart(2, '0')
-  return h > 0 ? `${h}:${String(m).padStart(2, '0')}:${s}` : `${m}:${s}`
-}
 
 async function loadRows(signal: AbortSignal): Promise<Row[]> {
   // Every production is queried whatever its current status: packages are
