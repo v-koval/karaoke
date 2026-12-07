@@ -136,9 +136,16 @@ func (r *Repository) ListParticipants(ctx context.Context) ([]ParticipantAccount
 	return accounts, nil
 }
 
-// beginParticipantMutation locks one participant for an account/session
+// beginParticipantMutation locks one participant for an admin account/session
 // mutation. Missing accounts and non-participant roles are indistinguishable.
 func (r *Repository) beginParticipantMutation(ctx context.Context, id string, requireActive bool) (pgx.Tx, auth.UserRecord, error) {
+	return r.beginAccountMutation(ctx, id, requireActive, true)
+}
+
+// beginAccountMutation locks one account for a mutation while retaining the
+// caller's role restriction. Password rotation uses participantOnly=false;
+// participant administration keeps participantOnly=true.
+func (r *Repository) beginAccountMutation(ctx context.Context, id string, requireActive, participantOnly bool) (pgx.Tx, auth.UserRecord, error) {
 	if !validChallengeID(id) {
 		return nil, auth.UserRecord{}, ErrNotFound
 	}
@@ -150,8 +157,8 @@ func (r *Repository) beginParticipantMutation(ctx context.Context, id string, re
 	err = tx.QueryRow(ctx, `
 		SELECT id::text, email, role::text, must_change_password, password_hash, active
 		FROM users
-		WHERE id = $1::uuid AND role = 'participant' AND (NOT $2 OR active)
-		FOR UPDATE`, id, requireActive).
+		WHERE id = $1::uuid AND (NOT $2 OR active) AND (NOT $3 OR role = 'participant')
+		FOR UPDATE`, id, requireActive, participantOnly).
 		Scan(&user.ID, &user.Email, &user.Role, &user.MustChangePassword, &user.PasswordHash, &user.Active)
 	if err != nil {
 		_ = tx.Rollback(ctx)
@@ -196,7 +203,7 @@ func (r *Repository) ResetParticipantAndRevoke(ctx context.Context, id, password
 }
 
 func (r *Repository) RotatePasswordAndSession(ctx context.Context, id, passwordHash, expectedPasswordHash string, expectedMustChangePassword bool, tokenHash, csrfHash []byte, expiresAt time.Time) (auth.User, error) {
-	tx, stored, err := r.beginParticipantMutation(ctx, id, true)
+	tx, stored, err := r.beginAccountMutation(ctx, id, true, false)
 	if err != nil {
 		return auth.User{}, err
 	}
@@ -226,14 +233,14 @@ func (r *Repository) RotatePasswordAndSession(ctx context.Context, id, passwordH
 	return stored.User, nil
 }
 
-func (r *Repository) activeParticipantByID(ctx context.Context, id string) (auth.UserRecord, error) {
+func (r *Repository) activeAccountByID(ctx context.Context, id string) (auth.UserRecord, error) {
 	if !validChallengeID(id) {
 		return auth.UserRecord{}, ErrNotFound
 	}
 	var user auth.UserRecord
 	err := r.pool.QueryRow(ctx, `
 		SELECT id::text, email, role::text, must_change_password, password_hash, active
-		FROM users WHERE id = $1::uuid AND role = 'participant'`, id).
+		FROM users WHERE id = $1::uuid`, id).
 		Scan(&user.ID, &user.Email, &user.Role, &user.MustChangePassword, &user.PasswordHash, &user.Active)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return auth.UserRecord{}, ErrNotFound

@@ -79,6 +79,46 @@ describe('apiFetch', () => {
     await expect(apiFetch('/v1/x')).rejects.toMatchObject({ status: 0, code: 'network_error' })
   })
 
+  it.each([
+    ['30', 30],
+    ['0', 0],
+    ['030', 30],
+  ])('parses nonnegative integer Retry-After metadata (%s)', async (header, seconds) => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ code: 'rate_limited', message: 'm', fields: { email: 'x' } }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': header },
+        }),
+      ),
+    )
+    const err = await apiFetch('/v1/x', { method: 'POST' }).catch((e: unknown) => e)
+    expect(err).toMatchObject({
+      status: 429,
+      code: 'rate_limited',
+      fields: { email: 'x' },
+      retryAfterSeconds: seconds,
+    })
+  })
+
+  it.each([undefined, '', '-1', '+30', '1.5', '1e2', 'Wed, 21 Oct 2015 07:28:00 GMT', '9007199254740992'])(
+    'leaves retry metadata undefined for invalid Retry-After value %s',
+    async (header) => {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' }
+      if (header !== undefined) headers['Retry-After'] = header
+      vi.stubGlobal(
+        'fetch',
+        vi.fn().mockResolvedValue(
+          new Response(JSON.stringify({ code: 'rate_limited', message: 'm' }), { status: 429, headers }),
+        ),
+      )
+      const err = await apiFetch('/v1/x').catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(ApiError)
+      expect((err as ApiError).retryAfterSeconds).toBeUndefined()
+    },
+  )
+
   it('rethrows aborts unchanged', async () => {
     const abort = new DOMException('aborted', 'AbortError')
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(abort))

@@ -9,6 +9,8 @@ export class ApiError extends Error {
     public fields?: unknown,
     /** The whole problem body, e.g. current_version on a 409 conflict. */
     public details: Record<string, unknown> = {},
+    /** Delay in seconds from a syntactically valid Retry-After header. */
+    public retryAfterSeconds?: number,
   ) {
     super(message)
     this.name = 'ApiError'
@@ -39,6 +41,13 @@ export type ApiInit = RequestInit & {
 }
 
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS'])
+
+function retryAfterSeconds(response: Response): number | undefined {
+  const value = response.headers.get('Retry-After')
+  if (value === null || !/^[0-9]+$/.test(value)) return undefined
+  const seconds = Number(value)
+  return Number.isSafeInteger(seconds) ? seconds : undefined
+}
 
 export function isAbort(err: unknown): boolean {
   return err instanceof DOMException && err.name === 'AbortError'
@@ -77,6 +86,7 @@ export async function apiFetch<T>(path: string, init: ApiInit = {}): Promise<T> 
       typeof problem.message === 'string' ? problem.message : response.statusText || `HTTP ${response.status}`,
       problem.fields,
       problem,
+      retryAfterSeconds(response),
     )
   }
   return data as T

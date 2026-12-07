@@ -144,6 +144,44 @@ func TestPasswordChangeValidationAndRateLimit(t *testing.T) {
 	}
 }
 
+func TestPasswordChangeAllowsForcedStaff(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		role  string
+		login func(*identityHarness, *testing.T, string, string) registered
+	}{
+		{name: "editor", role: auth.RoleEditor, login: (*identityHarness).loginStaff},
+		{name: "admin", role: auth.RoleAdmin, login: (*identityHarness).loginAdmin},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newIdentityHarness(t)
+			email := "forced-" + tt.name + "@example.com"
+			actor := tt.login(h, t, email, "initial-password-12")
+			if _, err := testPool(t).Exec(context.Background(), `UPDATE users SET must_change_password = true WHERE id = $1::uuid`, actor.User.ID); err != nil {
+				t.Fatal(err)
+			}
+
+			rec := h.doAs(actor, "POST", "/v1/auth/password/change", map[string]string{
+				"current_password": "initial-password-12", "new_password": "new-final-pass-12",
+			})
+			if rec.Code != http.StatusOK {
+				t.Fatalf("staff password change: %d %s", rec.Code, rec.Body)
+			}
+			var changed auth.User
+			decodeResponse(t, rec, &changed)
+			if changed.Role != tt.role || changed.MustChangePassword {
+				t.Fatalf("changed staff user: %+v", changed)
+			}
+			if old := h.doAs(actor, "GET", "/v1/auth/me", nil); old.Code != http.StatusUnauthorized {
+				t.Fatalf("old staff session was not revoked: %d %s", old.Code, old.Body)
+			}
+			if current := h.doWithCookies("GET", "/v1/auth/me", nil, rec.Result().Cookies()); current.Code != http.StatusOK {
+				t.Fatalf("new staff session: %d %s", current.Code, current.Body)
+			}
+		})
+	}
+}
+
 func TestPasswordChangeSuccessResetsRateLimit(t *testing.T) {
 	now := time.Now()
 	h := newIdentityHarnessWithOptions(t, Options{Now: func() time.Time { return now }, Limits: auth.RateLimits{
@@ -255,7 +293,7 @@ func TestPasswordChangeRotateSessionsRejectsSnapshotInvalidatedByAdminReset(t *t
 			pool := testPool(t)
 			repo := NewRepository(pool)
 			ctx := context.Background()
-			verified, err := repo.activeParticipantByID(ctx, participant.User.ID)
+			verified, err := repo.activeAccountByID(ctx, participant.User.ID)
 			if err != nil {
 				t.Fatal(err)
 			}

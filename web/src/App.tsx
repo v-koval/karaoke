@@ -2,13 +2,20 @@ import { useState } from 'react'
 import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, type RouteObject } from 'react-router-dom'
 import { AuthProvider, useAuth } from './auth/AuthProvider'
 import { LoginPage } from './auth/LoginPage'
+import { PasswordChangePage } from './auth/PasswordChangePage'
+import { PasswordGate } from './auth/PasswordGate'
 import { RequireStaff } from './auth/RequireStaff'
+import { RequireUser } from './auth/RequireUser'
 import { EditorPage } from './editor/EditorPage'
 import { PackagePlayerPage } from './packages/KaraokePlayer'
 import { PackagesPage } from './packages/PackagesPage'
 import { ProductionPage } from './productions/ProductionPage'
 import { ProductionsPage } from './productions/ProductionsPage'
 import { UploadPage } from './productions/UploadPage'
+
+// Task 11 adds the route. Preloading the page packages its local Worker/WASM
+// assets now without mounting /register or starting a worker.
+void import('./auth/RegisterPage')
 
 function Shell() {
   const { state, logout } = useAuth()
@@ -76,10 +83,20 @@ export const routes: RouteObject[] = [
     children: [
       { path: '/login', element: <LoginPage /> },
       {
+        path: '/account/password',
         element: (
-          <RequireStaff>
-            <Shell />
-          </RequireStaff>
+          <RequireUser>
+            <PasswordChangePage />
+          </RequireUser>
+        ),
+      },
+      {
+        element: (
+          <PasswordGate>
+            <RequireStaff>
+              <Shell />
+            </RequireStaff>
+          </PasswordGate>
         ),
         children: [
           { path: '/productions', element: <ProductionsPage /> },

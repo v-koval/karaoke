@@ -202,7 +202,7 @@ func (s *Service) ChangePassword(ctx context.Context, actor auth.User, client st
 	if !s.passwordLimiter.Reserve(key) {
 		return RegistrationResult{}, auth.ErrRateLimited
 	}
-	stored, err := s.repo.activeParticipantByID(ctx, actor.ID)
+	stored, err := s.repo.activeAccountByID(ctx, actor.ID)
 	if errors.Is(err, ErrNotFound) {
 		return RegistrationResult{}, auth.ErrInvalidCredentials
 	}
