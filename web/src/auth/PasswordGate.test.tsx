@@ -377,6 +377,184 @@ describe('AuthProvider initial probe ordering', () => {
   })
 })
 
+describe('AuthProvider rotation barrier', () => {
+  function deferredResponse() {
+    let resolve!: (response: Response) => void
+    const promise = new Promise<Response>((resolver) => {
+      resolve = resolver
+    })
+    return { promise, resolve }
+  }
+
+  function TransitionProbe() {
+    const { state, login, register, logout } = useAuth()
+    return (
+      <>
+        <p>{state.status === 'authenticated' ? `user:${state.user.email}` : state.status}</p>
+        <button type="button" onClick={() => void logout()}>
+          Logout probe
+        </button>
+        <button type="button" onClick={() => void login('fresh@example.com', 'fresh-password-12')}>
+          Login probe
+        </button>
+        <button
+          type="button"
+          onClick={() =>
+            void register({
+              email: 'fresh@example.com',
+              password: 'fresh-password-12',
+              challenge_id: 'challenge-1',
+              challenge: '00'.repeat(16),
+              nonce: '1',
+            })
+          }
+        >
+          Register probe
+        </button>
+      </>
+    )
+  }
+
+  function renderTransitionProbe() {
+    const router = createMemoryRouter(
+      [
+        {
+          path: '/account/password',
+          element: (
+            <AuthProvider>
+              <PasswordChangePage />
+              <TransitionProbe />
+            </AuthProvider>
+          ),
+        },
+        { path: '/productions', element: <p>Unexpected staff destination</p> },
+      ],
+      { initialEntries: ['/account/password'] },
+    )
+    render(<RouterProvider router={router} />)
+  }
+
+  it('releases a pending fresh login only after late rotation cleanup finishes', async () => {
+    const change = deferredResponse()
+    const login = deferredResponse()
+    const events: string[] = []
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 200, body: temporaryAdmin },
+      'POST /v1/auth/password/change': async () => {
+        events.push('change:start')
+        const response = await change.promise
+        events.push('change:end')
+        return response
+      },
+      'POST /v1/auth/logout': async () => {
+        events.push('logout:start')
+        await Promise.resolve()
+        events.push('logout:end')
+        return new Response(null, { status: 204 })
+      },
+      'POST /v1/auth/login': async () => {
+        events.push('login:start')
+        const response = await login.promise
+        events.push('login:end')
+        return response
+      },
+    })
+    renderTransitionProbe()
+    const user = await fillPasswordForm()
+    await user.click(screen.getByRole('button', { name: 'Сменить пароль' }))
+    await user.click(screen.getByRole('button', { name: 'Logout probe' }))
+    await user.click(screen.getByRole('button', { name: 'Login probe' }))
+    expect(events).toEqual(['change:start', 'logout:start', 'logout:end'])
+
+    await act(async () => {
+      change.resolve(json(200, activeAdmin))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(events).toContain('login:start'))
+
+    expect(events).toEqual([
+      'change:start',
+      'logout:start',
+      'logout:end',
+      'change:end',
+      'logout:start',
+      'logout:end',
+      'login:start',
+    ])
+    expect(callsTo(fetchMock, 'POST', '/v1/auth/logout')).toHaveLength(2)
+    await act(async () => {
+      login.resolve(json(200, { ...activeAdmin, email: 'fresh@example.com' }))
+      await Promise.resolve()
+    })
+    expect(await screen.findByText('user:fresh@example.com')).toBeInTheDocument()
+  })
+
+  it.each(['login', 'register'] as const)('%s waits when compensating cleanup is already in flight', async (action) => {
+    const change = deferredResponse()
+    const cleanup = deferredResponse()
+    const freshAuth = deferredResponse()
+    const events: string[] = []
+    let logoutCalls = 0
+    const authPath = action === 'login' ? '/v1/auth/login' : '/v1/auth/register'
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 200, body: temporaryAdmin },
+      'POST /v1/auth/password/change': async () => {
+        events.push('change:start')
+        const response = await change.promise
+        events.push('change:end')
+        return response
+      },
+      'POST /v1/auth/logout': async () => {
+        logoutCalls += 1
+        events.push('logout:start')
+        if (logoutCalls > 1) await cleanup.promise
+        events.push('logout:end')
+        return new Response(null, { status: 204 })
+      },
+      [`POST ${authPath}`]: async () => {
+        events.push(`${action}:start`)
+        const response = await freshAuth.promise
+        events.push(`${action}:end`)
+        return response
+      },
+    })
+    renderTransitionProbe()
+    const user = await fillPasswordForm()
+    await user.click(screen.getByRole('button', { name: 'Сменить пароль' }))
+    await user.click(screen.getByRole('button', { name: 'Logout probe' }))
+    await act(async () => {
+      change.resolve(json(200, activeAdmin))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(events).toEqual(['change:start', 'logout:start', 'logout:end', 'change:end', 'logout:start']))
+
+    await user.click(screen.getByRole('button', { name: action === 'login' ? 'Login probe' : 'Register probe' }))
+    expect(events).not.toContain(`${action}:start`)
+
+    await act(async () => {
+      cleanup.resolve(new Response(null, { status: 204 }))
+      await Promise.resolve()
+    })
+    await waitFor(() => expect(events).toContain(`${action}:start`))
+    expect(events.indexOf('logout:end', 4)).toBeLessThan(events.indexOf(`${action}:start`))
+    expect(callsTo(fetchMock, 'POST', '/v1/auth/logout')).toHaveLength(2)
+
+    await act(async () => {
+      freshAuth.resolve(
+        json(200, {
+          id: 'fresh-user',
+          email: 'fresh@example.com',
+          role: action === 'login' ? 'admin' : 'participant',
+          must_change_password: false,
+        }),
+      )
+      await Promise.resolve()
+    })
+    expect(await screen.findByText('user:fresh@example.com')).toBeInTheDocument()
+    expect(events.at(-1)).toBe(`${action}:end`)
+  })
+})
+
 describe('RequireAdmin', () => {
   function renderAdmin(role: string) {
     stubFetch({

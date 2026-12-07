@@ -36,6 +36,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [attempt, setAttempt] = useState(0)
   const probeGeneration = useRef(0)
   const logoutGeneration = useRef(0)
+  const rotationBarrier = useRef<Promise<void> | null>(null)
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -60,7 +61,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setState({ status: 'authenticated', user })
   }, [])
 
+  const waitForRotations = useCallback(async () => {
+    for (;;) {
+      const pending = rotationBarrier.current
+      if (!pending) return
+      await pending
+      if (rotationBarrier.current === pending) {
+        rotationBarrier.current = null
+        return
+      }
+      // A newer rotation was registered while this one settled.
+    }
+  }, [])
+
   const login = useCallback(async (email: string, password: string) => {
+    await waitForRotations()
     // Login is CSRF-exempt on the server and the old CSRF cookie may be stale.
     const user = await apiFetch<User>('/v1/auth/login', {
       method: 'POST',
@@ -69,13 +84,14 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
     acceptUser(user)
     return user
-  }, [acceptUser])
+  }, [acceptUser, waitForRotations])
 
   const register = useCallback(async (input: RegisterParticipantInput) => {
+    await waitForRotations()
     const user = await registerParticipant(input)
     acceptUser(user)
     return user
-  }, [acceptUser])
+  }, [acceptUser, waitForRotations])
 
   const revokeSession = useCallback(async () => {
     try {
@@ -88,17 +104,30 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const changePassword = useCallback(async (currentPassword: string, newPassword: string) => {
     const generation = logoutGeneration.current
-    const user = await requestPasswordChange(currentPassword, newPassword)
-    if (generation !== logoutGeneration.current) {
-      // The late response issued a new cookie after the explicit logout. Revoke
-      // that session too; merely ignoring the user would leave it authenticated.
-      await revokeSession()
-      probeGeneration.current += 1
-      setState({ status: 'anonymous' })
-      throw new DOMException('Password change finished after logout', 'AbortError')
+    const previous = rotationBarrier.current
+    let release!: () => void
+    const settled = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    // Register the whole rotation plus cleanup before issuing any request.
+    rotationBarrier.current = previous ? previous.then(() => settled) : settled
+    try {
+      const user = await requestPasswordChange(currentPassword, newPassword)
+      if (generation !== logoutGeneration.current) {
+        // The late response issued a new cookie after the explicit logout. Revoke
+        // that session too; merely ignoring the user would leave it authenticated.
+        await revokeSession()
+        probeGeneration.current += 1
+        setState({ status: 'anonymous' })
+        throw new DOMException('Password change finished after logout', 'AbortError')
+      }
+      acceptUser(user)
+      return user
+    } finally {
+      // This promise never rejects, so barrier waiters cannot cause an
+      // unhandled rejection while changePassword keeps its original outcome.
+      release()
     }
-    acceptUser(user)
-    return user
   }, [acceptUser, revokeSession])
 
   const logout = useCallback(async () => {
