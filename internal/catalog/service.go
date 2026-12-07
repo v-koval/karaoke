@@ -4,14 +4,16 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"karaoke/internal/auth"
 	"karaoke/internal/packages"
 )
 
 const (
-	defaultListLimit = 24
-	maximumListLimit = 100
+	defaultListLimit      = 24
+	maximumListLimit      = 100
+	defaultPlayerMediaTTL = 25 * time.Minute
 )
 
 // Lister is the persistence boundary used by Service.
@@ -19,9 +21,44 @@ type Lister interface {
 	List(ctx context.Context, actorID string, filter ListFilter) (ListResult, error)
 }
 
-type Service struct{ repo Lister }
+// PlayerRepository resolves one latest package atomically with its safe
+// production metadata. It is separate from Lister for list-only test consumers.
+type PlayerRepository interface {
+	Player(ctx context.Context, productionID string) (PlayerSnapshot, error)
+}
 
-func NewService(repo Lister) *Service { return &Service{repo: repo} }
+// PlayerSigner is the narrow package capability used by the player. The
+// catalog constructs the Package itself from the server-selected snapshot.
+type PlayerSigner interface {
+	ParticipantMedia(context.Context, auth.User, packages.Package, time.Duration) (packages.ParticipantMedia, error)
+}
+
+// Options configures participant playback without changing list-only callers.
+type Options struct {
+	PlayerSigner   PlayerSigner
+	PlayerMediaTTL time.Duration
+}
+
+type Service struct {
+	repo       Lister
+	playerRepo PlayerRepository
+	signer     PlayerSigner
+	mediaTTL   time.Duration
+}
+
+func NewService(repo Lister, options ...Options) *Service {
+	s := &Service{repo: repo, mediaTTL: defaultPlayerMediaTTL}
+	if playerRepo, ok := repo.(PlayerRepository); ok {
+		s.playerRepo = playerRepo
+	}
+	if len(options) != 0 {
+		s.signer = options[0].PlayerSigner
+		if options[0].PlayerMediaTTL > 0 {
+			s.mediaTTL = options[0].PlayerMediaTTL
+		}
+	}
+	return s
+}
 
 // List validates and normalizes filters before passing them to persistence.
 // Authentication and role checks are enforced by auth.RequireUser at the route.
@@ -43,6 +80,37 @@ func (s *Service) List(ctx context.Context, actor auth.User, filter ListFilter) 
 		result.Items = []Item{}
 	}
 	return result, nil
+}
+
+// Player resolves one latest snapshot, then signs exactly that snapshot. A
+// publication during signing cannot mix package IDs, metadata or media URLs;
+// the next call resolves the newer package.
+func (s *Service) Player(ctx context.Context, actor auth.User, productionID string, mediaTTL time.Duration) (PlayerDescriptor, error) {
+	if s.playerRepo == nil || s.signer == nil {
+		return PlayerDescriptor{}, fmt.Errorf("catalog: player is not configured")
+	}
+	if mediaTTL == 0 {
+		mediaTTL = s.mediaTTL
+	}
+	if mediaTTL <= 0 {
+		return PlayerDescriptor{}, fmt.Errorf("catalog: player media TTL must be positive")
+	}
+	snapshot, err := s.playerRepo.Player(ctx, productionID)
+	if err != nil {
+		return PlayerDescriptor{}, err
+	}
+	media, err := s.signer.ParticipantMedia(ctx, actor, packages.Package{
+		ID: snapshot.PackageID, ProductionID: snapshot.ProductionID,
+	}, mediaTTL)
+	if err != nil {
+		return PlayerDescriptor{}, err
+	}
+	return PlayerDescriptor{
+		ProductionID: snapshot.ProductionID, PackageID: snapshot.PackageID,
+		Title: snapshot.Title, Artist: snapshot.Artist, Language: snapshot.Language,
+		DurationMS: snapshot.DurationMS, AccompanimentMode: snapshot.AccompanimentMode,
+		Video: media.Video, Words: media.Words,
+	}, nil
 }
 
 func normalizeListFilter(filter ListFilter) (ListFilter, error) {

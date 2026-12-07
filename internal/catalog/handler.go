@@ -16,6 +16,11 @@ func NewHandler(api API) *Handler { return &Handler{api: api} }
 
 func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("GET /v1/catalog", noStore(auth.RequireUser(http.HandlerFunc(h.list))))
+	if player, ok := h.api.(PlayerAPI); ok {
+		mux.Handle("GET /v1/catalog/{productionID}/player", noStore(auth.RequireUser(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			h.player(w, r, player)
+		}))))
+	}
 }
 
 func noStore(next http.Handler) http.Handler {
@@ -48,6 +53,20 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request) {
 	writeCatalogJSON(w, http.StatusOK, result)
 }
 
+func (h *Handler) player(w http.ResponseWriter, r *http.Request, api PlayerAPI) {
+	if r.URL.RawQuery != "" {
+		writeCatalogJSON(w, http.StatusBadRequest, map[string]string{"code": "invalid_request", "message": "Invalid player request"})
+		return
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	descriptor, err := api.Player(r.Context(), actor, r.PathValue("productionID"), 0)
+	if err != nil {
+		writeCatalogError(w, r, err)
+		return
+	}
+	writeCatalogJSON(w, http.StatusOK, descriptor)
+}
+
 func writeCatalogJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -58,6 +77,8 @@ func writeCatalogError(w http.ResponseWriter, r *http.Request, err error) {
 	code, message := "internal_error", "Internal error"
 	status := http.StatusInternalServerError
 	switch {
+	case errors.Is(err, ErrNotFound):
+		code, message, status = "not_found", "Production not found", http.StatusNotFound
 	case errors.Is(err, ErrInvalidCursor):
 		code, message, status = "invalid_cursor", "Invalid cursor", http.StatusBadRequest
 	case errors.Is(err, ErrInvalidFilter):

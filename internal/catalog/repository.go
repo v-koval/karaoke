@@ -3,6 +3,7 @@ package catalog
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -282,6 +283,31 @@ func (r *Repository) ListByProductions(ctx context.Context, actorID string, ids 
 		result[item.ProductionID] = item
 	}
 	return result, rows.Err()
+}
+
+// Player returns one latest package and its production metadata from a single
+// SQL statement snapshot. Missing, malformed and package-less IDs are all 404.
+func (r *Repository) Player(ctx context.Context, productionID string) (PlayerSnapshot, error) {
+	if !canonicalUUID(productionID) {
+		return PlayerSnapshot{}, ErrNotFound
+	}
+	var snapshot PlayerSnapshot
+	err := r.pool.QueryRow(ctx, `SELECT p.id::text, latest.id::text, p.title, p.artist, p.language,
+		latest.duration_ms, latest.accompaniment_mode
+	FROM productions p
+	JOIN LATERAL (
+		SELECT pk.id, pk.duration_ms, pk.accompaniment_mode
+		FROM packages pk
+		WHERE pk.production_id = p.id
+		ORDER BY pk.created_at DESC, pk.id DESC
+		LIMIT 1
+	) latest ON true
+	WHERE p.id = $1::uuid`, productionID).Scan(&snapshot.ProductionID, &snapshot.PackageID,
+		&snapshot.Title, &snapshot.Artist, &snapshot.Language, &snapshot.DurationMS, &snapshot.AccompanimentMode)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return PlayerSnapshot{}, ErrNotFound
+	}
+	return snapshot, err
 }
 
 // SweepTraversals deletes one bounded batch and never touches library rows.

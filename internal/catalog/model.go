@@ -43,8 +43,7 @@ type ListResult struct {
 }
 
 // PlayerDescriptor is the shared safe DTO used by the participant player
-// route. Task 9 resolves and signs Video and Words; Task 7 does not register
-// that route or perform signing.
+// route. Video and Words always belong to PackageID.
 type PlayerDescriptor struct {
 	ProductionID      string             `json:"production_id"`
 	PackageID         string             `json:"package_id"`
@@ -57,18 +56,37 @@ type PlayerDescriptor struct {
 	Words             packages.SignedURL `json:"words"`
 }
 
+// PlayerSnapshot is one server-selected latest package and its safe production
+// metadata. It carries no revision, manifest or storage implementation details.
+type PlayerSnapshot struct {
+	ProductionID      string
+	PackageID         string
+	Title             string
+	Artist            string
+	Language          string
+	DurationMS        int64
+	AccompanimentMode string
+}
+
 // ProductionLister resolves safe current projections for a set of stable
 // production IDs. The library package uses it without duplicating latest SQL.
 type ProductionLister interface {
 	ListByProductions(ctx context.Context, actorID string, ids []string) (map[string]Item, error)
 }
 
-// API is the read-only catalog surface consumed by HTTP routing.
+// API is the read-only catalog list surface consumed by HTTP routing.
 type API interface {
 	List(ctx context.Context, actor auth.User, filter ListFilter) (ListResult, error)
+}
+
+// PlayerAPI is implemented by catalog services configured with a participant
+// media signer. Keeping it separate preserves list-only API consumers.
+type PlayerAPI interface {
+	Player(ctx context.Context, actor auth.User, productionID string, mediaTTL time.Duration) (PlayerDescriptor, error)
 }
 
 var (
 	ErrInvalidFilter = errors.New("catalog: invalid filter")
 	ErrInvalidCursor = errors.New("catalog: invalid cursor")
+	ErrNotFound      = errors.New("catalog: production not found")
 )

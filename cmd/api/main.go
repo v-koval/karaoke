@@ -127,7 +127,10 @@ func run() error {
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	catalogRepo := catalog.NewRepository(pool)
-	catalogSvc := catalog.NewService(catalogRepo)
+	packageSvc := packages.NewService(packages.NewRepository(pool), store, packages.Options{
+		MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion})
+	participantMediaTTL := time.Duration(cfg.MaxDurationMS)*time.Millisecond + 5*time.Minute
+	catalogSvc := catalog.NewService(catalogRepo, catalog.Options{PlayerSigner: packageSvc, PlayerMediaTTL: participantMediaTTL})
 	librarySvc := library.NewService(library.NewRepository(pool, catalogRepo), library.Options{})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
@@ -135,11 +138,10 @@ func run() error {
 		Jobs:        jobSvc,
 		WorkerToken: cfg.WorkerToken,
 		Revisions:   revisions.NewService(revisions.NewRepository(pool), revisions.Options{Validator: validator}),
-		Packages: packages.NewService(packages.NewRepository(pool), store, packages.Options{
-			MaxSoundFontBytes: cfg.MaxSoundFontBytes, RendererVersion: cfg.RendererVersion}),
-		Catalog: catalogSvc,
-		Library: librarySvc,
-		WebDist: webDist,
+		Packages:    packageSvc,
+		Catalog:     catalogSvc,
+		Library:     librarySvc,
+		WebDist:     webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 
 	// The lease reaper requeues expired leases every 30s (claims also reap);
