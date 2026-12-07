@@ -167,13 +167,79 @@ func TestRouterMountsRevisionRoutes(t *testing.T) {
 
 type noPackages struct{ packages.API }
 
+type participantProductionAPI struct {
+	productions.API
+	calls int
+}
+
+func (s *participantProductionAPI) RequestUpload(context.Context, auth.User, string, productions.UploadRequest) (productions.UploadTicket, error) {
+	s.calls++
+	return productions.UploadTicket{}, nil
+}
+func (s *participantProductionAPI) CompleteUpload(context.Context, auth.User, string, string) (productions.CompleteResult, error) {
+	s.calls++
+	return productions.CompleteResult{}, nil
+}
+func (s *participantProductionAPI) DeleteSource(context.Context, auth.User, string) (productions.DeleteResult, error) {
+	s.calls++
+	return productions.DeleteResult{}, nil
+}
+func (s *participantProductionAPI) SourceURL(context.Context, auth.User, string) (productions.SignedURL, error) {
+	s.calls++
+	return productions.SignedURL{}, nil
+}
+
+type participantRevisionAPI struct {
+	revisions.API
+	calls int
+}
+
+func (s *participantRevisionAPI) Authorize(context.Context, auth.User, string) error {
+	s.calls++
+	return nil
+}
+func (s *participantRevisionAPI) List(context.Context, auth.User, string) ([]revisions.Revision, error) {
+	s.calls++
+	return nil, nil
+}
+func (s *participantRevisionAPI) Get(context.Context, auth.User, string) (revisions.Revision, error) {
+	s.calls++
+	return revisions.Revision{}, nil
+}
+func (s *participantRevisionAPI) CreateChild(context.Context, auth.User, string, revisions.ChildInput) (revisions.Revision, error) {
+	s.calls++
+	return revisions.Revision{}, nil
+}
+func (s *participantRevisionAPI) Diff(context.Context, auth.User, string, string) (revisions.Diff, error) {
+	s.calls++
+	return revisions.Diff{}, nil
+}
+
+type participantPackageAPI struct {
+	packages.API
+	calls int
+}
+
+func (s *participantPackageAPI) AuthorizeRevision(context.Context, auth.User, string) error {
+	s.calls++
+	return nil
+}
+func (s *participantPackageAPI) RequestPreview(context.Context, auth.User, string, packages.PreviewRequest) (packages.PreviewResult, error) {
+	s.calls++
+	return packages.PreviewResult{}, nil
+}
+func (s *participantPackageAPI) RequestRender(context.Context, auth.User, string, packages.RenderRequest) (packages.RenderResult, error) {
+	s.calls++
+	return packages.RenderResult{}, nil
+}
+
 type participantAuthStore struct {
 	emptyStore
 	user auth.User
 }
 
 func (s participantAuthStore) SessionByTokenHash(context.Context, []byte) (auth.SessionRecord, error) {
-	return auth.SessionRecord{User: s.user, Active: true, ExpiresAt: time.Now().Add(time.Hour)}, nil
+	return auth.SessionRecord{User: s.user, Active: true, CSRFHash: auth.HashToken("participant-csrf"), ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
 type routerCatalog struct{}
@@ -259,6 +325,56 @@ func TestRouterMountsCatalogForParticipantAndDeniesStaffRoutes(t *testing.T) {
 		if rec := request(path, true); rec.Code != http.StatusForbidden {
 			t.Fatalf("participant staff route %s status=%d body=%s", path, rec.Code, rec.Body)
 		}
+	}
+}
+
+func TestRouterParticipantDeniedBeforeSourceRevisionAndRenderServices(t *testing.T) {
+	const (
+		id      = "11111111-2222-4333-8444-555555555555"
+		otherID = "22222222-3333-4333-8444-666666666666"
+	)
+	participant := auth.User{ID: id, Email: "participant@example.com", Role: auth.RoleParticipant}
+	productionAPI, revisionAPI, packageAPI := &participantProductionAPI{}, &participantRevisionAPI{}, &participantPackageAPI{}
+	r := NewRouter(Dependencies{
+		Auth:        auth.NewService(participantAuthStore{user: participant}, auth.Options{TTL: time.Hour}),
+		Productions: productionAPI, Revisions: revisionAPI, Packages: packageAPI,
+	})
+	routes := []struct {
+		name, method, target, body string
+	}{
+		{name: "source upload", method: http.MethodPost, target: "/v1/productions/" + id + "/source-upload",
+			body: `{"filename":"source.mp3","content_type":"audio/mpeg","size":1024}`},
+		{name: "source complete", method: http.MethodPost, target: "/v1/productions/" + id + "/source-complete",
+			body: `{"key":"sources/` + id + `/` + otherID + `/source.mp3"}`},
+		{name: "source delete", method: http.MethodDelete, target: "/v1/productions/" + id + "/source"},
+		{name: "source URL", method: http.MethodGet, target: "/v1/productions/" + id + "/source-url"},
+		{name: "revision list", method: http.MethodGet, target: "/v1/productions/" + id + "/revisions"},
+		{name: "revision get", method: http.MethodGet, target: "/v1/revisions/" + id},
+		{name: "revision children", method: http.MethodPost, target: "/v1/revisions/" + id + "/children",
+			body: `{"base_version":1,"score":{},"lyrics":{},"visualizer":{},"change_summary":"participant edit"}`},
+		{name: "revision diff", method: http.MethodGet, target: "/v1/revisions/" + id + "/diff?against=" + otherID},
+		{name: "preview", method: http.MethodPost, target: "/v1/revisions/" + id + "/previews",
+			body: `{"start_ms":0,"end_ms":1000,"soundfont_id":"` + id + `"}`},
+		{name: "render", method: http.MethodPost, target: "/v1/revisions/" + id + "/render",
+			body: `{"soundfont_id":"` + id + `","reviewed":true,"allow_empty_score":false}`},
+	}
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			before := productionAPI.calls + revisionAPI.calls + packageAPI.calls
+			req := httptest.NewRequest(route.method, route.target, strings.NewReader(route.body))
+			req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "participant-session"})
+			req.AddCookie(&http.Cookie{Name: auth.CSRFCookie, Value: "participant-csrf"})
+			req.Header.Set(auth.CSRFHeader, "participant-csrf")
+			rec := httptest.NewRecorder()
+			r.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), `"code":"forbidden"`) {
+				t.Fatalf("%s %s status=%d body=%s", route.method, route.target, rec.Code, rec.Body)
+			}
+			after := productionAPI.calls + revisionAPI.calls + packageAPI.calls
+			if after != before {
+				t.Fatalf("%s %s reached a service: calls %d -> %d", route.method, route.target, before, after)
+			}
+		})
 	}
 }
 
