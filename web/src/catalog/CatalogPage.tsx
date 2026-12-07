@@ -20,6 +20,7 @@ import './catalog.css'
 type CatalogStatus = 'loading' | 'ready' | 'error'
 type LanguageFilter = '' | CatalogItem['language']
 type ModeFilter = '' | CatalogItem['accompaniment_mode']
+type FavoriteOverride = { isFavorite: boolean; version: number }
 
 function languageFilter(value: string | null): LanguageFilter {
   return value === 'ru' || value === 'en' ? value : ''
@@ -31,6 +32,16 @@ function modeFilter(value: string | null): ModeFilter {
 
 function sortFilter(value: string | null): CatalogSort {
   return value === 'title' || value === 'artist' ? value : 'newest'
+}
+
+function appendRows<T extends CatalogItem>(current: T[], incoming: T[]): T[] {
+  const result = [...current]
+  for (const row of incoming) {
+    const index = result.findIndex((existing) => existing.production_id === row.production_id)
+    if (index >= 0) result[index] = row
+    else result.push(row)
+  }
+  return result
 }
 
 export function CatalogPage() {
@@ -57,12 +68,23 @@ export function CatalogPage() {
   const [historyLoading, setHistoryLoading] = useState(true)
   const [favoritesError, setFavoritesError] = useState(false)
   const [historyError, setHistoryError] = useState(false)
+  const [favoritesNextCursor, setFavoritesNextCursor] = useState<string | null>(null)
+  const [historyNextCursor, setHistoryNextCursor] = useState<string | null>(null)
+  const [favoritesAppendPending, setFavoritesAppendPending] = useState(false)
+  const [historyAppendPending, setHistoryAppendPending] = useState(false)
+  const [favoritesAppendError, setFavoritesAppendError] = useState(false)
+  const [historyAppendError, setHistoryAppendError] = useState(false)
+  const [historyActionError, setHistoryActionError] = useState<'delete' | 'clear' | null>(null)
   const [favoriteMutationError, setFavoriteMutationError] = useState(false)
   const [pendingFavorites, setPendingFavorites] = useState<Set<string>>(new Set())
   const pendingFavoriteRef = useRef<Set<string>>(new Set())
   const favoriteGenerations = useRef(new Map<string, number>())
+  const favoriteMutationVersion = useRef(0)
+  const favoriteOverrides = useRef(new Map<string, FavoriteOverride>())
   const favoritesRequest = useRef(0)
   const historyRequest = useRef(0)
+  const favoritesController = useRef<AbortController | null>(null)
+  const historyController = useRef<AbortController | null>(null)
 
   useEffect(() => setSearchInput(q), [q])
 
@@ -80,6 +102,44 @@ export function CatalogPage() {
     [expire],
   )
 
+  const applyFavoriteOverrides = useCallback(function <T extends CatalogItem>(rows: T[]): T[] {
+    return rows.map((row) => {
+      const override = favoriteOverrides.current.get(row.production_id)
+      return override ? { ...row, is_favorite: override.isFavorite } : row
+    })
+  }, [])
+
+  const mergeFavoriteSnapshot = useCallback(
+    (current: CatalogItem[], incoming: CatalogItem[]): CatalogItem[] => {
+      const result = applyFavoriteOverrides(incoming).filter(
+        (row) => favoriteOverrides.current.get(row.production_id)?.isFavorite !== false,
+      )
+      for (const committed of applyFavoriteOverrides(current)) {
+        if (
+          favoriteOverrides.current.get(committed.production_id)?.isFavorite &&
+          !result.some((row) => row.production_id === committed.production_id)
+        ) {
+          result.push(committed)
+        }
+      }
+      return result
+    },
+    [applyFavoriteOverrides],
+  )
+
+  const mergeFavoritePage = useCallback(
+    (current: CatalogItem[], incoming: CatalogItem[]): CatalogItem[] => {
+      const currentRows = applyFavoriteOverrides(current).filter(
+        (row) => favoriteOverrides.current.get(row.production_id)?.isFavorite !== false,
+      )
+      const incomingRows = applyFavoriteOverrides(incoming).filter(
+        (row) => favoriteOverrides.current.get(row.production_id)?.isFavorite !== false,
+      )
+      return appendRows(currentRows, incomingRows)
+    },
+    [applyFavoriteOverrides],
+  )
+
   useEffect(() => {
     const id = ++catalogRequest.current
     catalogController.current?.abort()
@@ -94,7 +154,7 @@ export function CatalogPage() {
     listCatalog({ q, language, accompaniment_mode: accompanimentMode, sort, limit: 24 }, ctrl.signal).then(
       (response) => {
         if (id !== catalogRequest.current || ctrl.signal.aborted) return
-        setItems(response.items)
+        setItems(applyFavoriteOverrides(response.items))
         setNextCursor(response.next_cursor)
         setCatalogStatus('ready')
       },
@@ -108,7 +168,15 @@ export function CatalogPage() {
       ctrl.abort()
       if (catalogController.current === ctrl) catalogController.current = null
     }
-  }, [q, language, accompanimentMode, sort, attempt, handleAuthFailure])
+  }, [q, language, accompanimentMode, sort, attempt, handleAuthFailure, applyFavoriteOverrides])
+
+  useEffect(
+    () => () => {
+      catalogRequest.current += 1
+      catalogController.current?.abort()
+    },
+    [],
+  )
 
   const loadMore = useCallback(async () => {
     if (!nextCursor || appendPending || catalogStatus !== 'ready') return
@@ -124,7 +192,7 @@ export function CatalogPage() {
         ctrl.signal,
       )
       if (id !== catalogRequest.current || ctrl.signal.aborted) return
-      setItems((current) => [...current, ...response.items])
+      setItems((current) => applyFavoriteOverrides(appendRows(current, response.items)))
       setNextCursor(response.next_cursor)
     } catch (err) {
       if (id !== catalogRequest.current || ctrl.signal.aborted || isAbort(err)) return
@@ -133,53 +201,92 @@ export function CatalogPage() {
     } finally {
       if (id === catalogRequest.current && !ctrl.signal.aborted) setAppendPending(false)
     }
-  }, [nextCursor, appendPending, catalogStatus, q, language, accompanimentMode, sort, handleAuthFailure])
+  }, [nextCursor, appendPending, catalogStatus, q, language, accompanimentMode, sort, handleAuthFailure, applyFavoriteOverrides])
+
+  const fetchFavorites = useCallback(
+    async (append: boolean, cursor?: string) => {
+      const id = ++favoritesRequest.current
+      favoritesController.current?.abort()
+      const ctrl = new AbortController()
+      favoritesController.current = ctrl
+      if (append) {
+        setFavoritesAppendPending(true)
+        setFavoritesAppendError(false)
+      } else {
+        setFavoritesLoading(true)
+        setFavoritesError(false)
+        setFavoritesAppendPending(false)
+        setFavoritesAppendError(false)
+      }
+      try {
+        const response = await listFavorites(append ? { cursor, limit: 24 } : {}, ctrl.signal)
+        if (id !== favoritesRequest.current || ctrl.signal.aborted) return
+        setFavorites((current) =>
+          append ? mergeFavoritePage(current, response.items) : mergeFavoriteSnapshot(current, response.items),
+        )
+        setFavoritesNextCursor(response.next_cursor)
+      } catch (err) {
+        if (id !== favoritesRequest.current || ctrl.signal.aborted || isAbort(err)) return
+        handleAuthFailure(err)
+        if (append) setFavoritesAppendError(true)
+        else setFavoritesError(true)
+      } finally {
+        if (id === favoritesRequest.current) {
+          if (append) setFavoritesAppendPending(false)
+          else setFavoritesLoading(false)
+        }
+      }
+    },
+    [handleAuthFailure, mergeFavoritePage, mergeFavoriteSnapshot],
+  )
+
+  const fetchHistory = useCallback(
+    async (append: boolean, cursor?: string) => {
+      const id = ++historyRequest.current
+      historyController.current?.abort()
+      const ctrl = new AbortController()
+      historyController.current = ctrl
+      if (append) {
+        setHistoryAppendPending(true)
+        setHistoryAppendError(false)
+      } else {
+        setHistoryLoading(true)
+        setHistoryError(false)
+        setHistoryAppendPending(false)
+        setHistoryAppendError(false)
+      }
+      try {
+        const response = await listHistory(append ? { cursor, limit: 24 } : {}, ctrl.signal)
+        if (id !== historyRequest.current || ctrl.signal.aborted) return
+        setHistory((current) =>
+          applyFavoriteOverrides(append ? appendRows(current, response.items) : response.items),
+        )
+        setHistoryNextCursor(response.next_cursor)
+      } catch (err) {
+        if (id !== historyRequest.current || ctrl.signal.aborted || isAbort(err)) return
+        handleAuthFailure(err)
+        if (append) setHistoryAppendError(true)
+        else setHistoryError(true)
+      } finally {
+        if (id === historyRequest.current) {
+          if (append) setHistoryAppendPending(false)
+          else setHistoryLoading(false)
+        }
+      }
+    },
+    [handleAuthFailure, applyFavoriteOverrides],
+  )
 
   useEffect(() => {
-    const ctrl = new AbortController()
-    const favoriteID = ++favoritesRequest.current
-    const historyID = ++historyRequest.current
-    setFavoritesLoading(true)
-    setHistoryLoading(true)
-    setFavoritesError(false)
-    setHistoryError(false)
-
-    void Promise.allSettled([listFavorites(ctrl.signal), listHistory(ctrl.signal)]).then(([favoriteResult, historyResult]) => {
-      if (favoriteID === favoritesRequest.current && !ctrl.signal.aborted) {
-        if (favoriteResult.status === 'fulfilled') setFavorites(favoriteResult.value.items)
-        else if (!isAbort(favoriteResult.reason)) {
-          handleAuthFailure(favoriteResult.reason)
-          setFavoritesError(true)
-        }
-        setFavoritesLoading(false)
-      }
-      if (historyID === historyRequest.current && !ctrl.signal.aborted) {
-        if (historyResult.status === 'fulfilled') setHistory(historyResult.value.items)
-        else if (!isAbort(historyResult.reason)) {
-          handleAuthFailure(historyResult.reason)
-          setHistoryError(true)
-        }
-        setHistoryLoading(false)
-      }
-    })
-    return () => ctrl.abort()
-  }, [handleAuthFailure])
-
-  const refreshFavorites = useCallback(async () => {
-    const id = ++favoritesRequest.current
-    setFavoritesLoading(true)
-    setFavoritesError(false)
-    try {
-      const response = await listFavorites()
-      if (id === favoritesRequest.current) setFavorites(response.items)
-    } catch (err) {
-      if (id !== favoritesRequest.current || isAbort(err)) return
-      handleAuthFailure(err)
-      setFavoritesError(true)
-    } finally {
-      if (id === favoritesRequest.current) setFavoritesLoading(false)
+    void fetchFavorites(false)
+    void fetchHistory(false)
+    return () => {
+      favoritesRequest.current += 1
+      historyRequest.current += 1
+      favoritesController.current?.abort()
+      historyController.current?.abort()
     }
-  }, [handleAuthFailure])
+  }, [fetchFavorites, fetchHistory])
 
   const toggleFavorite = useCallback(
     async (item: CatalogItem) => {
@@ -194,16 +301,17 @@ export function CatalogPage() {
       try {
         await (desired ? addFavorite(id) : removeFavorite(id))
         if (favoriteGenerations.current.get(id) !== generation) return
-        const update = <T extends CatalogItem>(rows: T[]) =>
-          rows.map((row) => (row.production_id === id ? { ...row, is_favorite: desired } : row))
-        setItems(update)
-        setHistory(update)
+        favoriteOverrides.current.set(id, { isFavorite: desired, version: ++favoriteMutationVersion.current })
+        setItems(applyFavoriteOverrides)
+        setHistory(applyFavoriteOverrides)
         setFavorites((current) => {
-          const updated = update(current).filter((row) => desired || row.production_id !== id)
+          const updated = applyFavoriteOverrides(current).filter(
+            (row) => favoriteOverrides.current.get(row.production_id)?.isFavorite !== false,
+          )
           if (desired && !updated.some((row) => row.production_id === id)) updated.push({ ...item, is_favorite: true })
           return updated
         })
-        await refreshFavorites()
+        await fetchFavorites(false)
       } catch (err) {
         if (favoriteGenerations.current.get(id) !== generation || isAbort(err)) return
         handleAuthFailure(err)
@@ -215,35 +323,45 @@ export function CatalogPage() {
         }
       }
     },
-    [handleAuthFailure, refreshFavorites],
+    [handleAuthFailure, fetchFavorites, applyFavoriteOverrides],
   )
+
+  const invalidateHistoryRequests = useCallback(() => {
+    historyRequest.current += 1
+    historyController.current?.abort()
+    setHistoryAppendPending(false)
+    setHistoryLoading(false)
+  }, [])
 
   const removeHistory = useCallback(
     async (productionID: string) => {
+      invalidateHistoryRequests()
+      setHistoryActionError(null)
       try {
         await deleteHistoryEntry(productionID)
         setHistory((current) => current.filter((item) => item.production_id !== productionID))
-        setHistoryError(false)
       } catch (err) {
         if (isAbort(err)) return
         handleAuthFailure(err)
-        setHistoryError(true)
+        setHistoryActionError('delete')
       }
     },
-    [handleAuthFailure],
+    [handleAuthFailure, invalidateHistoryRequests],
   )
 
   const removeAllHistory = useCallback(async () => {
+    invalidateHistoryRequests()
+    setHistoryActionError(null)
     try {
       await clearHistory()
       setHistory([])
-      setHistoryError(false)
+      setHistoryNextCursor(null)
     } catch (err) {
       if (isAbort(err)) return
       handleAuthFailure(err)
-      setHistoryError(true)
+      setHistoryActionError('clear')
     }
-  }, [handleAuthFailure])
+  }, [handleAuthFailure, invalidateHistoryRequests])
 
   const updateFilter = (name: 'language' | 'accompaniment_mode' | 'sort', value: string) => {
     setSearchParams((current) => {
@@ -318,10 +436,23 @@ export function CatalogPage() {
         historyLoading={historyLoading}
         favoritesError={favoritesError}
         historyError={historyError}
+        favoritesNextCursor={favoritesNextCursor}
+        historyNextCursor={historyNextCursor}
+        favoritesAppendPending={favoritesAppendPending}
+        historyAppendPending={historyAppendPending}
+        favoritesAppendError={favoritesAppendError}
+        historyAppendError={historyAppendError}
+        historyActionError={historyActionError}
         pendingFavorites={pendingFavorites}
         onToggleFavorite={(item) => void toggleFavorite(item)}
         onDeleteHistory={(productionID) => void removeHistory(productionID)}
         onClearHistory={() => void removeAllHistory()}
+        onLoadMoreFavorites={() => {
+          if (favoritesNextCursor && !favoritesAppendPending) void fetchFavorites(true, favoritesNextCursor)
+        }}
+        onLoadMoreHistory={() => {
+          if (historyNextCursor && !historyAppendPending) void fetchHistory(true, historyNextCursor)
+        }}
       />
 
       <section className="catalog-results" aria-label="Каталог">

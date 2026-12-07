@@ -67,6 +67,21 @@ describe('library API', () => {
     expectTypeOf<HistoryItem>().not.toHaveProperty('words')
   })
 
+  it('encodes optional favorite and history cursor/limit queries and preserves non-null cursors', async () => {
+    const favoriteBody: FavoriteList = { items: [], next_cursor: 'favorite-next' }
+    const historyBody: HistoryList = { items: [], next_cursor: 'history-next' }
+    const favoritePath = '/v1/favorites?limit=12&cursor=cursor+%2F%2B%25'
+    const historyPath = '/v1/history?limit=6&cursor=history-next'
+    const fetchMock = stubFetch({
+      [`GET ${favoritePath}`]: { status: 200, body: favoriteBody },
+      [`GET ${historyPath}`]: { status: 200, body: historyBody },
+    })
+
+    await expect(listFavorites({ limit: 12, cursor: 'cursor /+%' })).resolves.toEqual(favoriteBody)
+    await expect(listHistory({ limit: 6, cursor: 'history-next' })).resolves.toEqual(historyBody)
+    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([favoritePath, historyPath])
+  })
+
   it('records an open with an empty POST body and returns only ID and timestamp', async () => {
     const body: HistoryOpen = { production_id: 'production /%?', last_opened_at: '2026-12-03T10:05:00Z' }
     const fetchMock = stubFetch({ 'POST /v1/history/production%20%2F%25%3F': { status: 200, body } })

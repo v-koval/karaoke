@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
 import type { CatalogItem } from '../api/catalog'
 import type { HistoryItem } from '../api/library'
 import { CatalogRow } from '../catalog/CatalogRow'
@@ -10,10 +10,60 @@ type Props = {
   historyLoading: boolean
   favoritesError: boolean
   historyError: boolean
+  favoritesNextCursor: string | null
+  historyNextCursor: string | null
+  favoritesAppendPending: boolean
+  historyAppendPending: boolean
+  favoritesAppendError: boolean
+  historyAppendError: boolean
+  historyActionError: 'delete' | 'clear' | null
   pendingFavorites: Set<string>
   onToggleFavorite: (item: CatalogItem) => void
   onDeleteHistory: (productionID: string) => void
   onClearHistory: () => void
+  onLoadMoreFavorites: () => void
+  onLoadMoreHistory: () => void
+}
+
+type ConfirmationProps = {
+  question: string
+  confirmLabel: string
+  returnFocus: RefObject<HTMLButtonElement | null>
+  onConfirm: () => void
+  onCancel: () => void
+}
+
+function HistoryConfirmation({ question, confirmLabel, returnFocus, onConfirm, onCancel }: ConfirmationProps) {
+  const confirmButton = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    const trigger = returnFocus.current
+    confirmButton.current?.focus()
+    return () => {
+      if (trigger?.isConnected) trigger.focus()
+    }
+  }, [returnFocus])
+
+  return (
+    <div
+      className="confirm catalog-confirm"
+      role="group"
+      aria-label={question}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          onCancel()
+        }
+      }}
+    >
+      <p>{question}</p>
+      <button ref={confirmButton} type="button" className="danger" onClick={onConfirm}>
+        {confirmLabel}
+      </button>
+      <button type="button" onClick={onCancel}>
+        Отмена
+      </button>
+    </div>
+  )
 }
 
 export function LibrarySections({
@@ -23,13 +73,23 @@ export function LibrarySections({
   historyLoading,
   favoritesError,
   historyError,
+  favoritesNextCursor,
+  historyNextCursor,
+  favoritesAppendPending,
+  historyAppendPending,
+  favoritesAppendError,
+  historyAppendError,
+  historyActionError,
   pendingFavorites,
   onToggleFavorite,
   onDeleteHistory,
   onClearHistory,
+  onLoadMoreFavorites,
+  onLoadMoreHistory,
 }: Props) {
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
+  const returnFocus = useRef<HTMLButtonElement | null>(null)
 
   return (
     <div className="library-sections">
@@ -40,7 +100,8 @@ export function LibrarySections({
             <button
               type="button"
               className="danger compact-button"
-              onClick={() => {
+              onClick={(event) => {
+                returnFocus.current = event.currentTarget
                 setConfirmDelete(null)
                 setConfirmClear(true)
               }}
@@ -51,6 +112,8 @@ export function LibrarySections({
         </div>
         {historyLoading && <p role="status">Загрузка истории…</p>}
         {historyError && <p role="alert">Не удалось загрузить историю.</p>}
+        {historyActionError === 'delete' && <p role="alert">Не удалось удалить запись истории. Повторите попытку.</p>}
+        {historyActionError === 'clear' && <p role="alert">Не удалось очистить историю. Повторите попытку.</p>}
         {!historyLoading && !historyError && history.length === 0 && <p className="muted">История открытий пока пуста.</p>}
         {history.length > 0 && (
           <div className="catalog-list" role="list">
@@ -65,7 +128,8 @@ export function LibrarySections({
                   type="button"
                   className="compact-button history-delete"
                   aria-label={`Удалить из истории: ${item.title}`}
-                  onClick={() => {
+                  onClick={(event) => {
+                    returnFocus.current = event.currentTarget
                     setConfirmClear(false)
                     setConfirmDelete(item.production_id)
                   }}
@@ -73,44 +137,38 @@ export function LibrarySections({
                   <span aria-hidden="true">Удалить</span>
                 </button>
                 {confirmDelete === item.production_id && (
-                  <div className="confirm catalog-confirm">
-                    <p>Удалить «{item.title}» из истории?</p>
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => {
-                        setConfirmDelete(null)
-                        onDeleteHistory(item.production_id)
-                      }}
-                    >
-                      Подтвердить удаление
-                    </button>
-                    <button type="button" onClick={() => setConfirmDelete(null)}>
-                      Отмена
-                    </button>
-                  </div>
+                  <HistoryConfirmation
+                    question={`Удалить «${item.title}» из истории?`}
+                    confirmLabel="Подтвердить удаление"
+                    returnFocus={returnFocus}
+                    onCancel={() => setConfirmDelete(null)}
+                    onConfirm={() => {
+                      setConfirmDelete(null)
+                      onDeleteHistory(item.production_id)
+                    }}
+                  />
                 )}
               </div>
             ))}
           </div>
         )}
         {confirmClear && (
-          <div className="confirm catalog-confirm">
-            <p>Очистить всю историю открытий?</p>
-            <button
-              type="button"
-              className="danger"
-              onClick={() => {
-                setConfirmClear(false)
-                onClearHistory()
-              }}
-            >
-              Подтвердить очистку
-            </button>
-            <button type="button" onClick={() => setConfirmClear(false)}>
-              Отмена
-            </button>
-          </div>
+          <HistoryConfirmation
+            question="Очистить всю историю открытий?"
+            confirmLabel="Подтвердить очистку"
+            returnFocus={returnFocus}
+            onCancel={() => setConfirmClear(false)}
+            onConfirm={() => {
+              setConfirmClear(false)
+              onClearHistory()
+            }}
+          />
+        )}
+        {historyAppendError && <p role="alert">Не удалось загрузить ещё историю.</p>}
+        {historyNextCursor && (
+          <button type="button" className="load-more" disabled={historyAppendPending} onClick={onLoadMoreHistory}>
+            {historyAppendPending ? 'Загрузка…' : 'Показать ещё историю'}
+          </button>
         )}
       </section>
 
@@ -130,6 +188,12 @@ export function LibrarySections({
               />
             ))}
           </div>
+        )}
+        {favoritesAppendError && <p role="alert">Не удалось загрузить ещё избранное.</p>}
+        {favoritesNextCursor && (
+          <button type="button" className="load-more" disabled={favoritesAppendPending} onClick={onLoadMoreFavorites}>
+            {favoritesAppendPending ? 'Загрузка…' : 'Показать ещё избранное'}
+          </button>
         )}
       </section>
     </div>

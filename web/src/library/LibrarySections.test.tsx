@@ -11,14 +11,31 @@ const defaults = {
   historyLoading: false,
   favoritesError: false,
   historyError: false,
+  favoritesNextCursor: null as string | null,
+  historyNextCursor: null as string | null,
+  favoritesAppendPending: false,
+  historyAppendPending: false,
+  favoritesAppendError: false,
+  historyAppendError: false,
+  historyActionError: null as 'delete' | 'clear' | null,
   pendingFavorites: new Set<string>(),
   onToggleFavorite: vi.fn(),
   onDeleteHistory: vi.fn(),
   onClearHistory: vi.fn(),
+  onLoadMoreFavorites: vi.fn(),
+  onLoadMoreHistory: vi.fn(),
 }
 
 function renderSections(over: Partial<typeof defaults> = {}) {
-  const props = { ...defaults, onToggleFavorite: vi.fn(), onDeleteHistory: vi.fn(), onClearHistory: vi.fn(), ...over }
+  const props = {
+    ...defaults,
+    onToggleFavorite: vi.fn(),
+    onDeleteHistory: vi.fn(),
+    onClearHistory: vi.fn(),
+    onLoadMoreFavorites: vi.fn(),
+    onLoadMoreHistory: vi.fn(),
+    ...over,
+  }
   renderWithAuth(<LibrarySections {...props} />, participantUser())
   return props
 }
@@ -84,6 +101,62 @@ describe('LibrarySections', () => {
     expect(props.onClearHistory).toHaveBeenCalledTimes(1)
     expect(props.onToggleFavorite).not.toHaveBeenCalled()
     expect(within(screen.getByRole('region', { name: 'Избранное' })).getByRole('link', { name: 'Song One' })).toBeInTheDocument()
+  })
+
+  it('moves focus into single-delete confirmation and restores it on Escape, cancel and confirm', async () => {
+    const props = renderSections({
+      history: [{ ...catalogItem('p1'), last_opened_at: '2026-12-03T10:05:00Z' }],
+    })
+    const user = userEvent.setup()
+    const trigger = screen.getByRole('button', { name: 'Удалить из истории: Song One' })
+    trigger.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('group', { name: 'Удалить «Song One» из истории?' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Подтвердить удаление' })).toHaveFocus()
+    await user.keyboard('{Escape}')
+    expect(trigger).toHaveFocus()
+    expect(props.onDeleteHistory).not.toHaveBeenCalled()
+
+    await user.keyboard('{Enter}')
+    await user.tab()
+    expect(screen.getByRole('button', { name: 'Отмена' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(trigger).toHaveFocus()
+    await user.keyboard('{Enter}')
+    await user.keyboard('{Enter}')
+    expect(props.onDeleteHistory).toHaveBeenCalledWith('p1')
+    expect(trigger).toHaveFocus()
+  })
+
+  it('names clear-all confirmation and restores focus to its trigger', async () => {
+    const props = renderSections({
+      history: [{ ...catalogItem('p1'), last_opened_at: '2026-12-03T10:05:00Z' }],
+    })
+    const user = userEvent.setup()
+    const trigger = screen.getByRole('button', { name: 'Очистить историю' })
+    trigger.focus()
+    await user.keyboard('{Enter}')
+    expect(screen.getByRole('group', { name: 'Очистить всю историю открытий?' })).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Подтвердить очистку' })).toHaveFocus()
+    await user.keyboard('{Enter}')
+    expect(props.onClearHistory).toHaveBeenCalledTimes(1)
+    expect(trigger).toHaveFocus()
+  })
+
+  it('renders the distinct clear-history action failure', () => {
+    renderSections({ historyActionError: 'clear' })
+    expect(screen.getByText('Не удалось очистить историю. Повторите попытку.')).toBeInTheDocument()
+    expect(screen.queryByText('Не удалось загрузить историю.')).not.toBeInTheDocument()
+  })
+
+  it('exposes the mobile wrapping confirmation hook for long unbroken titles', async () => {
+    const longTitle = 'Unbroken'.repeat(30)
+    renderSections({
+      history: [{ ...catalogItem('p1', { title: longTitle }), last_opened_at: '2026-12-03T10:05:00Z' }],
+    })
+    const user = userEvent.setup()
+    await user.click(screen.getByRole('button', { name: `Удалить из истории: ${longTitle}` }))
+    expect(screen.getByRole('group', { name: `Удалить «${longTitle}» из истории?` })).toHaveClass('catalog-confirm')
   })
 
   it('does not render signed URLs, package fields or library data in browser storage', () => {
