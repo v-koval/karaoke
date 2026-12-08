@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type MouseEvent } from 'react'
 import { isAbort } from '../api/client'
 import { listParticipants, setParticipantActive, type ParticipantAccount } from '../api/participants'
 import { useAuth } from '../auth/AuthProvider'
-import { adminErrorMessage, isSessionGone, ParticipantResetDialog } from './ParticipantResetDialog'
+import { adminErrorMessage, isGone, isSessionGone } from './errors'
+import { ParticipantResetDialog } from './ParticipantResetDialog'
 import './admin.css'
 
 type Load =
@@ -10,19 +11,25 @@ type Load =
   | { status: 'error'; message: string }
   | { status: 'ready'; items: ParticipantAccount[] }
 
+type ResetTarget = { account: ParticipantAccount; trigger: HTMLElement }
+
 /**
  * Participant administration: email, active state, forced password change
  * and creation date only. Enabling and disabling change a row only after the
- * server confirmed it; one operation per participant at a time.
+ * server confirmed it; one operation per participant at a time. A participant
+ * the server no longer knows (404) is removed from the list.
  */
 export function AdminParticipantsPage() {
+  const ids = useId()
   const { expire } = useAuth()
   const [load, setLoad] = useState<Load>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [pending, setPending] = useState<ReadonlySet<string>>(new Set())
   const pendingRef = useRef(new Set<string>())
   const [actionError, setActionError] = useState<string | null>(null)
-  const [resetTarget, setResetTarget] = useState<ParticipantAccount | null>(null)
+  const [announcement, setAnnouncement] = useState('')
+  const [resetTarget, setResetTarget] = useState<ResetTarget | null>(null)
+  const headingRef = useRef<HTMLHeadingElement>(null)
   const mounted = useRef(true)
 
   useEffect(() => {
@@ -57,6 +64,12 @@ export function AdminParticipantsPage() {
     )
   }, [])
 
+  const removeRow = useCallback((id: string) => {
+    setLoad((current) =>
+      current.status === 'ready' ? { ...current, items: current.items.filter((row) => row.id !== id) } : current,
+    )
+  }, [])
+
   const setRowPending = (id: string, on: boolean) => {
     if (on) pendingRef.current.add(id)
     else pendingRef.current.delete(id)
@@ -64,30 +77,53 @@ export function AdminParticipantsPage() {
   }
 
   const toggleActive = async (row: ParticipantAccount) => {
+    // aria-disabled keeps focus on the button; this guard blocks duplicates.
     if (pendingRef.current.has(row.id)) return
     const active = !row.active
     setActionError(null)
+    setAnnouncement('')
     setRowPending(row.id, true)
     try {
       await setParticipantActive(row.id, active)
       if (!mounted.current) return
       updateRow(row.id, { active })
+      setAnnouncement(`${row.email} ${active ? 'включён' : 'отключён'}`)
     } catch (err) {
       if (!mounted.current || isAbort(err)) return
       if (isSessionGone(err)) {
         expire()
         return
       }
-      setActionError(adminErrorMessage(err, 'Не удалось изменить состояние участника. Повторите попытку.'))
+      if (isGone(err)) {
+        headingRef.current?.focus()
+        removeRow(row.id)
+        setAnnouncement(`${row.email} больше не найден и убран из списка.`)
+        return
+      }
+      setActionError(
+        `${row.email}: ${adminErrorMessage(err, 'Не удалось изменить состояние участника. Повторите попытку.')}`,
+      )
     } finally {
       if (mounted.current) setRowPending(row.id, false)
     }
   }
 
+  const openReset = (row: ParticipantAccount, event: MouseEvent<HTMLButtonElement>) => {
+    setResetTarget({ account: row, trigger: event.currentTarget })
+  }
+
+  const trigger = resetTarget?.trigger
+  const restoreFocus = useCallback(() => {
+    if (trigger?.isConnected) trigger.focus()
+    else headingRef.current?.focus()
+  }, [trigger])
+
   return (
     <div className="page admin-page">
       <div className="page-header">
-        <h1>Участники</h1>
+        <h1 ref={headingRef} tabIndex={-1}>
+          Участники
+        </h1>
       </div>
       <p className="muted">
         Отключение завершает сеансы участника и запрещает вход; избранное и история сохраняются. Сброс задаёт
@@ -111,6 +147,11 @@ export function AdminParticipantsPage() {
           {actionError}
         </p>
       )}
+      {load.status === 'ready' && (
+        <p role="status" aria-live="polite" className="admin-status">
+          {announcement}
+        </p>
+      )}
       {load.status === 'ready' && load.items.length === 0 && (
         <div className="card empty">
           <p>Участников пока нет.</p>
@@ -129,11 +170,12 @@ export function AdminParticipantsPage() {
               </tr>
             </thead>
             <tbody>
-              {load.items.map((row) => {
+              {load.items.map((row, index) => {
                 const busy = pending.has(row.id)
+                const emailId = `${ids}-email-${index}`
                 return (
                   <tr key={row.id}>
-                    <th scope="row" className="admin-email">
+                    <th scope="row" id={emailId} className="admin-email">
                       {row.email}
                     </th>
                     <td>
@@ -145,18 +187,26 @@ export function AdminParticipantsPage() {
                     <td>
                       <time dateTime={row.created_at}>{new Date(row.created_at).toLocaleString('ru-RU')}</time>
                     </td>
-                    <td className="admin-actions">
-                      <button
-                        type="button"
-                        className={row.active ? 'danger' : undefined}
-                        disabled={busy}
-                        onClick={() => void toggleActive(row)}
-                      >
-                        {busy ? (row.active ? 'Отключение…' : 'Включение…') : row.active ? 'Отключить' : 'Включить'}
-                      </button>
-                      <button type="button" disabled={busy} onClick={() => setResetTarget(row)}>
-                        Сбросить пароль
-                      </button>
+                    <td>
+                      <div className="admin-actions">
+                        <button
+                          type="button"
+                          className={row.active ? 'danger' : undefined}
+                          aria-disabled={busy ? 'true' : undefined}
+                          aria-describedby={emailId}
+                          onClick={() => void toggleActive(row)}
+                        >
+                          {busy ? (row.active ? 'Отключение…' : 'Включение…') : row.active ? 'Отключить' : 'Включить'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busy}
+                          aria-describedby={emailId}
+                          onClick={(event) => openReset(row, event)}
+                        >
+                          Сбросить пароль
+                        </button>
+                      </div>
                     </td>
                   </tr>
                 )
@@ -167,9 +217,11 @@ export function AdminParticipantsPage() {
       )}
       {resetTarget && (
         <ParticipantResetDialog
-          account={resetTarget}
+          account={resetTarget.account}
           onClose={() => setResetTarget(null)}
           onReset={(id) => updateRow(id, { must_change_password: true })}
+          onGone={removeRow}
+          restoreFocus={restoreFocus}
         />
       )}
     </div>

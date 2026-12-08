@@ -118,10 +118,10 @@ describe('ParticipantResetDialog', () => {
   })
 
   it.each([
-    [500, 'internal_error', 'pq: secret database detail'],
-    [404, 'not_found', 'secret not found detail'],
-    [422, 'invalid_password', 'secret validation detail'],
-  ])('shows a generic retryable error for %s and never the server message', async (status, code, message) => {
+    [500, 'internal_error', 'pq: secret database detail', 'Не удалось сбросить пароль. Повторите попытку.'],
+    [422, 'invalid_password', 'secret validation detail', 'Пароль должен содержать от 12 до 128 символов.'],
+    [400, 'invalid_request', 'secret request detail', 'Не удалось сбросить пароль. Повторите попытку.'],
+  ])('shows its own generic retryable error for %s and never the server message', async (status, code, message, expected) => {
     const fetchMock = stubFetch({
       [RESET]: [
         { status, body: { code, message } },
@@ -132,7 +132,7 @@ describe('ParticipantResetDialog', () => {
 
     submit('temporary-pass-12')
 
-    expect(await screen.findByRole('alert')).toHaveTextContent(/Не удалось|Пароль должен|не найден/)
+    expect(await screen.findByRole('alert')).toHaveTextContent(expected)
     expect(screen.queryByText(new RegExp(message))).not.toBeInTheDocument()
     expect(screen.queryByText('temporary-pass-12')).not.toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Сбросить пароль' }))
@@ -145,6 +145,74 @@ describe('ParticipantResetDialog', () => {
     renderDialog()
     submit('temporary-pass-12')
     expect(await screen.findByRole('alert')).toHaveTextContent('Слишком много запросов. Повторите позже.')
+  })
+
+  it('includes the Retry-After delay in the rate-limit message', async () => {
+    stubFetch({
+      [RESET]: () =>
+        new Response(JSON.stringify({ code: 'rate_limited', message: 'secret' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '42' },
+        }),
+    })
+    renderDialog()
+    submit('temporary-pass-12')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Слишком много запросов. Повторите через 42 с.')
+  })
+
+  it('reports a vanished participant once, offers no retry and notifies the caller', async () => {
+    const fetchMock = stubFetch({ [RESET]: { status: 404, body: { code: 'not_found', message: 'secret detail' } } })
+    const onGone = vi.fn()
+    renderWithAuth(
+      <ParticipantResetDialog account={participantAccount({})} onClose={vi.fn()} onGone={onGone} />,
+      adminUser(),
+    )
+    submit('temporary-pass-12')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Участник больше не найден и убран из списка.')
+    expect(onGone).toHaveBeenCalledWith('user-1')
+    expect(screen.queryByRole('button', { name: 'Сбросить пароль' })).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('Временный пароль')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Закрыть' })).toHaveFocus()
+    expect(screen.queryByText(/secret detail/)).not.toBeInTheDocument()
+    expect(callsTo(fetchMock, 'POST', RESET_PATH)).toHaveLength(1)
+  })
+
+  it('moves focus to the issued password after success', async () => {
+    stubFetch({ [RESET]: { status: 200, body: { temporary_password: 'server-temporary-12' } } })
+    renderDialog()
+    submit('temporary-pass-12')
+    const secret = await screen.findByText('server-temporary-12')
+    expect(secret).toHaveFocus()
+    expect(secret).toHaveAttribute('tabindex', '-1')
+  })
+
+  it('keeps password managers away from the temporary password input', () => {
+    stubFetch({})
+    renderDialog()
+    const input = screen.getByLabelText('Временный пароль')
+    expect(input).toHaveAttribute('data-1p-ignore')
+    expect(input).toHaveAttribute('data-lpignore', 'true')
+  })
+
+  it('aborts a pending reset when the dialog unmounts', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    let signal: AbortSignal | undefined
+    const fetchMock = stubFetch({})
+    fetchMock.mockImplementation(async (_input: RequestInfo | URL, init: RequestInit = {}) => {
+      signal = init.signal ?? undefined
+      return new Promise<Response>(() => {})
+    })
+    const { unmount, auth } = renderDialog()
+    submit('temporary-pass-12')
+    expect(signal).toBeDefined()
+    expect(signal!.aborted).toBe(false)
+
+    unmount()
+
+    expect(signal!.aborted).toBe(true)
+    await act(async () => {})
+    expect(auth.expire).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
   })
 
   it.each([

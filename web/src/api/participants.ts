@@ -41,9 +41,14 @@ export async function setParticipantActive(id: string, active: boolean): Promise
 }
 
 /** Sets an admin-chosen temporary password (12–128 characters); the server echoes it once. */
-export async function resetParticipantPassword(id: string, newTemporaryPassword: string): Promise<PasswordReset> {
+export async function resetParticipantPassword(
+  id: string,
+  newTemporaryPassword: string,
+  signal?: AbortSignal,
+): Promise<PasswordReset> {
   const result = await apiFetch<PasswordReset>(`/v1/admin/participants/${encodeURIComponent(id)}/password-reset`, {
     method: 'POST',
+    signal,
     body: JSON.stringify({ new_temporary_password: newTemporaryPassword }),
   })
   return { temporary_password: result.temporary_password }

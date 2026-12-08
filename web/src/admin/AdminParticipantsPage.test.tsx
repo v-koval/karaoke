@@ -138,10 +138,14 @@ describe('AdminParticipantsPage', () => {
       [PATCH]: () => pending.promise,
     })
     renderWithAuth(<AdminParticipantsPage />, adminUser())
-    fireEvent.click(await screen.findByRole('button', { name: 'Отключить' }))
+    const toggle = await screen.findByRole('button', { name: 'Отключить' })
+    toggle.focus()
+    fireEvent.click(toggle)
 
     const busy = screen.getByRole('button', { name: 'Отключение…' })
-    expect(busy).toBeDisabled()
+    expect(busy).toBe(toggle)
+    expect(busy).toHaveAttribute('aria-disabled', 'true')
+    expect(busy).toHaveFocus()
     expect(screen.getByRole('button', { name: 'Сбросить пароль' })).toBeDisabled()
     expect(screen.getByText('Активен')).toBeInTheDocument()
     fireEvent.click(busy)
@@ -149,7 +153,123 @@ describe('AdminParticipantsPage', () => {
 
     await act(async () => pending.resolve(new Response(null, { status: 204 })))
     expect(await screen.findByText('Отключён')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Включить' })).toBeEnabled()
+    const enable = screen.getByRole('button', { name: 'Включить' })
+    expect(enable).toBe(toggle)
+    expect(enable).toBeEnabled()
+    expect(enable).not.toHaveAttribute('aria-disabled', 'true')
+    expect(enable).toHaveFocus()
+    expect(screen.getByRole('status')).toHaveTextContent('person@example.com отключён')
+  })
+
+  it('describes both row buttons by the row email', async () => {
+    stubFetch({ [LIST]: { status: 200, body: { items: [participantAccount()] } } })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    for (const name of ['Отключить', 'Сбросить пароль']) {
+      expect(await screen.findByRole('button', { name })).toHaveAccessibleDescription('person@example.com')
+    }
+  })
+
+  it('announces an enabled participant politely', async () => {
+    stubFetch({
+      [LIST]: { status: 200, body: { items: [participantAccount({ active: false })] } },
+      [PATCH]: { status: 204 },
+    })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    fireEvent.click(await screen.findByRole('button', { name: 'Включить' }))
+    expect(await screen.findByText('person@example.com включён')).toBeInTheDocument()
+    expect(screen.getByRole('status')).toHaveAttribute('aria-live', 'polite')
+  })
+
+  it('removes a participant that answers 404 to a toggle and moves focus to the heading', async () => {
+    stubFetch({
+      [LIST]: {
+        status: 200,
+        body: { items: [participantAccount(), participantAccount({ id: 'user-2', email: 'second@example.com' })] },
+      },
+      [PATCH]: { status: 404, body: { code: 'not_found', message: 'private' } },
+    })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    const row = (await screen.findByText('person@example.com')).closest('tr')!
+    const toggle = within(row).getByRole('button', { name: 'Отключить' })
+    toggle.focus()
+    fireEvent.click(toggle)
+
+    expect(await screen.findByRole('status')).toHaveTextContent(
+      'person@example.com больше не найден и убран из списка.',
+    )
+    expect(screen.queryByRole('cell', { name: 'person@example.com' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('rowheader', { name: 'person@example.com' })).not.toBeInTheDocument()
+    expect(screen.getByText('second@example.com')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Участники' })).toHaveFocus()
+    expect(screen.queryByText('private')).not.toBeInTheDocument()
+  })
+
+  it('reports a rate-limited toggle with the participant email and the Retry-After delay', async () => {
+    stubFetch({
+      [LIST]: { status: 200, body: { items: [participantAccount()] } },
+      [PATCH]: () =>
+        new Response(JSON.stringify({ code: 'rate_limited', message: 'private' }), {
+          status: 429,
+          headers: { 'Content-Type': 'application/json', 'Retry-After': '90' },
+        }),
+    })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    fireEvent.click(await screen.findByRole('button', { name: 'Отключить' }))
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent('person@example.com')
+    expect(alert).toHaveTextContent('Слишком много запросов. Повторите через 90 с.')
+    expect(screen.getByText('Активен')).toBeInTheDocument()
+  })
+
+  it('ignores a toggle that settles after the page unmounts', async () => {
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const pending = deferred()
+    stubFetch({
+      [LIST]: { status: 200, body: { items: [participantAccount()] } },
+      [PATCH]: () => pending.promise,
+    })
+    const { auth, unmount } = renderWithAuth(<AdminParticipantsPage />, adminUser())
+    fireEvent.click(await screen.findByRole('button', { name: 'Отключить' }))
+    unmount()
+
+    await act(async () => pending.resolve(json(401, { code: 'unauthenticated', message: 'x' })))
+
+    expect(auth.expire).not.toHaveBeenCalled()
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it('runs toggles on two rows at the same time and applies each confirmation to its own row', async () => {
+    const first = deferred()
+    const second = deferred()
+    const fetchMock = stubFetch({
+      [LIST]: {
+        status: 200,
+        body: {
+          items: [participantAccount(), participantAccount({ id: 'user-2', email: 'second@example.com', active: false })],
+        },
+      },
+      [PATCH]: () => first.promise,
+      'PATCH /v1/admin/participants/user-2': () => second.promise,
+    })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    const rowOne = (await screen.findByText('person@example.com')).closest('tr')!
+    const rowTwo = screen.getByText('second@example.com').closest('tr')!
+    fireEvent.click(within(rowOne).getByRole('button', { name: 'Отключить' }))
+    fireEvent.click(within(rowTwo).getByRole('button', { name: 'Включить' }))
+    expect(within(rowOne).getByRole('button', { name: 'Отключение…' })).toHaveAttribute('aria-disabled', 'true')
+    expect(within(rowTwo).getByRole('button', { name: 'Включение…' })).toHaveAttribute('aria-disabled', 'true')
+
+    await act(async () => second.resolve(new Response(null, { status: 204 })))
+    expect(within(rowTwo).getByText('Активен')).toBeInTheDocument()
+    expect(within(rowOne).getByText('Активен')).toBeInTheDocument()
+    expect(within(rowOne).getByRole('button', { name: 'Отключение…' })).toBeInTheDocument()
+
+    await act(async () => first.resolve(new Response(null, { status: 204 })))
+    expect(within(rowOne).getByText('Отключён')).toBeInTheDocument()
+    expect(within(rowTwo).getByText('Активен')).toBeInTheDocument()
+    expect(JSON.parse(String(callsTo(fetchMock, 'PATCH', '/v1/admin/participants/user-2')[0][1]?.body))).toEqual({
+      active: true,
+    })
   })
 
   it('enables a disabled participant after confirmation', async () => {
@@ -160,7 +280,7 @@ describe('AdminParticipantsPage', () => {
     })
     renderWithAuth(<AdminParticipantsPage />, adminUser())
     fireEvent.click(await screen.findByRole('button', { name: 'Включить' }))
-    expect(screen.getByRole('button', { name: 'Включение…' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Включение…' })).toHaveAttribute('aria-disabled', 'true')
     expect(screen.getByText('Отключён')).toBeInTheDocument()
 
     await act(async () => pending.resolve(new Response(null, { status: 204 })))
@@ -214,6 +334,44 @@ describe('AdminParticipantsPage', () => {
 
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
     expect(trigger).toHaveFocus()
+  })
+
+  it('restores focus to the reset trigger even when the click did not focus it', async () => {
+    stubFetch({ [LIST]: { status: 200, body: { items: [participantAccount()] } } })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    const trigger = await screen.findByRole('button', { name: 'Сбросить пароль' })
+    // Safari and Firefox on macOS do not focus a button on click.
+    fireEvent.click(trigger)
+    expect(trigger).not.toHaveFocus()
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+    expect(trigger).toHaveFocus()
+  })
+
+  it('removes a participant whose reset answers 404 and returns focus to the heading on close', async () => {
+    stubFetch({
+      [LIST]: {
+        status: 200,
+        body: { items: [participantAccount(), participantAccount({ id: 'user-2', email: 'second@example.com' })] },
+      },
+      'POST /v1/admin/participants/user-1/password-reset': { status: 404, body: { code: 'not_found', message: 'private' } },
+    })
+    renderWithAuth(<AdminParticipantsPage />, adminUser())
+    const row = (await screen.findByText('person@example.com')).closest('tr')!
+    fireEvent.click(within(row).getByRole('button', { name: 'Сбросить пароль' }))
+    const dialog = screen.getByRole('dialog')
+    fireEvent.change(within(dialog).getByLabelText('Временный пароль'), { target: { value: 'temporary-pass-12' } })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Сбросить пароль' }))
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'Участник больше не найден и убран из списка.',
+    )
+    expect(within(dialog).queryByRole('button', { name: 'Сбросить пароль' })).not.toBeInTheDocument()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Закрыть' }))
+
+    expect(screen.queryByText('person@example.com')).not.toBeInTheDocument()
+    expect(screen.getByText('second@example.com')).toBeInTheDocument()
+    expect(screen.getByRole('heading', { name: 'Участники' })).toHaveFocus()
   })
 
   it('marks the row as requiring a password change after a confirmed reset', async () => {

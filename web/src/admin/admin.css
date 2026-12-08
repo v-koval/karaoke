@@ -50,12 +50,21 @@
   display: grid;
   place-items: center;
   padding: 1rem;
+  overflow-y: auto;
   background: rgba(0, 0, 0, 0.6);
 }
 
 .admin-dialog {
   width: min(100%, 30rem);
+  min-width: 0;
+  max-width: 100%;
   box-sizing: border-box;
+}
+
+/* Kept rendered while empty so the polite live region exists before it speaks. */
+.admin-status {
+  min-height: 1.5em;
+  margin: 0.5rem 0;
 }
 
 .admin-dialog h2 {

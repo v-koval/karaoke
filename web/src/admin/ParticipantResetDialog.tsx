@@ -2,34 +2,21 @@ import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent 
 import { ApiError, isAbort } from '../api/client'
 import { resetParticipantPassword, type ParticipantAccount } from '../api/participants'
 import { useAuth } from '../auth/AuthProvider'
+import {
+  adminErrorMessage,
+  isGone,
+  isSessionGone,
+  MAX_PASSWORD,
+  MIN_PASSWORD,
+  PASSWORD_LENGTH_MESSAGE,
+  passwordLength,
+} from './errors'
 import './admin.css'
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
-export const MIN_PASSWORD = 12
-export const MAX_PASSWORD = 128
-const LENGTH_MESSAGE = `Пароль должен содержать от ${MIN_PASSWORD} до ${MAX_PASSWORD} символов.`
-
-/** Counts Unicode code points, as the server's utf8.RuneCountInString does. */
-function characterCount(value: string): number {
-  return Array.from(value).length
-}
-
-/** A revoked or disabled session: the caller expires it instead of showing an error. */
-export function isSessionGone(err: unknown): boolean {
-  return err instanceof ApiError && (err.status === 401 || (err.status === 403 && err.code === 'account_disabled'))
-}
-
-/** Generic Russian messages; server problem text is never shown. */
-export function adminErrorMessage(err: unknown, fallback: string): string {
-  if (err instanceof ApiError) {
-    if (err.status === 403) return 'Недостаточно прав.'
-    if (err.status === 404) return 'Участник не найден. Обновите список.'
-    if (err.status === 429) return 'Слишком много запросов. Повторите позже.'
-  }
-  return fallback
-}
+type Phase = 'form' | 'issued' | 'gone'
 
 export interface ParticipantResetDialogProps {
   account: ParticipantAccount
@@ -37,6 +24,13 @@ export interface ParticipantResetDialogProps {
   onClose(): void
   /** Called after the server confirmed the reset. */
   onReset?(id: string): void
+  /** Called when the server no longer knows the participant (404). */
+  onGone?(id: string): void
+  /**
+   * Returns focus when the dialog unmounts. Without it, focus goes back to the
+   * element focused at mount, which some browsers never focus on click.
+   */
+  restoreFocus?(): void
 }
 
 /**
@@ -44,29 +38,41 @@ export interface ParticipantResetDialogProps {
  * password; after success the form is replaced by the password the server
  * returned, shown only until the dialog closes. Nothing is persisted.
  */
-export function ParticipantResetDialog({ account, onClose, onReset }: ParticipantResetDialogProps) {
+export function ParticipantResetDialog({ account, onClose, onReset, onGone, restoreFocus }: ParticipantResetDialogProps) {
   const ids = useId()
   const { expire } = useAuth()
   const [password, setPassword] = useState('')
   const [issued, setIssued] = useState<string | null>(null)
+  const [phase, setPhase] = useState<Phase>('form')
   const [error, setError] = useState<string | null>(null)
   const [submitting, setSubmitting] = useState(false)
   const submittingRef = useRef(false)
-  const disposed = useRef(false)
+  const ctrlRef = useRef<AbortController | null>(null)
   const dialogRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
+  const secretRef = useRef<HTMLElement>(null)
+  const closeRef = useRef<HTMLButtonElement>(null)
+  const restoreRef = useRef(restoreFocus)
+  restoreRef.current = restoreFocus
 
   useEffect(() => {
-    disposed.current = false
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
     inputRef.current?.focus()
     return () => {
-      disposed.current = true
-      if (opener?.isConnected) opener.focus()
+      ctrlRef.current?.abort()
+      ctrlRef.current = null
+      if (restoreRef.current) restoreRef.current()
+      else if (opener?.isConnected) opener.focus()
     }
   }, [])
 
-  // A control that disappears (the form after success) drops focus to <body>.
+  // The form disappears after success or a 404: focus what replaced it.
+  useEffect(() => {
+    if (phase === 'issued') secretRef.current?.focus()
+    else if (phase === 'gone') closeRef.current?.focus()
+  }, [phase])
+
+  // A control that disappears drops focus to <body>: bring it back to the dialog.
   useEffect(() => {
     const dialog = dialogRef.current
     const active = document.activeElement
@@ -75,6 +81,8 @@ export function ParticipantResetDialog({ account, onClose, onReset }: Participan
 
   const close = () => {
     if (submittingRef.current) return
+    // The dialog may stay mounted after onClose (a caller that keeps it), so
+    // the secret is dropped here as well as on unmount.
     setPassword('')
     setIssued(null)
     onClose()
@@ -103,35 +111,48 @@ export function ParticipantResetDialog({ account, onClose, onReset }: Participan
 
   const submit = async (event: FormEvent) => {
     event.preventDefault()
-    if (submittingRef.current) return
+    if (submittingRef.current || phase !== 'form') return
     setError(null)
-    const length = characterCount(password)
+    const length = passwordLength(password)
     if (length < MIN_PASSWORD || length > MAX_PASSWORD) {
-      setError(LENGTH_MESSAGE)
+      setError(PASSWORD_LENGTH_MESSAGE)
       return
     }
+    const ctrl = new AbortController()
+    ctrlRef.current = ctrl
     submittingRef.current = true
     setSubmitting(true)
     try {
-      const result = await resetParticipantPassword(account.id, password)
-      if (disposed.current) return
+      const result = await resetParticipantPassword(account.id, password, ctrl.signal)
+      if (ctrl.signal.aborted) return
       setPassword('')
       setIssued(result.temporary_password)
+      setPhase('issued')
       onReset?.(account.id)
     } catch (err) {
-      if (disposed.current || isAbort(err)) return
+      if (ctrl.signal.aborted || isAbort(err)) return
       if (isSessionGone(err)) {
         expire()
         return
       }
+      if (isGone(err)) {
+        setPassword('')
+        setPhase('gone')
+        setError('Участник больше не найден и убран из списка.')
+        onGone?.(account.id)
+        return
+      }
       setError(
         err instanceof ApiError && err.code === 'invalid_password'
-          ? LENGTH_MESSAGE
+          ? PASSWORD_LENGTH_MESSAGE
           : adminErrorMessage(err, 'Не удалось сбросить пароль. Повторите попытку.'),
       )
     } finally {
       submittingRef.current = false
-      if (!disposed.current) setSubmitting(false)
+      if (!ctrl.signal.aborted) {
+        ctrlRef.current = null
+        setSubmitting(false)
+      }
     }
   }
 
@@ -157,7 +178,7 @@ export function ParticipantResetDialog({ account, onClose, onReset }: Participan
           {account.email}
         </p>
 
-        {issued === null ? (
+        {phase === 'form' && (
           <form onSubmit={(e) => void submit(e)} noValidate>
             <label htmlFor={`${ids}-password`}>Временный пароль</label>
             <input
@@ -167,6 +188,8 @@ export function ParticipantResetDialog({ account, onClose, onReset }: Participan
               autoComplete="off"
               spellCheck={false}
               autoCapitalize="off"
+              data-1p-ignore=""
+              data-lpignore="true"
               value={password}
               disabled={submitting}
               aria-describedby={`${ids}-hint`}
@@ -189,11 +212,15 @@ export function ParticipantResetDialog({ account, onClose, onReset }: Participan
               </button>
             </div>
           </form>
-        ) : (
+        )}
+
+        {phase === 'issued' && issued !== null && (
           <>
             <p>Временный пароль:</p>
             <p className="admin-secret">
-              <code>{issued}</code>
+              <code ref={secretRef} tabIndex={-1}>
+                {issued}
+              </code>
             </p>
             <p role="status" className="admin-warning">
               Пароль показан только один раз. Все прежние сеансы участника завершены; при входе потребуется сменить
@@ -201,6 +228,19 @@ export function ParticipantResetDialog({ account, onClose, onReset }: Participan
             </p>
             <div className="actions">
               <button type="button" className="primary" onClick={close}>
+                Закрыть
+              </button>
+            </div>
+          </>
+        )}
+
+        {phase === 'gone' && (
+          <>
+            <p role="alert" className="form-error">
+              {error}
+            </p>
+            <div className="actions">
+              <button ref={closeRef} type="button" className="primary" onClick={close}>
                 Закрыть
               </button>
             </div>

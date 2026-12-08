@@ -81,4 +81,14 @@ describe('participant administration API', () => {
     expect(JSON.parse(String(init?.body))).toEqual({ new_temporary_password: 'temporary-pass-12' })
     expect(new Headers(init?.headers).get('X-CSRF-Token')).toBe('csrf-admin')
   })
+
+  it('passes an abort signal to the password reset request', async () => {
+    const fetchMock = stubFetch({
+      'POST /v1/admin/participants/user-1/password-reset': { status: 200, body: { temporary_password: 'temporary-pass-12' } },
+    })
+    const ctrl = new AbortController()
+    await resetParticipantPassword('user-1', 'temporary-pass-12', ctrl.signal)
+    const [, init] = callsTo(fetchMock, 'POST', '/v1/admin/participants/user-1/password-reset')[0]
+    expect(init?.signal).toBe(ctrl.signal)
+  })
 })
