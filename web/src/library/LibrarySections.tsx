@@ -90,12 +90,24 @@ export function LibrarySections({
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null)
   const [confirmClear, setConfirmClear] = useState(false)
   const returnFocus = useRef<HTMLButtonElement | null>(null)
+  const recentHeading = useRef<HTMLHeadingElement>(null)
+
+  // A confirmed delete or clear removes the button that opened the confirmation once the server
+  // answers; keep keyboard focus in the section instead of dropping it to the document body.
+  useEffect(() => {
+    const trigger = returnFocus.current
+    if (!trigger || trigger.isConnected) return
+    returnFocus.current = null
+    if (document.activeElement === null || document.activeElement === document.body) recentHeading.current?.focus()
+  }, [history])
 
   return (
     <div className="library-sections">
       <section className="library-section" aria-labelledby="recent-title">
         <div className="library-section-header">
-          <h2 id="recent-title">Недавние</h2>
+          <h2 id="recent-title" ref={recentHeading} tabIndex={-1}>
+            Недавние
+          </h2>
           {history.length > 0 && (
             <button
               type="button"
@@ -165,7 +177,7 @@ export function LibrarySections({
           />
         )}
         {historyAppendError && <p role="alert">Не удалось загрузить ещё историю.</p>}
-        {historyNextCursor && (
+        {historyNextCursor && !historyLoading && (
           <button type="button" className="load-more" disabled={historyAppendPending} onClick={onLoadMoreHistory}>
             {historyAppendPending ? 'Загрузка…' : 'Показать ещё историю'}
           </button>
@@ -190,7 +202,7 @@ export function LibrarySections({
           </div>
         )}
         {favoritesAppendError && <p role="alert">Не удалось загрузить ещё избранное.</p>}
-        {favoritesNextCursor && (
+        {favoritesNextCursor && !favoritesLoading && (
           <button type="button" className="load-more" disabled={favoritesAppendPending} onClick={onLoadMoreFavorites}>
             {favoritesAppendPending ? 'Загрузка…' : 'Показать ещё избранное'}
           </button>

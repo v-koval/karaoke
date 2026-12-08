@@ -143,6 +143,19 @@ describe('LibrarySections', () => {
     expect(trigger).toHaveFocus()
   })
 
+  it('hides load-more while a section snapshot is loading', () => {
+    renderSections({
+      favorites: [catalogItem('p1', { is_favorite: true })],
+      history: [{ ...catalogItem('p2'), last_opened_at: '2026-12-03T10:05:00Z' }],
+      favoritesNextCursor: 'fav-1',
+      historyNextCursor: 'hist-1',
+      favoritesLoading: true,
+      historyLoading: true,
+    })
+    expect(screen.queryByRole('button', { name: 'Показать ещё избранное' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Показать ещё историю' })).not.toBeInTheDocument()
+  })
+
   it('renders the distinct clear-history action failure', () => {
     renderSections({ historyActionError: 'clear' })
     expect(screen.getByText('Не удалось очистить историю. Повторите попытку.')).toBeInTheDocument()

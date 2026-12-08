@@ -292,10 +292,11 @@ describe('CatalogPage', () => {
         expect(favorite).toHaveAttribute('aria-pressed', 'true')
       }
     })
-    expect(callsTo(fetchMock, 'GET', '/v1/favorites').length).toBeGreaterThanOrEqual(2)
+    expect(within(screen.getByRole('region', { name: 'Избранное' })).getByRole('link', { name: 'Song One' })).toBeInTheDocument()
+    expect(callsTo(fetchMock, 'GET', '/v1/favorites')).toHaveLength(1)
   })
 
-  it('ignores an out-of-order initial favorites response after a mutation refresh', async () => {
+  it('keeps a confirmed favorite when the initial favorites response resolves after the mutation', async () => {
     const initialFavorites = deferred<Response>()
     const { fetchMock } = renderCatalog({
       catalog: { items: [catalogItem('p1')], next_cursor: null },
@@ -319,7 +320,7 @@ describe('CatalogPage', () => {
     })
     expect(within(screen.getByRole('region', { name: 'Избранное' })).getByRole('link', { name: 'Song One' })).toBeInTheDocument()
     expect(screen.getAllByRole('button', { name: 'Избранное: Song One' })[0]).toHaveAttribute('aria-pressed', 'true')
-    expect(callsTo(fetchMock, 'GET', '/v1/favorites')).toHaveLength(2)
+    expect(callsTo(fetchMock, 'GET', '/v1/favorites')).toHaveLength(1)
   })
 
   it('waits for the server before changing favorite state and reports a mutation failure', async () => {
@@ -440,7 +441,7 @@ describe('CatalogPage', () => {
     expect(historyButton).toHaveAttribute('aria-pressed', 'true')
   })
 
-  it('preserves committed state in every representation when the favorites refresh fails', async () => {
+  it('updates every representation from the confirmed mutation without reloading favorites', async () => {
     renderCatalog({
       catalog: { items: [catalogItem('p1')], next_cursor: null },
       history: { items: [{ ...catalogItem('p1'), last_opened_at: '2026-12-03T10:00:00Z' }], next_cursor: null },
@@ -455,8 +456,8 @@ describe('CatalogPage', () => {
     fireEvent.click(
       await within(screen.getByRole('region', { name: 'Недавние' })).findByRole('button', { name: 'Избранное: Song One' }),
     )
-    expect(await screen.findByText('Не удалось загрузить избранное.')).toBeInTheDocument()
-    expect(within(screen.getByRole('region', { name: 'Избранное' })).getByRole('link', { name: 'Song One' })).toBeInTheDocument()
+    expect(await within(screen.getByRole('region', { name: 'Избранное' })).findByRole('link', { name: 'Song One' })).toBeInTheDocument()
+    expect(screen.queryByText('Не удалось загрузить избранное.')).not.toBeInTheDocument()
     for (const button of screen.getAllByRole('button', { name: 'Избранное: Song One' })) {
       expect(button).toHaveAttribute('aria-pressed', 'true')
     }
@@ -589,6 +590,108 @@ describe('CatalogPage', () => {
     expect(
       await within(otherRegion).findByRole('link', { name: failed === 'favorites' ? 'History Two' : 'Favorite Two' }),
     ).toBeInTheDocument()
+  })
+
+  it('requests first library pages with the same explicit limit as appended pages', async () => {
+    const { fetchMock } = renderCatalog()
+    await screen.findByText('Каталог пуст.')
+    await waitFor(() => expect(callsTo(fetchMock, 'GET', '/v1/favorites')).toHaveLength(1))
+    expect(callsTo(fetchMock, 'GET', '/v1/favorites')[0][0]).toBe('/v1/favorites?limit=24')
+    await waitFor(() => expect(callsTo(fetchMock, 'GET', '/v1/history')).toHaveLength(1))
+    expect(callsTo(fetchMock, 'GET', '/v1/history')[0][0]).toBe('/v1/history?limit=24')
+  })
+
+  it('keeps loaded favorites depth and order when toggling favorites on later pages', async () => {
+    const fav = (id: string, title: string) => catalogItem(id, { title, is_favorite: true })
+    const { fetchMock } = renderCatalog({
+      catalog: { items: [catalogItem('n1', { title: 'Newcomer' })], next_cursor: null },
+      routes: {
+        'GET /v1/favorites': [
+          { status: 200, body: { items: [fav('f1', 'Fav One'), fav('f2', 'Fav Two')], next_cursor: 'fav-1' } },
+          { status: 200, body: { items: [fav('f1', 'Fav One')], next_cursor: 'stale' } },
+        ],
+        'GET /v1/favorites?limit=24&cursor=fav-1': {
+          status: 200,
+          body: { items: [fav('f3', 'Fav Three'), fav('f4', 'Fav Four')], next_cursor: 'fav-2' },
+        },
+        'GET /v1/favorites?limit=24&cursor=fav-2': {
+          status: 200,
+          body: { items: [fav('f5', 'Fav Five')], next_cursor: null },
+        },
+        'DELETE /v1/favorites/f3': { status: 204 },
+        'PUT /v1/favorites/n1': { status: 201 },
+      },
+    })
+    const favorites = screen.getByRole('region', { name: 'Избранное' })
+    const titles = () => within(favorites).queryAllByRole('link').map((link) => link.textContent)
+    await within(favorites).findByRole('link', { name: 'Fav Two' })
+    fireEvent.click(within(favorites).getByRole('button', { name: 'Показать ещё избранное' }))
+    await within(favorites).findByRole('link', { name: 'Fav Four' })
+
+    fireEvent.click(within(favorites).getByRole('button', { name: 'Избранное: Fav Three' }))
+    await waitFor(() => expect(titles()).toEqual(['Fav One', 'Fav Two', 'Fav Four']))
+    fireEvent.click(
+      await within(screen.getByRole('region', { name: 'Каталог' })).findByRole('button', { name: 'Избранное: Newcomer' }),
+    )
+    await waitFor(() => expect(titles()).toEqual(['Newcomer', 'Fav One', 'Fav Two', 'Fav Four']))
+    expect(screen.queryByText('Загрузка избранного…')).not.toBeInTheDocument()
+
+    fireEvent.click(within(favorites).getByRole('button', { name: 'Показать ещё избранное' }))
+    await waitFor(() => expect(titles()).toEqual(['Newcomer', 'Fav One', 'Fav Two', 'Fav Four', 'Fav Five']))
+    expect(within(favorites).queryByRole('button', { name: 'Показать ещё избранное' })).not.toBeInTheDocument()
+    expect(
+      callsTo(fetchMock, 'GET', '/v1/favorites').filter(([url]) => !String(url).includes('cursor=')),
+    ).toHaveLength(1)
+  })
+
+  it('never leaves favorites loading when loading more right after a toggle', async () => {
+    const neverRefreshed = deferred<Response>()
+    const { fetchMock } = renderCatalog({
+      routes: {
+        'GET /v1/favorites': [
+          {
+            status: 200,
+            body: {
+              items: [
+                catalogItem('p1', { title: 'Fav One', is_favorite: true }),
+                catalogItem('p2', { title: 'Fav Two', is_favorite: true }),
+              ],
+              next_cursor: 'fav-1',
+            },
+          },
+          () => neverRefreshed.promise,
+        ],
+        'GET /v1/favorites?limit=24&cursor=fav-1': {
+          status: 200,
+          body: { items: [catalogItem('p3', { title: 'Fav Three', is_favorite: true })], next_cursor: null },
+        },
+        'DELETE /v1/favorites/p1': { status: 204 },
+      },
+    })
+    const favorites = screen.getByRole('region', { name: 'Избранное' })
+    fireEvent.click(await within(favorites).findByRole('button', { name: 'Избранное: Fav One' }))
+    await waitFor(() => expect(within(favorites).queryByRole('link', { name: 'Fav One' })).not.toBeInTheDocument())
+    fireEvent.click(within(favorites).getByRole('button', { name: 'Показать ещё избранное' }))
+
+    expect(await within(favorites).findByRole('link', { name: 'Fav Three' })).toBeInTheDocument()
+    expect(within(favorites).getByRole('link', { name: 'Fav Two' })).toBeInTheDocument()
+    expect(screen.queryByText('Загрузка избранного…')).not.toBeInTheDocument()
+    const appended = callsTo(fetchMock, 'GET', '/v1/favorites').filter(([url]) => String(url).includes('cursor='))
+    expect(appended.map(([url]) => url)).toEqual(['/v1/favorites?limit=24&cursor=fav-1'])
+  })
+
+  it.each(['delete', 'clear'] as const)('moves focus to the history heading after a confirmed %s removes its trigger', async (action) => {
+    renderCatalog({
+      history: { items: [{ ...catalogItem('p1'), last_opened_at: '2026-12-03T10:00:00Z' }], next_cursor: null },
+      routes: { 'DELETE /v1/history/p1': { status: 204 }, 'DELETE /v1/history': { status: 204 } },
+    })
+    const user = userEvent.setup()
+    await user.click(
+      await screen.findByRole('button', { name: action === 'delete' ? 'Удалить из истории: Song One' : 'Очистить историю' }),
+    )
+    await user.click(screen.getByRole('button', { name: action === 'delete' ? 'Подтвердить удаление' : 'Подтвердить очистку' }))
+    expect(await screen.findByText('История открытий пока пуста.')).toBeInTheDocument()
+    await waitFor(() => expect(screen.getByRole('heading', { name: 'Недавние' })).toHaveFocus())
   })
 
   it('aborts the current load-more request on unmount', async () => {
