@@ -9,8 +9,8 @@ import { fileURLToPath } from 'node:url'
 import { expect, type APIRequestContext, type Page } from '@playwright/test'
 import type { AccompanimentMode } from '../../src/accompaniment'
 import type { Job } from '../../src/api/jobs'
-import type { RenderResult } from '../../src/api/packages'
-import type { Revision } from '../../src/api/revisions'
+import type { Package, RenderResult } from '../../src/api/packages'
+import type { Revision, RevisionSummary } from '../../src/api/revisions'
 
 const here = dirname(fileURLToPath(import.meta.url))
 export const WEB_ROOT = resolve(here, '..', '..')
@@ -263,32 +263,59 @@ export async function staffApi<T>(request: APIRequestContext, method: 'GET' | 'P
   return response.status() === 204 ? undefined as T : await response.json() as T
 }
 
-const RENDER_TIMEOUT_MS = 15 * 60_000
+/** Upper bound for one republication render (the caller may pass a shorter one). */
+export const RENDER_TIMEOUT_MS = 15 * 60_000
 
 /**
  * The package a render request published: at once when the configuration was
  * already published, otherwise by polling the render job through the staff
  * jobs list (the API has no single-job GET) until its output names the
- * package. A failed or cancelled job, or the timeout, fails the test.
+ * package. A failed or cancelled job, a succeeded job without a published
+ * package, or the timeout fails the test.
  */
-export async function waitForPublishedPackage(request: APIRequestContext, render: RenderResult): Promise<string> {
+export async function waitForPublishedPackage(request: APIRequestContext, render: RenderResult,
+  timeoutMs = RENDER_TIMEOUT_MS): Promise<string> {
   if (render.package) return render.package.id
   expect(render.job, 'a render request answers a job or a package').not.toBeNull()
   const ref = render.job!
-  const deadline = Date.now() + RENDER_TIMEOUT_MS
+  const deadline = Date.now() + timeoutMs
   for (;;) {
     const { items } = await staffApi<{ items: Job[] }>(request, 'GET', `/v1/jobs?production_id=${encodeURIComponent(ref.production_id)}`)
     const job = items.find((j) => j.id === ref.id)
     expect(job, `render job ${ref.id} is listed`).toBeDefined()
-    const out = job!.output as { published_package_id?: unknown } | null
-    if (job!.status === 'succeeded' && typeof out?.published_package_id === 'string' && out.published_package_id) {
-      return out.published_package_id
+    if (job!.status === 'succeeded') {
+      const out = job!.output as { published_package_id?: unknown } | null
+      if (typeof out?.published_package_id === 'string' && out.published_package_id) return out.published_package_id
+      throw new Error(`render job ${ref.id} succeeded without output.published_package_id`)
     }
     if (job!.status === 'failed' || job!.status === 'cancelled') {
       throw new Error(`render job ${ref.id} ${job!.status}: ${JSON.stringify(job!.error)}`)
     }
-    if (Date.now() > deadline) throw new Error(`render job ${ref.id} still ${job!.status} after ${RENDER_TIMEOUT_MS} ms`)
+    if (Date.now() > deadline) throw new Error(`render job ${ref.id} still ${job!.status} after ${timeoutMs} ms`)
     await new Promise((resolve) => setTimeout(resolve, 3000))
+  }
+}
+
+/**
+ * The recorded result brought up to the stack's actual state, so a rerun
+ * after a partial republication (child revision created, render or
+ * verification failed) still starts from the truth: the production's current
+ * revision (what a new child must extend) and its latest published package
+ * (what participants are served, with its SoundFont for synth).
+ */
+export async function resolvePublishedState(request: APIRequestContext, result: PublishedResult): Promise<PublishedResult> {
+  const revisions = await staffApi<{ items: RevisionSummary[] }>(request, 'GET', `/v1/productions/${result.productionId}/revisions`)
+  const current = revisions.items.filter((rev) => rev.current)
+  expect(current, 'exactly one current revision').toHaveLength(1)
+  const packages = await staffApi<{ items: Package[] }>(request, 'GET', `/v1/productions/${result.productionId}/packages`)
+  expect(packages.items.length, 'the production has a published package').toBeGreaterThan(0)
+  const latest = packages.items.reduce((a, b) => (b.version > a.version ? b : a))
+  expect(latest.accompaniment_mode).toBe(result.mode)
+  return {
+    ...result,
+    packageId: latest.id,
+    revisionId: current[0].id,
+    soundfontId: latest.accompaniment_mode === 'synth' ? latest.soundfont_id : null,
   }
 }
 
@@ -299,9 +326,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
  * (current) revision that only toggles the visualizer wave, rendered and
  * published in the same accompaniment mode (synth with the result's own
  * SoundFont; separated never sends one), then verified like the original.
+ * Pass a result from resolvePublishedState: its revision must be current.
  */
-export async function republishWithChangedVisualizer(request: APIRequestContext, result: PublishedResult): Promise<PublishedResult> {
+export async function republishWithChangedVisualizer(request: APIRequestContext, result: PublishedResult,
+  renderTimeoutMs = RENDER_TIMEOUT_MS): Promise<PublishedResult> {
+  if (result.mode === 'synth') expect(result.soundfontId ?? '', 'synth republication needs the result SoundFont').toMatch(UUID)
   const revision = await staffApi<Revision>(request, 'GET', `/v1/revisions/${result.revisionId}`)
+  expect(revision.current, 'republication extends the current revision').toBe(true)
   const child = await staffApi<Revision>(request, 'POST', `/v1/revisions/${revision.id}/children`, {
     base_version: revision.version,
     score: revision.score,
@@ -309,12 +340,11 @@ export async function republishWithChangedVisualizer(request: APIRequestContext,
     visualizer: { ...revision.visualizer, show_wave: !revision.visualizer.show_wave },
     change_summary: 'Participant acceptance: changed visualizer',
   })
-  if (result.mode === 'synth') expect(result.soundfontId ?? '', 'synth republication needs the result SoundFont').toMatch(UUID)
   const body = result.mode === 'synth'
     ? { reviewed: true, allow_empty_score: true, accompaniment_mode: 'synth', soundfont_id: result.soundfontId }
     : { reviewed: true, allow_empty_score: false, accompaniment_mode: 'demucs_no_vocals' }
   const render = await staffApi<RenderResult>(request, 'POST', `/v1/revisions/${child.id}/render`, body)
-  const packageId = await waitForPublishedPackage(request, render)
+  const packageId = await waitForPublishedPackage(request, render, renderTimeoutMs)
   expect(packageId).not.toBe(result.packageId)
   await verifyPackage(request, packageId, join(OUTPUT, packageId), {
     formatVersion: result.mode === 'synth' ? 1 : 2,

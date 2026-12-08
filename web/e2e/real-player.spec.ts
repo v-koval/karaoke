@@ -29,8 +29,10 @@ for (const fixture of ['ru-audio.wav', 'en-video.mp4']) {
       const video = page.locator('video')
       // The media element gets only the short-lived signed storage URL resolved
       // through the authenticated JSON route, never the cookie-protected API path.
-      await expect(video).toHaveAttribute('src', /X-Amz-Signature=/)
-      expect(await video.getAttribute('src')).not.toContain('/v1/')
+      // Compared as booleans so a failure never prints the signed URL.
+      await expect.poll(async () => /X-Amz-Signature=/.test((await video.getAttribute('src')) ?? ''),
+        { message: 'the video src is a signed storage URL' }).toBe(true)
+      expect(((await video.getAttribute('src')) ?? '').includes('/v1/'), 'the video src is not an API path').toBe(false)
       await expect.poll(() => video.evaluate((v: HTMLVideoElement) => v.readyState), { timeout: 60_000 }).toBeGreaterThanOrEqual(1)
       const duration = await video.evaluate((v: HTMLVideoElement) => v.duration)
       expect(Math.abs(duration * 1000 - r.durationMs)).toBeLessThanOrEqual(150)

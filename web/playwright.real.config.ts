@@ -14,6 +14,11 @@ import { defineConfig, devices } from '@playwright/test'
 const url = process.env.KARAOKE_REAL_URL
 if (!url) throw new Error('KARAOKE_REAL_URL is required (see docs/operations.md, "Real acceptance")')
 
+// Defense in depth for local runs: Playwright skips the page snapshot it
+// otherwise writes into a failed test's error-context.md (page text there can
+// include a displayed temporary password). test-results is never uploaded.
+process.env.PLAYWRIGHT_NO_COPY_PROMPT ??= '1'
+
 const launch = (env: string) => (process.env[env] ? { launchOptions: { executablePath: process.env[env] } } : {})
 
 export default defineConfig({
@@ -27,7 +32,13 @@ export default defineConfig({
   expect: { timeout: 15_000 },
   // Bounded actions: a missing control fails fast instead of waiting for the
   // long pipeline test timeout.
-  use: { baseURL: url, trace: 'retain-on-failure', actionTimeout: 30_000, navigationTimeout: 60_000 },
+  // No trace, screenshot or video: these runs type the admin and generated
+  // participant passwords, show a temporary password, post proof-of-work
+  // nonces and load signed storage URLs, and every such artifact would record
+  // them. Failures are diagnosed from the list reporter and the stack logs.
+  use: {
+    baseURL: url, trace: 'off', screenshot: 'off', video: 'off', actionTimeout: 30_000, navigationTimeout: 60_000,
+  },
   projects: [
     { name: 'real-setup', testMatch: /real-setup\.spec\.ts/ },
     {

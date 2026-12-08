@@ -148,7 +148,9 @@ for (const fx of FIXTURES) {
       await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentTime), { timeout: 30_000 }).toBeGreaterThan(0.2)
       if (mode === 'synth') {
         await preview.getByRole('radio', { name: 'Оригинал с вокалом', exact: true }).check()
-        await expect.poll(() => audio.evaluate((a: HTMLAudioElement) => a.currentSrc), { timeout: 30_000 }).toContain('/sources/')
+        // A boolean, so a failure never prints the signed source URL.
+        await expect.poll(async () => new URL(await audio.evaluate((a: HTMLAudioElement) => a.currentSrc || 'about:blank')).pathname.includes('/sources/'),
+          { timeout: 30_000, message: 'the original-with-vocals preview plays the source' }).toBe(true)
       }
       await audio.evaluate((a: HTMLAudioElement) => a.pause())
 
