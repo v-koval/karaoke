@@ -48,6 +48,10 @@ var catalogIntegrationTests = []string{
 	"TestCatalogTraversalExpiryAndCleanup",
 	"TestCatalogDefaultAndMaximumLimits",
 	"TestCatalogListByProductionsUsesLatestProjection",
+	"TestCatalogTraversalsCappedPerUser",
+	"TestCatalogSinglePageResultIsNotPersisted",
+	"TestCatalogTraversalJanitorDrainsAllBatches",
+	"TestCatalogSweepAllTraversalsStopsOnCancel",
 }
 
 func randHex(n int) string {

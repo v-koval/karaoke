@@ -19,6 +19,12 @@ func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: po
 const (
 	traversalTTL          = time.Hour
 	traversalCleanupLimit = 100
+	// traversalsPerUser caps stored snapshots per user, so looping on the first
+	// catalog page cannot grow catalog_traversals without bound. Starting a new
+	// traversal evicts the user's oldest beyond this count; the five most recent
+	// cursors (e.g. a few tabs or filter changes) keep working, and a client
+	// holding an evicted cursor gets invalid_cursor and restarts from page 1.
+	traversalsPerUser = 5
 )
 
 const latestPackageLateral = `JOIN LATERAL (
@@ -108,6 +114,8 @@ func newTraversalID() (string, error) {
 // insertTraversalPage persists every matching item and reads the first page in
 // one statement/implicit transaction. Its single MVCC statement snapshot keeps
 // late-committing publications out regardless of their created_at values.
+// Persistence is bounded: single-page results are not stored and each user
+// keeps at most traversalsPerUser traversals (see the const block).
 func (r *Repository) insertTraversalPage(ctx context.Context, actorID, traversalID string,
 	filter ListFilter, fingerprint string) (ListResult, error) {
 	args := []any{actorID, traversalID, fingerprint, time.Now().UTC().Add(traversalTTL)}
@@ -127,26 +135,42 @@ func (r *Repository) insertTraversalPage(ctx context.Context, actorID, traversal
 		where = append(where, `(lower(p.title) LIKE '%' || `+placeholder+` || '%' ESCAPE '\' OR `+
 			`lower(p.artist) LIKE '%' || `+placeholder+` || '%' ESCAPE '\')`)
 	}
-	query := `WITH traversal AS (
-INSERT INTO catalog_traversals(id,user_id,filter_fingerprint,items,expires_at)
-SELECT $2::uuid, $1::uuid, $3, COALESCE(jsonb_agg(jsonb_build_object(
+	query := `WITH snapshot AS (
+SELECT COALESCE(jsonb_agg(jsonb_build_object(
   'production_id', p.id::text, 'title', p.title, 'artist', p.artist, 'language', p.language,
   'duration_ms', latest.duration_ms, 'accompaniment_mode', latest.accompaniment_mode,
   'published_at', latest.created_at, 'is_favorite', (fav.user_id IS NOT NULL)
-)), '[]'::jsonb), $4::timestamptz` + latestPackageProjection
+)), '[]'::jsonb) AS items, count(*) AS total` + latestPackageProjection
 	if len(where) != 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
-	query += ` RETURNING id,user_id,filter_fingerprint,items,expires_at
+	// A result that fits on the first page has no next cursor, so nothing is
+	// persisted for it. Otherwise the new traversal replaces the user's oldest
+	// ones beyond traversalsPerUser. Every CTE shares one statement snapshot, so
+	// the DELETE sees only pre-existing rows and keeps the newest
+	// traversalsPerUser-1 of them next to the new one.
+	query += `), traversal AS (
+INSERT INTO catalog_traversals(id,user_id,filter_fingerprint,items,expires_at)
+SELECT $2::uuid, $1::uuid, $3, s.items, $4::timestamptz FROM snapshot s WHERE s.total > ` + argument(filter.Limit) + `
+RETURNING id
+), pruned AS (
+DELETE FROM catalog_traversals old
+WHERE old.user_id = $1::uuid AND EXISTS (SELECT 1 FROM traversal) AND old.id IN (
+  SELECT id FROM catalog_traversals WHERE user_id = $1::uuid
+  ORDER BY created_at DESC, id DESC OFFSET ` + fmt.Sprint(traversalsPerUser-1) + `
+)
 ) SELECT ` + traversalEntryColumns + `
-FROM traversal t CROSS JOIN LATERAL ` + traversalEntryTypes + `
-WHERE t.user_id=$1::uuid AND t.id=$2::uuid AND t.filter_fingerprint=$3 AND t.expires_at > statement_timestamp()`
+FROM snapshot t CROSS JOIN LATERAL ` + traversalEntryTypes
 	query += traversalOrderAndLimit(filter, argument)
 	rows, err := r.pool.Query(ctx, query, args...)
 	if err != nil {
 		return ListResult{}, err
 	}
-	return scanTraversalRows(rows, traversalID, filter)
+	result, err := scanTraversalRows(rows, traversalID, filter)
+	if err == nil && result.NextCursor == nil {
+		result.TraversalID = "" // nothing was persisted
+	}
+	return result, err
 }
 
 type queryer interface {
