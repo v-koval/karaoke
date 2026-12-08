@@ -1,39 +1,25 @@
-import { expect, test, type BrowserContext, type Locator, type Page } from '@playwright/test'
+import { expect, test, type Locator, type Page } from '@playwright/test'
 import {
   FakeParticipantApi,
-  FORBIDDEN_PARTICIPANT_PATH,
   NIGHT_CITY,
   PARTICIPANT_PASSWORD,
   STAR,
   STORAGE_ORIGIN,
+  forbiddenParticipantRequests,
   isCanonicalNonce,
+  login,
+  watchErrors,
 } from './support/fakeParticipantApi'
 
 // Participant acceptance against the production build: the real registration
 // Web Worker (hash-wasm) solves difficulty-18 challenges, the catalog, library
 // and player talk to a stateful fake of the Go API (fakeParticipantApi.ts),
 // and the video takes the real network path to the range-serving storage
-// stand-in (storage-server.mjs) on another origin. Only the cross-origin
-// words.json is answered by the fake, with test CORS headers.
+// stand-in (storage-server.mjs) on another origin. Only the words.json on
+// that same storage origin is answered by the fake, with test CORS headers.
 
 // Difficulty 18 is solved for real in the browser; one solve can take seconds.
 const REGISTRATION_TIMEOUT_MS = 150_000
-
-/**
- * Page errors and console errors. The anonymous session probe (GET
- * /v1/auth/me answered 401 before login) is expected and not collected.
- */
-function watchErrors(page: Page) {
-  const errors: string[] = []
-  page.on('pageerror', (err) => errors.push(`pageerror: ${err.message}`))
-  page.on('console', (msg) => {
-    if (msg.type() !== 'error') return
-    const at = msg.location().url
-    if (/\b401\b/.test(msg.text()) && at && new URL(at).pathname === '/v1/auth/me') return
-    errors.push(`console: ${msg.text()} (${at})`)
-  })
-  return errors
-}
 
 const videoTime = (page: Page) => page.locator('video').evaluate((v: HTMLVideoElement) => v.currentTime)
 const catalogRows = (page: Page) => page.getByRole('region', { name: 'Каталог' }).getByRole('listitem')
@@ -66,13 +52,6 @@ async function register(page: Page, email: string) {
   await page.getByRole('button', { name: 'Зарегистрироваться' }).click()
 }
 
-async function login(page: Page, email: string, password: string) {
-  await page.goto('/login')
-  await page.getByLabel('Электронная почта').fill(email)
-  await page.getByLabel('Пароль').fill(password)
-  await page.getByRole('button', { name: 'Войти' }).click()
-}
-
 /** Presses Tab (or Shift+Tab) until the target holds focus; fails if it is not reachable by keyboard. */
 async function tabTo(page: Page, target: Locator, key: 'Tab' | 'Shift+Tab' = 'Tab', max = 40) {
   for (let i = 0; i < max; i++) {
@@ -83,8 +62,9 @@ async function tabTo(page: Page, target: Locator, key: 'Tab' | 'Shift+Tab' = 'Ta
 }
 
 function assertNetworkHygiene(api: FakeParticipantApi, appOrigin: string) {
-  const forbidden = api.browserRequests.filter((u) => FORBIDDEN_PARTICIPANT_PATH.test(new URL(u).pathname))
+  const forbidden = forbiddenParticipantRequests(api.browserRequests, appOrigin)
   expect(forbidden, 'no staff package, source, revision, manifest, stem, SoundFont or ZIP request').toEqual([])
+  expect(api.nonProbeCalls('participant'), 'participants use no staff API').toEqual([])
   const thirdParty = api.browserRequests.filter((u) => {
     const url = new URL(u)
     if (url.protocol === 'data:' || url.protocol === 'blob:') return false
@@ -96,18 +76,17 @@ function assertNetworkHygiene(api: FakeParticipantApi, appOrigin: string) {
 
 test.describe('participant catalog', () => {
   let api: FakeParticipantApi
-  let context: BrowserContext
 
-  test.beforeEach(async ({ context: ctx }) => {
+  test.beforeEach(async ({ context }) => {
     api = new FakeParticipantApi()
-    context = ctx
-    await api.install(context)
+    await api.install(context, 'participant')
   })
 
   test('register, browse, play the latest package, keep favorites and history across a republish', async ({ page, baseURL }) => {
     test.setTimeout(REGISTRATION_TIMEOUT_MS + 90_000)
     await page.setViewportSize({ width: 1280, height: 900 })
-    const errors = watchErrors(page)
+    const historyFailure = { method: 'POST', path: `/v1/history/${NIGHT_CITY}`, status: 500 }
+    const errors = watchErrors(page, [historyFailure])
     const email = 'singer@example.test'
 
     // 1. Registration with the bundled Worker/WASM proof-of-work.
@@ -161,6 +140,11 @@ test.describe('participant catalog', () => {
     await expect(page.locator('video')).toHaveAttribute('src', new RegExp(`^${STORAGE_ORIGIN}/storage/final\\.mp4\\?X-Amz-Signature=e2e&pkg=${v1}&`))
     await expect(page.getByRole('region', { name: 'Субтитры' })).toContainText('Раз')
     await expectPlays(page)
+    // Deterministic caption check: paused inside the first word (0-1 s).
+    await page.locator('video').evaluate((v: HTMLVideoElement) => {
+      v.pause()
+      v.currentTime = 0.5
+    })
     await expect(page.locator('[data-word][data-state="active"]')).toHaveText('Раз')
     await expect(page.getByText('историю обновить не удалось')).toHaveCount(0)
 
@@ -180,6 +164,7 @@ test.describe('participant catalog', () => {
     await expect(page).toHaveURL(new RegExp(`/catalog/${NIGHT_CITY}$`))
     await expect(page.getByText('Песня воспроизводится, но историю обновить не удалось.')).toBeVisible()
     await expectPlays(page)
+    expect(errors.failures).toContainEqual(historyFailure)
     expect(api.historyOf(email)).toEqual([STAR])
 
     // 5. Republish v1 -> v2: the same stable URL now opens the new package.
@@ -203,20 +188,24 @@ test.describe('participant catalog', () => {
     // 7. Only the participant surface and the two signed files were requested.
     assertNetworkHygiene(api, new URL(baseURL!).origin)
     expect(api.browserRequests.some((u) => u.startsWith(`${STORAGE_ORIGIN}/storage/final.mp4`))).toBe(true)
+    expect(api.wordsRequests.length).toBeGreaterThan(0)
     expect(api.wordsRequests.every((r) => r.origin === new URL(baseURL!).origin)).toBe(true)
-    expect(errors.filter((e) => !e.includes('500'))).toEqual([])
+    expect(errors.unexpected()).toEqual([])
   })
 
   test('registration retries an invalid challenge and honours Retry-After on 429', async ({ page, baseURL }) => {
     test.setTimeout(2 * REGISTRATION_TIMEOUT_MS + 30_000)
-    const errors = watchErrors(page)
-    api.rateLimitNextChallenge(2)
+    const rateLimited = { method: 'POST', path: '/v1/auth/register/challenge', status: 429 }
+    const invalidChallenge = { method: 'POST', path: '/v1/auth/register', status: 400 }
+    const errors = watchErrors(page, [rateLimited, invalidChallenge])
+    api.rateLimitNextChallenge(4)
     await register(page, 'retry@example.test')
 
     // 429 with Retry-After: a countdown, then a retry becomes possible.
-    await expect(page.getByRole('alert')).toHaveText(/Слишком много попыток\. Повторите через [12] с\./)
+    await expect(page.getByRole('alert')).toHaveText(/Слишком много попыток\. Повторите через [1-4] с\./)
     await expect(page.getByRole('button', { name: 'Повторить позже' })).toBeDisabled()
-    await expect(page.getByRole('button', { name: 'Повторить', exact: true })).toBeEnabled({ timeout: 5_000 })
+    await expect(page.getByRole('button', { name: 'Повторить', exact: true })).toBeEnabled({ timeout: 10_000 })
+    expect(errors.failures).toContainEqual(rateLimited)
     expect(api.challenges).toHaveLength(0)
 
     // The next challenge expires before it is used: invalid_challenge, then a fresh one succeeds.
@@ -233,15 +222,20 @@ test.describe('participant catalog', () => {
       [api.challenges[1].challenge_id, 201],
     ])
     for (const r of api.registrations) expect(isCanonicalNonce(r.challenge, r.nonce, 18)).toBe(true)
+    // The expired challenge was refused without being consumed; the fresh one was consumed.
+    expect(api.challenges.map((c) => c.consumed)).toEqual([false, true])
+    expect(errors.failures).toContainEqual(invalidChallenge)
     expect(api.userByEmail('retry@example.test')?.role).toBe('participant')
     assertNetworkHygiene(api, new URL(baseURL!).origin)
-    expect(errors.filter((e) => !/\b(400|429)\b/.test(e))).toEqual([])
+    expect(errors.unexpected()).toEqual([])
   })
 
   test('history single delete and clear, then a forced password change keeps the library', async ({ page, baseURL }) => {
     test.setTimeout(120_000)
     await page.setViewportSize({ width: 1280, height: 900 })
-    const errors = watchErrors(page)
+    const gatedCatalog = { method: 'GET', path: '/v1/catalog', status: 403 }
+    const wrongCurrent = { method: 'POST', path: '/v1/auth/password/change', status: 401 }
+    const errors = watchErrors(page, [gatedCatalog, wrongCurrent])
     const email = 'library@example.test'
     const productions = api.productionIds()
     const [a, b, c] = [STAR, NIGHT_CITY, productions.find((id) => id !== STAR && id !== NIGHT_CITY)!]
@@ -282,10 +276,12 @@ test.describe('participant catalog', () => {
     await expect(page).toHaveURL(/\/account\/password$/)
     const gated = await page.evaluate(async () => (await fetch('/v1/catalog?q=&language=&accompaniment_mode=&sort=newest&limit=24')).status)
     expect(gated).toBe(403)
+    expect(errors.failures).toContainEqual(gatedCatalog)
     await page.getByLabel('Текущий пароль').fill('wrong-password-0000')
     await page.getByLabel('Новый пароль').fill('Final-Password-0001')
     await page.getByRole('button', { name: 'Сменить пароль' }).click()
     await expect(page.getByRole('alert')).toHaveText('Текущий пароль неверен. Повторите попытку.')
+    expect(errors.failures).toContainEqual(wrongCurrent)
     await page.getByLabel('Текущий пароль').fill(temporary)
     await page.getByRole('button', { name: 'Сменить пароль' }).click()
     await expect(page).toHaveURL(/\/catalog$/)
@@ -294,7 +290,7 @@ test.describe('participant catalog', () => {
     expect(api.favoritesOf(email)).toEqual([a])
 
     assertNetworkHygiene(api, new URL(baseURL!).origin)
-    expect(errors.filter((e) => !/\b(401|403)\b/.test(e))).toEqual([])
+    expect(errors.unexpected()).toEqual([])
   })
 
   test('catalog, library and player work from the keyboard', async ({ page, baseURL }) => {
@@ -343,7 +339,7 @@ test.describe('participant catalog', () => {
     await expect(page.getByRole('button', { name: 'Пауза' })).toBeFocused()
 
     assertNetworkHygiene(api, new URL(baseURL!).origin)
-    expect(errors).toEqual([])
+    expect(errors.unexpected()).toEqual([])
   })
 
   for (const width of [360, 768, 1440]) {
@@ -373,7 +369,7 @@ test.describe('participant catalog', () => {
       expect(captions!.x + captions!.width).toBeLessThanOrEqual(width)
 
       assertNetworkHygiene(api, new URL(baseURL!).origin)
-      expect(errors).toEqual([])
+      expect(errors.unexpected()).toEqual([])
     })
   }
 })
