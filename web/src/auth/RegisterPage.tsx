@@ -3,6 +3,7 @@ import { Navigate } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { issueRegistrationChallenge } from '../api/identity'
 import { useAuth } from './AuthProvider'
+import { defaultRouteFor } from './LoginPage'
 import { solveRegistrationChallengeInWorker, WorkerUnavailableError, type CancellablePromise } from './registrationPowClient'
 
 type Phase = 'challenge' | 'solving' | 'registering' | null
@@ -12,7 +13,7 @@ function characterCount(value: string): number {
 }
 
 export function RegisterPage() {
-  const { register } = useAuth()
+  const { state, register } = useAuth()
   const [email, setEmail] = useState('')
   const [password, setPassword] = useState('')
   const [emailError, setEmailError] = useState<string | null>(null)
@@ -131,6 +132,8 @@ export function RegisterPage() {
   }
 
   if (complete) return <Navigate to="/catalog" replace />
+  // Like the login page, an already signed-in user never sees the registration form.
+  if (state.status === 'authenticated' && !submitting) return <Navigate to={defaultRouteFor(state.user)} replace />
 
   const progress =
     phase === 'challenge'

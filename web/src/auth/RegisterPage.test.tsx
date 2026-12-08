@@ -352,4 +352,33 @@ describe('RegisterPage', () => {
     expect(screen.getByText('person')).toBeInTheDocument()
     expect(callsTo(fetchMock, 'GET', '/v1/productions')).toHaveLength(0)
   })
+  it.each([
+    ['participant', participant, 'Каталог'],
+    ['staff', { ...participant, id: 'user-2', email: 'editor@example.com', role: 'editor' }, 'Постановки'],
+  ])('redirects an already signed-in %s to their default route', async (_name, me, heading) => {
+    const fetchMock = stubFetch({ 'GET /v1/auth/me': { status: 200, body: me } })
+    const router = createMemoryRouter(
+      [
+        {
+          element: (
+            <AuthProvider>
+              <Outlet />
+            </AuthProvider>
+          ),
+          children: [
+            { path: '/register', element: <RegisterPage /> },
+            { path: '/catalog', element: <h1>Каталог</h1> },
+            { path: '/productions', element: <h1>Постановки</h1> },
+          ],
+        },
+      ],
+      { initialEntries: ['/register'] },
+    )
+    render(<RouterProvider router={router} />)
+
+    expect(await screen.findByRole('heading', { name: heading })).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe(heading === 'Каталог' ? '/catalog' : '/productions')
+    expect(screen.queryByRole('heading', { name: 'Регистрация' })).not.toBeInTheDocument()
+    expect(callsTo(fetchMock, 'POST', '/v1/auth/register/challenge')).toHaveLength(0)
+  })
 })
