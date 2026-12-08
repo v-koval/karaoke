@@ -484,8 +484,8 @@ C="docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.internet
 **Prerequisite, step 0: switch to the Internet network** (existing stacks
 started without the override only; fresh installs skip it). Configure Caddy
 (`deploy/Caddyfile.example`, see [Internet deployment](#internet-deployment))
-and DNS first; from step 0 on, the venue is reached only through HTTPS. It runs the
-current, pre-upgrade images and changes nothing but the network, so it is a
+and DNS first; from step 0 on, the venue is reached only through HTTPS. Step 0
+runs the current, pre-upgrade images and changes nothing but the network, so it is a
 short, separate outage before the upgrade proper. First add the
 production-env block from [Internet deployment](#internet-deployment) to the
 env file (the pre-upgrade API ignores the participant variables). Then:
@@ -624,7 +624,15 @@ Firefox/WebKit playback for every fixture/mode result (17 tests including
 SoundFont setup).
 
 The `real-participant` project (`web/e2e/real-participant.spec.ts`) runs after
-`real-chromium`, and the Firefox/WebKit projects depend on it. For each
+`real-chromium`, and `real-firefox`/`real-webkit` depend on it: a local full
+run (`npm run test:e2e:real`) therefore plays the packages the participant
+flows republished in Firefox and WebKit, and those browsers run only after the
+participant flows pass. Each flow first resolves its starting point from the
+staff API, not from `packages.json`: the production's current revision (the
+one a new child must extend) and its latest published package (what
+participants are served, with its SoundFont for synth). A rerun after an
+interrupted republication (child revision created, render or verification
+failed) therefore starts from the real state. For each
 published result it uses separate staff and participant browser contexts and
 participant credentials generated in memory: registration through the real
 proof-of-work endpoint, catalog search, playback of the latest package with
@@ -643,10 +651,29 @@ durations, word timing and stages (the revision and SoundFont IDs come from
 the staff package), never passwords, temporary passwords, signed URLs,
 challenges or nonces. Playwright's `--grep` does not filter dependency
 projects, so a per-fixture run selects `real-participant` in its own
-`--no-deps` command after setup and Chromium, as the workflow does. Each flow
-creates one participant; the defaults of
-[the rate limits](#registration-proof-of-work-and-rate-limits) allow a full
-run from one address.
+`--no-deps` command after setup and Chromium, as the workflow does. A test
+gets 25 minutes: the republication render may use at most 15 of them, and
+less when registration and the first playback took long, so that 5 minutes
+always remain for verification, the second playback and the account flow.
+
+Rate limits: a full run makes 4 registrations and issues 4 challenges from one
+address, against the per-IP defaults of 20 registrations and 30 challenges per
+hour ([rate limits](#registration-proof-of-work-and-rate-limits)), so about 5
+full local runs (or 5 reruns of `real-participant`) fit in one hour. Login
+limits are not a concern: each flow fails at most two participant logins and
+successful logins clear their keys. Restarting the API resets all counters.
+
+Artifacts: the real config turns traces, screenshots and videos off, because
+these runs type the admin and generated participant passwords, display a
+temporary password, post proof-of-work nonces and load signed storage URLs.
+Assertions never print a password or a signed URL (they compare secrets as
+booleans and reduce URLs to origin and path). A failed test leaves only an
+`error-context.md` (test name, error message and test source) under
+`web/e2e/.output/real/test-results`; the real config sets
+`PLAYWRIGHT_NO_COPY_PROMPT=1`, so Playwright adds no page snapshot to it. The
+directory stays on the machine that ran the tests and the workflow never
+uploads it. `packages.json` and the verified package copies in
+`web/e2e/.output/real` hold no credentials.
 
 ```sh
 python scripts/generate_fixtures.py
@@ -687,12 +714,16 @@ docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-
 
 `.github/workflows/acceptance.yml` runs the same matrix nightly and on manual
 dispatch as two per-fixture jobs. Each job runs both accompaniment modes with a
-340-minute ceiling (below GitHub's 360-minute job cap) and uploads diagnostics
-under a fixture-unique name. Browser acceptance is not skipped merely because
+350-minute ceiling (below GitHub's 360-minute job cap: 2×40 API, 2×(40+25)
+Chromium, 2×25 participant and 90 setup/recovery minutes) and uploads
+diagnostics under a fixture-unique name. Browser acceptance is not skipped merely because
 separated mode exists. The manual `score_transcriber=mr_mt3` choice remains an
 experimental score-transcriber selection independent of accompaniment mode.
-Failure artifacts contain stack logs and browser diagnostics only, never
-working stems, private MinIO credentials or downloaded user/package media.
+The failure artifact contains exactly one file, the API and worker logs
+(`stack.log`): no Playwright test-results, traces, screenshots, videos or
+error-context snapshots, and never passwords, temporary passwords, challenges,
+nonces, signed URLs, working stems, private MinIO credentials or downloaded
+user/package media.
 Fast push/PR CI does not run this slow workflow.
 
 ### Historical format-1 environment and results
