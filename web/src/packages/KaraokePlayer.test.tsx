@@ -653,6 +653,41 @@ describe('play requested before the video is ready', () => {
   })
 })
 
+describe('staff adapter over the shared playback core', () => {
+  const OTHER = '8d7c6b5a-4938-4726-9b5c-4d3e2f1a0b9c'
+  const OTHER_SRC = 'http://storage.example/karaoke/packages/q/final.mp4?X-Amz-Signature=other'
+
+  it('does not restart loading on an unrelated re-render with the same package', async () => {
+    const { fetchMock, rerender } = await open()
+    rerender(<KaraokePlayer packageId={PKG} />)
+    await settle()
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/video/final.mp4`)).toHaveLength(1)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/files/lyrics/words.json`)).toHaveLength(1)
+  })
+
+  it('starts a different package from zero, paused, with its own words', async () => {
+    const { fetchMock, rerender } = await open({
+      [`GET /v1/packages/${OTHER}/file-url/video/final.mp4`]: signed(OTHER_SRC),
+      [`GET /v1/packages/${OTHER}/files/lyrics/words.json`]: { status: 200, body: LYRICS },
+    })
+    act(() => video().dispatchEvent(new Event('loadedmetadata')))
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    at(3.7)
+    rerender(<KaraokePlayer packageId={OTHER} />)
+    await settle()
+    expect(video().getAttribute('src')).toBe(OTHER_SRC)
+    expect(video().currentTime).toBe(0)
+    expect(video().paused).toBe(true)
+    expect(screen.getByRole('button', { name: 'Воспроизвести' })).toBeInTheDocument()
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${OTHER}/files/lyrics/words.json`)).toHaveLength(1)
+    const play = vi.mocked(HTMLMediaElement.prototype.play)
+    play.mockClear()
+    act(() => video().dispatchEvent(new Event('loadedmetadata')))
+    expect(video().currentTime).toBe(0)
+    expect(play).not.toHaveBeenCalled()
+  })
+})
+
 describe('package player page', () => {
   const PACKAGE: Package = {
     id: PKG, production_id: PRODUCTION, revision_id: REV, version: 2, render_config_hash: 'h'.repeat(64),

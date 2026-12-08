@@ -7,6 +7,7 @@ import { PasswordGate } from './auth/PasswordGate'
 import { RequireStaff } from './auth/RequireStaff'
 import { RequireUser } from './auth/RequireUser'
 import { CatalogPage } from './catalog/CatalogPage'
+import { ParticipantPlayerPage } from './catalog/ParticipantPlayerPage'
 import { EditorPage } from './editor/EditorPage'
 import { PackagePlayerPage } from './packages/KaraokePlayer'
 import { PackagesPage } from './packages/PackagesPage'
@@ -133,7 +134,10 @@ export const routes: RouteObject[] = [
             </RequireUser>
           </PasswordGate>
         ),
-        children: [{ index: true, element: <CatalogPage /> }],
+        children: [
+          { index: true, element: <CatalogPage /> },
+          { path: ':productionId', element: <ParticipantPlayerPage /> },
+        ],
       },
       {
         element: (

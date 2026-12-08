@@ -191,10 +191,16 @@ describe('LoginPage', () => {
     else expect(screen.queryByRole('link', { name: 'Участники' })).not.toBeInTheDocument()
   })
 
-  it('does not mount the participant player route before Task 12', async () => {
-    const fetchMock = stubFetch({ 'GET /v1/auth/me': { status: 200, body: participant }, ...catalogRoutes })
+  it('mounts the participant player route for a signed-in participant', async () => {
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 200, body: participant },
+      ...catalogRoutes,
+      'GET /v1/catalog/p1/player': { status: 404, body: { code: 'not_found', message: 'x' } },
+      'POST /v1/history/p1': { status: 200, body: { production_id: 'p1', last_opened_at: '2026-12-03T10:00:00Z' } },
+    })
     renderApp('/catalog/p1')
-    expect(await screen.findByText('Страница не найдена.')).toBeInTheDocument()
-    expect(callsTo(fetchMock, 'GET', '/v1/catalog/p1/player')).toHaveLength(0)
+    expect(await screen.findByText(/Песня не найдена/)).toBeInTheDocument()
+    expect(screen.queryByText('Страница не найдена.')).toBeNull()
+    expect(callsTo(fetchMock, 'GET', '/v1/catalog/p1/player')).toHaveLength(1)
   })
 })
