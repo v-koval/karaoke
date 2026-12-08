@@ -28,8 +28,10 @@ karaoke.example.com {
 # Public S3 endpoint (KARAOKE_S3_PUBLIC_ENDPOINT=https://s3.karaoke.example.com).
 # Signed URLs cover the Host header, which reverse_proxy passes unchanged.
 s3.karaoke.example.com {
-	@minio_admin path /minio/admin/* /minio/v2/metrics/*
-	respond @minio_admin 404
+	# MinIO's own API (admin, metrics, health); browsers only use path-style
+	# /<bucket>/<key> URLs, and MinIO reserves the bucket name "minio".
+	@minio path /minio /minio/*
+	respond @minio 404
 	reverse_proxy 127.0.0.1:9100
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 }

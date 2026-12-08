@@ -327,8 +327,15 @@ $C up -d --build
 ```
 
 The override changes only the Compose default network (a pinned subnet and
-gateway), so the [Backup and restore](#backup-and-restore) commands work the
-same with this `$C` or with the base file alone.
+gateway), but Compose compares that network with the one that exists: a
+command run with this `$C` against a stack whose `karaoke_default` network
+was created without the override fails or recreates the network, stopping
+the running services. So use exactly one set of files per stack: a stack
+started without the override keeps the base-file `C` from
+[Backup and restore](#backup-and-restore) until it is switched (step 0 of
+[Participant upgrade](#participant-upgrade-migrations-810)); from then on
+every command, the backup and restore commands included, uses this `$C`.
+Fresh installs start with this `$C` and never need the switch.
 
 `deploy/Caddyfile.example` is a complete Caddy configuration. Replace both
 `karaoke.example.com` and `s3.karaoke.example.com` with DNS names the venue
@@ -338,7 +345,9 @@ the one you choose must serve HTTPS for a year. Caddy obtains the
 certificates, terminates TLS, redirects HTTP to HTTPS and adds HSTS. It
 answers 404 for `/internal/*` (the worker reaches the API directly as
 `http://api:8080` on the Compose network, never through Caddy) and for
-MinIO's `/minio/admin/*` and `/minio/v2/metrics/*`. The API (`127.0.0.1:8080`)
+all of MinIO's own `/minio/*` API (admin, metrics, health; signed browser
+URLs are path-style `/<bucket>/<key>`, and the healthchecks call MinIO's port
+directly). The API (`127.0.0.1:8080`)
 and the MinIO S3 API (`127.0.0.1:9100`) stay on loopback; PostgreSQL
 (loopback `15433`) and the MinIO console (loopback `9101`) are never published
 or proxied. Only host ports 80 and 443 are open to the Internet.
@@ -403,8 +412,8 @@ Docker Engine on Linux.
 
 An existing stack whose network was created without the override keeps its
 old subnet (Compose then reports a network configuration mismatch). Switch it
-deliberately: `$C down` **without** `-v` (containers and the network are
-removed, the named volumes are kept), then `$C up -d`.
+deliberately and on its own, before anything else touches it: step 0 of
+[Participant upgrade](#participant-upgrade-migrations-810).
 
 Proxy trust in the API: the client address is the socket peer. Only when the
 peer is inside `TRUSTED_PROXIES` (Compose `KARAOKE_TRUSTED_PROXIES`) does the
@@ -465,20 +474,45 @@ never its value or any secret.
 
 ## Participant upgrade (migrations 8–10)
 
-Apply in exactly this order, with `C` from
-[Internet deployment](#internet-deployment):
+Two `C` definitions appear below; each command says which one it uses:
+
+```sh
+C_BASE="docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env"
+C="docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.internet.yml --env-file /secure/karaoke.env"
+```
+
+**Prerequisite, step 0: switch to the Internet network** (existing stacks
+started without the override only; fresh installs skip it). It runs the
+current, pre-upgrade images and changes nothing but the network, so it is a
+short, separate outage before the upgrade proper. First add the
+production-env block from [Internet deployment](#internet-deployment) to the
+env file (the pre-upgrade API ignores the participant variables). Then:
+
+```sh
+$C_BASE down                 # WITHOUT -v: containers and the old network go, volumes stay
+$C up -d --no-build          # same images, network 172.30.0.0/24 (or your KARAOKE_NETWORK_SUBNET)
+$C ps                        # all healthy, minio-init exited 0
+docker network inspect karaoke_default --format '{{(index .IPAM.Config 0).Gateway}}'   # = KARAOKE_NETWORK_GATEWAY
+```
+
+and run the loopback-only port check (`$C ps --format …`, `ss -ltnp …`) from
+[Internet deployment](#internet-deployment). The client-attribution probe
+cannot pass yet: the pre-upgrade API keys its limits on the socket address
+and has no `TRUSTED_PROXIES`, so the probe belongs to step 5. From here on
+every command uses `C` (the override), never `C_BASE`.
+
+Then apply the upgrade in exactly this order, all with `C`:
 
 1. Create and verify the PostgreSQL + bucket backup from
-   [Backup and restore](#backup-and-restore) (dump and `mc mirror` together;
-   check the dump with `pg_restore --list` and the mirrored object count).
-   Keep the pair: it is the only way back to the pre-participant schema.
-   Then keep the running images for rollback, because `build` reuses the
-   image names (`KARAOKE_API_IMAGE`, default `karaoke-api:local`;
-   `KARAOKE_WORKER_IMAGE`, default `karaoke-worker:local`; use your values
-   if the env file sets them):
+   [Backup and restore](#backup-and-restore), with `C` in place of that
+   section's base-file `C` (dump and `mc mirror` together; check the dump
+   with `pg_restore --list` and the mirrored object count). Keep the pair: it
+   is the only way back to the pre-participant schema. Then keep the images
+   the running containers use for rollback, because `build` reuses the image
+   names:
    ```sh
-   docker image tag karaoke-api:local karaoke-api:pre-participants
-   docker image tag karaoke-worker:local karaoke-worker:pre-participants
+   docker image tag "$(docker inspect -f '{{.Image}}' "$($C ps -q api)")" karaoke-api:pre-participants
+   docker image tag "$(docker inspect -f '{{.Image}}' "$($C ps -q worker)")" karaoke-worker:pre-participants
    ```
 2. Ensure the database role may create the `pg_trgm` extension (the default
    Compose role owns the database and may; with a restricted role run
@@ -499,8 +533,7 @@ Apply in exactly this order, with `C` from
    The old API keeps working on the additive schema.
 4. Recreate the API and worker without deleting volumes
    (`$C up -d --no-build api worker`; never `down -v`). Worker behaviour is
-   unchanged. When this is the switch to the Internet override, recreate the
-   network as described above (`$C down` without `-v`, then `$C up -d`).
+   unchanged; the network is not touched again (step 0 already switched it).
 5. Verify: `GET /healthz` over HTTPS, admin login, a participant registration
    in a browser, playback of a v1 (synth) and a v2 (separated) package, signed
    media URLs that start with `https://` and the S3 name, the loopback-only
@@ -523,9 +556,13 @@ Apply in exactly this order, with `C` from
    upgraded database: it only drops objects contained in the dump, so the
    participant tables and the `participant` enum value would survive next to
    the old `goose_db_version`. Restore into empty volumes instead: either a
-   new Compose project (`$C -p karaoke-dr …`, with its own
-   `KARAOKE_NETWORK_SUBNET`/`KARAOKE_NETWORK_GATEWAY`, and the old stack
-   stopped with `$C stop` so ports do not clash), or, after a deliberate
+   new Compose project (`$C -p karaoke-dr …`, with the old stack stopped with
+   `$C stop` so host ports do not clash; Docker refuses overlapping subnets
+   even for a stopped stack's network, so the DR project needs a different
+   `KARAOKE_NETWORK_SUBNET` and `KARAOKE_NETWORK_GATEWAY`, e.g.
+   `172.31.0.0/24` and `172.31.0.1`, **and** `KARAOKE_TRUSTED_PROXIES` set to
+   that gateway, `172.31.0.1/32`, or its rate limits merge all clients again),
+   or, after a deliberate
    decision, the same project with its `postgres-data` and `minio-data`
    volumes removed and recreated empty. Then follow
    [Backup and restore](#backup-and-restore) with the pre-participant images.
