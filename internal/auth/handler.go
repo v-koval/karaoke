@@ -55,7 +55,7 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_request", "Invalid request body")
 		return
 	}
-	client := h.svc.clientIP.ClientIP(r)
+	client := h.svc.clientIP.RateLimitClient(r)
 	res, err := h.svc.Login(r.Context(), LoginInput{Email: body.Email, Password: body.Password, Client: client})
 	switch {
 	case errors.Is(err, ErrRateLimited):

@@ -90,3 +90,83 @@ func TestHandlerUsesInjectedClientIPResolver(t *testing.T) {
 		t.Fatalf("original forwarded client must be limited: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestRateLimitClientGroupsAddresses(t *testing.T) {
+	resolver := NewClientIPResolver([]netip.Prefix{
+		netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("2001:db8:ffff::/48"),
+	})
+	key := func(remote, xff string) string {
+		r := httptest.NewRequest("POST", "/v1/auth/login", nil)
+		r.RemoteAddr = remote
+		if xff != "" {
+			r.Header.Set("X-Forwarded-For", xff)
+		}
+		return resolver.RateLimitClient(r)
+	}
+	for _, tc := range []struct{ name, remote, xff, want string }{
+		{"IPv4", "192.0.2.10:1234", "", "192.0.2.10"},
+		{"IPv4-mapped IPv6 unmapped", "[::ffff:192.0.2.10]:1234", "", "192.0.2.10"},
+		{"IPv6 masked to /64", "[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:443", "", "2001:db8:1:2::/64"},
+		{"IPv6 zone dropped", "[fe80::1%eth0]:443", "", "fe80::/64"},
+		{"trusted IPv4 proxy, IPv6 client", "10.0.0.2:1234", "2001:db8:5:6:7:8:9:a", "2001:db8:5:6::/64"},
+		{"trusted IPv6 proxy, mapped client", "[2001:db8:ffff::1]:1234", "::ffff:198.51.100.8", "198.51.100.8"},
+		{"untrusted peer header ignored", "[2001:db8:9:9::1]:1234", "203.0.113.99", "2001:db8:9:9::/64"},
+		{"unparseable peer", "not-an-address", "", "unknown"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := key(tc.remote, tc.xff); got != tc.want {
+				t.Fatalf("got %q want %q", got, tc.want)
+			}
+		})
+	}
+	same1 := key("[2001:db8:1:2::1]:1", "")
+	same2 := key("[2001:db8:1:2:ffff:ffff:ffff:ffff]:2", "")
+	if same1 != same2 {
+		t.Fatalf("one /64 produced different keys: %q %q", same1, same2)
+	}
+	if other := key("[2001:db8:1:3::1]:1", ""); other == same1 {
+		t.Fatalf("different /64s share key %q", other)
+	}
+	if key("10.0.0.2:1", "2001:db8:1:2::abcd") != same1 {
+		t.Fatal("forwarded and direct clients in one /64 must share a key")
+	}
+	// ClientIP still reports the full address for diagnostics.
+	r := httptest.NewRequest("POST", "/", nil)
+	r.RemoteAddr = "[2001:db8:1:2:aaaa:bbbb:cccc:dddd]:443"
+	if got := resolver.ClientIP(r); got != "2001:db8:1:2:aaaa:bbbb:cccc:dddd" {
+		t.Fatalf("ClientIP=%q", got)
+	}
+}
+
+func TestLoginIPLimitGroupsIPv6Slash64(t *testing.T) {
+	st := newFakeStore()
+	now := time.Unix(1000, 0)
+	svc := NewService(st, Options{
+		Now: func() time.Time { return now },
+		RateLimits: RateLimits{
+			Login:   RatePolicy{Limit: 10, Window: time.Minute},
+			LoginIP: RatePolicy{Limit: 2, Window: time.Minute},
+		},
+	})
+	mux := http.NewServeMux()
+	NewHandler(svc).Register(mux)
+	login := func(remote, email string) int {
+		r := httptest.NewRequest("POST", "/v1/auth/login", strings.NewReader(`{"email":"`+email+`","password":"wrong"}`))
+		r.RemoteAddr = remote
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w.Code
+	}
+	// Rotating addresses inside one /64 shares the per-IP budget.
+	for i, remote := range []string{"[2001:db8:1:2::1]:1", "[2001:db8:1:2::2]:1"} {
+		if code := login(remote, "nobody@example.com"); code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: %d", i, code)
+		}
+	}
+	if code := login("[2001:db8:1:2:ffff::3]:1", "other@example.com"); code != http.StatusTooManyRequests {
+		t.Fatalf("rotated address in same /64: %d, want 429", code)
+	}
+	if code := login("[2001:db8:1:3::1]:1", "nobody@example.com"); code != http.StatusUnauthorized {
+		t.Fatalf("different /64: %d, want 401", code)
+	}
+}

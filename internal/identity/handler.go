@@ -118,7 +118,7 @@ func (h *Handler) issueChallenge(w http.ResponseWriter, r *http.Request) {
 		writeProblem(w, http.StatusBadRequest, "invalid_request", "Invalid request body")
 		return
 	}
-	client := h.clientIP.ClientIP(r)
+	client := h.clientIP.RateLimitClient(r)
 	challenge, err := h.api.IssueChallenge(r.Context(), client)
 	switch {
 	case errors.Is(err, auth.ErrRateLimited):
@@ -142,7 +142,7 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 	if !decodeIdentityJSON(w, r, &req) {
 		return
 	}
-	client := h.clientIP.ClientIP(r)
+	client := h.clientIP.RateLimitClient(r)
 	result, err := h.api.Register(r.Context(), client, req)
 	switch {
 	case errors.Is(err, auth.ErrRateLimited):
@@ -216,7 +216,7 @@ func (h *Handler) changePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	actor, _ := auth.UserFrom(r.Context())
-	client := h.clientIP.ClientIP(r)
+	client := h.clientIP.RateLimitClient(r)
 	result, err := account.ChangePassword(r.Context(), actor, client, req)
 	if err != nil {
 		var retry time.Duration
