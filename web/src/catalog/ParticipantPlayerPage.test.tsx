@@ -1,10 +1,11 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react'
-import { createMemoryRouter, RouterProvider } from 'react-router-dom'
+import { StrictMode, useEffect, useState } from 'react'
+import { createMemoryRouter, Link, RouterProvider } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { routes } from '../App'
 import type { PlayerDescriptor } from '../api/catalog'
 import type { Lyrics } from '../editor/types'
-import { callsTo, stubFetch, type RouteReply } from '../test/fetchRoutes'
+import { callsTo, json, stubFetch, type RouteReply } from '../test/fetchRoutes'
 import { participantUser, playerDescriptor, renderWithAuth, videoElement, wordsFixture } from '../test/participantFixtures'
 import { settle } from '../test/settle'
 import { ParticipantPlayerPage } from './ParticipantPlayerPage'
@@ -253,8 +254,12 @@ describe('ParticipantPlayerPage', () => {
     expect(screen.getByText('Доступна новая версия')).toBeInTheDocument()
     expect(screen.queryByRole('alert')).toBeNull()
 
+    const load = vi.mocked(HTMLMediaElement.prototype.load)
+    load.mockClear()
     fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
     await settle()
+    // The old media is unloaded before the new URL arrives (it cannot replay from zero).
+    expect(load).toHaveBeenCalled()
     expect(playerCalls(fetchMock)).toHaveLength(3)
     expect(videoElement().getAttribute('src')).toBe(v2.video.url)
     expect(wordsCalls(fetchMock, v2)).toHaveLength(1)
@@ -271,6 +276,203 @@ describe('ParticipantPlayerPage', () => {
     expect(screen.queryByText('Доступна новая версия')).toBeNull()
     expect(historyCalls(fetchMock)).toHaveLength(1)
     expect(staffCalls(fetchMock)).toHaveLength(0)
+  })
+
+  it('offers loading the new version when the old version can no longer be recovered', async () => {
+    const v1 = descriptorFor('package-v1', 'one')
+    const v2 = descriptorFor('package-v2', 'one', BASE + 9 * 60_000, { accompaniment_mode: 'demucs_no_vocals' })
+    const { fetchMock } = await openPlayer({
+      [PLAYER]: [ok(v1), ok(v2)],
+      [wordsRoute(v1)]: ok(wordsSaying('Старая')),
+      [wordsRoute(v2)]: ok(wordsSaying('Новая')),
+    })
+    await startPlaying()
+    seek(20)
+    await settle(9 * 60_000)
+    expect(screen.getByText('Доступна новая версия')).toBeInTheDocument()
+    // The old URL expires and the media fails: it cannot be re-signed any more.
+    vi.setSystemTime(BASE + 10 * 60_000)
+    fire('error')
+    await settle()
+    expect(screen.queryByRole('button', { name: 'Перезагрузить видео' })).toBeNull()
+    expect(screen.getByRole('alert')).toHaveTextContent('Эта версия больше недоступна — загрузите новую версию')
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
+    await settle()
+    expect(videoElement().getAttribute('src')).toBe(v2.video.url)
+    expect(videoElement().currentTime).toBe(0)
+    expect(within(captions()).getByText('Новая')).toBeInTheDocument()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(staffCalls(fetchMock)).toHaveLength(0)
+  })
+
+  it('points a words retry after a version change to the new version instead of failing forever', async () => {
+    const v1 = descriptorFor('package-v1', 'one')
+    const v2 = descriptorFor('package-v2', 'one', BASE + 10 * 60_000)
+    const { fetchMock } = await openPlayer({
+      [PLAYER]: [ok(v1), ok(v2)],
+      [wordsRoute(v1)]: failure(500, 'internal_error'),
+      [wordsRoute(v2)]: ok(wordsSaying('Новая')),
+    })
+    expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить субтитры')
+    vi.setSystemTime(BASE + 10 * 60_000) // the signed words URL has expired
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить субтитры снова' }))
+    await settle()
+    expect(playerCalls(fetchMock)).toHaveLength(2)
+    expect(wordsCalls(fetchMock, v1)).toHaveLength(1) // the expired URL is not retried
+    expect(screen.queryByRole('button', { name: 'Загрузить субтитры снова' })).toBeNull()
+    expect(screen.getByText(/Эта версия больше недоступна/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
+    await settle()
+    expect(within(captions()).getByText('Новая')).toBeInTheDocument()
+  })
+
+  it('re-signs expired words of the same package before retrying them', async () => {
+    const first = descriptorFor('package-v1', 'one')
+    const resigned = descriptorFor('package-v1', 'two', BASE + 10 * 60_000)
+    const { fetchMock } = await openPlayer({
+      [PLAYER]: [ok(first), ok(resigned)],
+      [wordsRoute(first)]: failure(500, 'internal_error'),
+      [wordsRoute(resigned)]: ok(wordsFixture()),
+    })
+    vi.setSystemTime(BASE + 10 * 60_000)
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить субтитры снова' }))
+    await settle()
+    expect(wordsCalls(fetchMock, resigned)).toHaveLength(1)
+    expect(within(captions()).getByText('Раз')).toBeInTheDocument()
+    expect(screen.queryByText(/новая версия/i)).toBeNull()
+  })
+
+  it('shows a failed reload and keeps the current version', async () => {
+    const v1 = descriptorFor('package-v1', 'one')
+    const v2 = descriptorFor('package-v2', 'one', BASE + 9 * 60_000)
+    await openPlayer({ [PLAYER]: [ok(v1), ok(v2), failure(500, 'internal_error')], [wordsRoute(v1)]: ok(wordsFixture()) })
+    await settle(9 * 60_000)
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
+    await settle()
+    expect(screen.getByRole('alert')).toHaveTextContent('Не удалось загрузить новую версию')
+    expect(videoElement().getAttribute('src')).toBe(v1.video.url)
+    expect(screen.getByRole('button', { name: 'Загрузить новую версию' })).toBeEnabled()
+  })
+
+  it('ignores a scheduled refresh that was in flight when the new version was loaded', async () => {
+    const v1 = descriptorFor('package-v1', 'one')
+    const v2 = descriptorFor('package-v2', 'one', BASE + 10 * 60_000)
+    let releaseRefresh: (r: Response) => void = () => {}
+    const { fetchMock } = await openPlayer({
+      [PLAYER]: [ok(v1), ok(v2), () => new Promise<Response>((r) => (releaseRefresh = r)), ok(v2)],
+      [wordsRoute(v1)]: failure(500, 'internal_error'),
+      [wordsRoute(v2)]: ok(wordsSaying('Новая')),
+    })
+    vi.setSystemTime(BASE + 10 * 60_000)
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить субтитры снова' }))
+    await settle()
+    expect(screen.getByRole('button', { name: 'Загрузить новую версию' })).toBeInTheDocument()
+    await settle(9 * 60_000) // the old source's scheduled refresh starts and hangs
+    expect(playerCalls(fetchMock)).toHaveLength(3)
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
+    await settle()
+    expect(videoElement().getAttribute('src')).toBe(v2.video.url)
+    const refreshSignal = (playerCalls(fetchMock)[2][1] as RequestInit).signal
+    expect(refreshSignal?.aborted).toBe(true)
+    releaseRefresh(json(200, v1))
+    await settle()
+    expect(videoElement().getAttribute('src')).toBe(v2.video.url)
+    expect(videoElement().currentTime).toBe(0)
+    expect(screen.queryByText(/Доступна новая версия|больше недоступна/)).toBeNull()
+    expect(within(captions()).getByText('Новая')).toBeInTheDocument()
+  })
+
+  it('aborts a pending reload on unmount', async () => {
+    const v1 = descriptorFor('package-v1', 'one')
+    const v2 = descriptorFor('package-v2', 'one', BASE + 9 * 60_000)
+    let releaseReload: (r: Response) => void = () => {}
+    const { fetchMock, unmount } = await openPlayer({
+      [PLAYER]: [ok(v1), ok(v2), () => new Promise<Response>((r) => (releaseReload = r))],
+      [wordsRoute(v1)]: ok(wordsFixture()),
+    })
+    await settle(9 * 60_000)
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
+    await settle()
+    expect(screen.getByText('Загрузка новой версии…')).toBeInTheDocument()
+    const errors = vi.spyOn(console, 'error')
+    unmount()
+    releaseReload(json(200, v2))
+    await settle()
+    expect((playerCalls(fetchMock)[2][1] as RequestInit).signal?.aborted).toBe(true)
+    expect(errors).not.toHaveBeenCalled()
+  })
+
+  it('abandons a pending reload of one production when navigating to another', async () => {
+    const at = (production: string, pkg: string, title: string, issuedAt = BASE) =>
+      descriptorFor(pkg, production, issuedAt, { production_id: production, title })
+    const a1 = at('a', 'package-a1', 'Song A')
+    const a2 = at('a', 'package-a2', 'Song A', BASE + 9 * 60_000)
+    const b1 = at('b', 'package-b1', 'Song B')
+    let releaseA: (r: Response) => void = () => {}
+    const fetchMock = stubFetch({
+      'GET /v1/catalog/a/player': [ok(a1), ok(a2), () => new Promise<Response>((r) => (releaseA = r))],
+      'GET /v1/catalog/b/player': ok(b1),
+      'POST /v1/history/a': ok({ production_id: 'a', last_opened_at: '2026-12-03T10:15:00Z' }),
+      'POST /v1/history/b': ok({ production_id: 'b', last_opened_at: '2026-12-03T10:15:00Z' }),
+      [wordsRoute(a1)]: ok(wordsSaying('Песня А')),
+      [wordsRoute(a2)]: ok(wordsSaying('Песня А2')),
+      [wordsRoute(b1)]: ok(wordsSaying('Песня Б')),
+    })
+    renderWithAuth(
+      <>
+        <ParticipantPlayerPage />
+        <Link to="/catalog/b">Следующая песня</Link>
+      </>,
+      participantUser(),
+      '/catalog/a',
+    )
+    await settle()
+    await settle(9 * 60_000)
+    fireEvent.click(screen.getByRole('button', { name: 'Загрузить новую версию' }))
+    await settle()
+    expect(screen.getByText('Загрузка новой версии…')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('link', { name: 'Следующая песня' }))
+    await settle()
+    const reloadA = callsTo(fetchMock, 'GET', '/v1/catalog/a/player')[2]
+    expect((reloadA[1] as RequestInit).signal?.aborted).toBe(true)
+    releaseA(json(200, a2))
+    await settle()
+    expect(screen.getByRole('heading', { name: 'Song B' })).toBeInTheDocument()
+    expect(videoElement().getAttribute('src')).toBe(b1.video.url)
+    expect(within(captions()).getByText('Песня Б')).toBeInTheDocument()
+    expect(fetchMock.mock.calls.filter(([url]) => String(url) === a2.words.url)).toHaveLength(0)
+    expect(callsTo(fetchMock, 'GET', '/v1/catalog/b/player')).toHaveLength(1)
+    expect(callsTo(fetchMock, 'POST', '/v1/history/b')).toHaveLength(1)
+    expect(callsTo(fetchMock, 'POST', '/v1/history/a')).toHaveLength(1)
+    expect(screen.queryByText(/Загрузка новой версии|Доступна новая версия|Не удалось загрузить новую версию/)).toBeNull()
+  })
+
+  it('opens once under StrictMode', async () => {
+    const d = descriptorFor('package-v1')
+    const fetchMock = stubFetch({
+      [PLAYER]: ok(d),
+      [HISTORY]: ok({ production_id: 'production-1', last_opened_at: '2026-12-03T10:15:00Z' }),
+      [wordsRoute(d)]: ok(wordsFixture()),
+    })
+    // Mounted after the first commit: StrictMode then mounts, unmounts and
+    // remounts the page's effects.
+    function MountLater() {
+      const [shown, setShown] = useState(false)
+      useEffect(() => setShown(true), [])
+      return shown ? <ParticipantPlayerPage /> : null
+    }
+    renderWithAuth(
+      <StrictMode>
+        <MountLater />
+      </StrictMode>,
+      participantUser(),
+      '/catalog/production-1',
+    )
+    await settle()
+    expect(historyCalls(fetchMock)).toHaveLength(1)
+    expect(playerCalls(fetchMock)).toHaveLength(1)
+    expect(videoElement().getAttribute('src')).toBe(d.video.url)
+    expect(within(captions()).getByText('Раз')).toBeInTheDocument()
   })
 
   it('expires the session when the descriptor answers 401', async () => {

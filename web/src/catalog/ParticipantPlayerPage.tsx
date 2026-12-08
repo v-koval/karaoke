@@ -12,6 +12,9 @@ import './catalog.css'
 
 const languageLabels = { ru: 'Русский', en: 'English' } as const
 
+/** A signed URL this close to (or past) its expiry is re-signed before use. */
+const URL_EXPIRY_MARGIN_MS = 5_000
+
 type LoadState =
   | { status: 'loading' }
   | { status: 'error'; notFound: boolean }
@@ -19,8 +22,14 @@ type LoadState =
   // always restarts the core from zero.
   | { status: 'ready'; descriptor: PlayerDescriptor; generation: number }
 
+type DescriptorLoad = { attempt: number; ctrl: AbortController; abortScheduled: boolean }
+
 function isAuthFailure(err: unknown): boolean {
   return err instanceof ApiError && (err.status === 401 || (err.status === 403 && err.code === 'account_disabled'))
+}
+
+function abortError(): DOMException {
+  return new DOMException('Aborted', 'AbortError')
 }
 
 /**
@@ -32,6 +41,12 @@ function isAuthFailure(err: unknown): boolean {
  */
 export function ParticipantPlayerPage() {
   const { productionId = '' } = useParams()
+  // Another production is another opening: remounting resets every state,
+  // ref and pending request (descriptor, reload, history) by construction.
+  return <ParticipantPlayer key={productionId} productionId={productionId} />
+}
+
+function ParticipantPlayer({ productionId }: { productionId: string }) {
   const { expire } = useAuth()
   const expireRef = useRef(expire)
   expireRef.current = expire
@@ -39,18 +54,22 @@ export function ParticipantPlayerPage() {
   const [state, setState] = useState<LoadState>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [historyFailed, setHistoryFailed] = useState(false)
+  // A newer package exists; versionGone: the current one can no longer be loaded.
   const [updateAvailable, setUpdateAvailable] = useState(false)
+  const [versionGone, setVersionGone] = useState(false)
   const [reloading, setReloading] = useState(false)
   const [reloadFailed, setReloadFailed] = useState(false)
 
   // The loaded descriptor's video URL, handed to the core exactly once.
   const initialVideoRef = useRef<SignedUrl | null>(null)
-  // Freshest signed words URL of the current package (re-signed with the video).
-  const wordsUrlRef = useRef('')
+  // Package and freshest signed words URL of the media pair being played.
+  const packageIdRef = useRef('')
+  const wordsRef = useRef<SignedUrl | null>(null)
   const generationRef = useRef(0)
+  const descriptorLoadRef = useRef<DescriptorLoad | null>(null)
   const reloadCtrlRef = useRef<AbortController | null>(null)
   const mountedRef = useRef(false)
-  const recordedRef = useRef<string | null>(null)
+  const historyStartedRef = useRef(false)
 
   const handleAuthFailure = useCallback((err: unknown): boolean => {
     if (!isAuthFailure(err)) return false
@@ -60,9 +79,11 @@ export function ParticipantPlayerPage() {
 
   const adopt = useCallback((descriptor: PlayerDescriptor) => {
     initialVideoRef.current = descriptor.video
-    wordsUrlRef.current = descriptor.words.url
+    packageIdRef.current = descriptor.package_id
+    wordsRef.current = descriptor.words
     generationRef.current += 1
     setUpdateAvailable(false)
+    setVersionGone(false)
     setReloadFailed(false)
     setState({ status: 'ready', descriptor, generation: generationRef.current })
   }, [])
@@ -76,79 +97,109 @@ export function ParticipantPlayerPage() {
   }, [])
 
   useEffect(() => {
-    const ctrl = new AbortController()
-    setState({ status: 'loading' })
-    getCatalogPlayer(productionId, ctrl.signal).then(
-      (descriptor) => {
-        if (!ctrl.signal.aborted) adopt(descriptor)
-      },
-      (err: unknown) => {
-        if (isAbort(err) || ctrl.signal.aborted) return
-        handleAuthFailure(err)
-        setState({ status: 'error', notFound: err instanceof ApiError && err.status === 404 })
-      },
-    )
-    return () => ctrl.abort()
+    let load = descriptorLoadRef.current
+    if (!load || load.attempt !== attempt) {
+      const ctrl = new AbortController()
+      load = { attempt, ctrl, abortScheduled: false }
+      descriptorLoadRef.current = load
+      setState({ status: 'loading' })
+      getCatalogPlayer(productionId, ctrl.signal).then(
+        (descriptor) => {
+          if (!ctrl.signal.aborted) adopt(descriptor)
+        },
+        (err: unknown) => {
+          if (isAbort(err) || ctrl.signal.aborted) return
+          handleAuthFailure(err)
+          setState({ status: 'error', notFound: err instanceof ApiError && err.status === 404 })
+        },
+      )
+    }
+    const current = load
+    current.abortScheduled = false
+    return () => {
+      // StrictMode re-runs this effect right after the cleanup and keeps the
+      // request; only an unmount or a newer attempt aborts it.
+      current.abortScheduled = true
+      queueMicrotask(() => {
+        if (current.abortScheduled) current.ctrl.abort()
+      })
+    }
   }, [productionId, attempt, adopt, handleAuthFailure])
 
   // One history UPSERT per opening, independent of the player: its failure
-  // only shows a notice. The write is not aborted (it is not undone by that
-  // anyway); its outcome is ignored once the page is gone.
+  // only shows a notice. The write is not aborted (that would not undo it);
+  // its outcome is ignored once the page is gone.
   useEffect(() => {
-    if (recordedRef.current === productionId) return
-    recordedRef.current = productionId
-    setHistoryFailed(false)
+    if (historyStartedRef.current) return
+    historyStartedRef.current = true
     recordHistoryOpen(productionId).then(
       () => {},
       (err: unknown) => {
-        if (!mountedRef.current || recordedRef.current !== productionId) return
+        if (!mountedRef.current) return
         if (handleAuthFailure(err)) return
         setHistoryFailed(true)
       },
     )
   }, [productionId, handleAuthFailure])
 
-  const descriptor = state.status === 'ready' ? state.descriptor : null
-  const packageId = descriptor?.package_id ?? ''
-  const sourceId = state.status === 'ready' ? `${state.descriptor.package_id}#${state.generation}` : ''
-
-  const resolveVideo = useCallback(
-    async (signal?: AbortSignal): Promise<SignedUrl> => {
-      const initial = initialVideoRef.current
-      if (initial) {
-        // A run aborted right away (StrictMode) must not use up the initial URL.
-        await Promise.resolve()
-        if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
-        initialVideoRef.current = null
-        return initial
-      }
+  // Re-reads the descriptor for the media pair being played: fresh signed URLs
+  // of the same package, or SourceSupersededError when a newer package is
+  // published (the current video and words are never mixed with it).
+  const refreshCurrent = useCallback(
+    async (signal?: AbortSignal): Promise<PlayerDescriptor> => {
       try {
         const next = await getCatalogPlayer(productionId, signal)
-        if (next.package_id !== packageId) {
-          // Never mix versions: the current video and words stay together.
-          if (!signal?.aborted) setUpdateAvailable(true)
+        if (signal?.aborted) throw abortError()
+        if (next.package_id !== packageIdRef.current) {
+          setUpdateAvailable(true)
           throw new SourceSupersededError('package_version_changed')
         }
-        wordsUrlRef.current = next.words.url
-        return next.video
+        wordsRef.current = next.words
+        return next
       } catch (err) {
         // The core itself expires the session on 401.
         if (err instanceof ApiError && err.status === 403 && err.code === 'account_disabled') expireRef.current()
         throw err
       }
     },
-    // sourceId restarts the resolver (and its initial URL) for every loaded descriptor.
-    [productionId, packageId, sourceId],
+    [productionId],
+  )
+
+  // Both loaders read the current media pair from refs, so they stay stable
+  // for the page's lifetime; the core restarts them whenever sourceId changes.
+  const resolveVideo = useCallback(
+    async (signal?: AbortSignal): Promise<SignedUrl> => {
+      const initial = initialVideoRef.current
+      if (initial) {
+        // A run aborted right away (StrictMode) must not use up the initial URL.
+        await Promise.resolve()
+        if (signal?.aborted) throw abortError()
+        initialVideoRef.current = null
+        return initial
+      }
+      return (await refreshCurrent(signal)).video
+    },
+    [refreshCurrent],
   )
 
   const loadWords = useCallback(
     async (signal?: AbortSignal): Promise<unknown> => {
-      const response = await fetch(wordsUrlRef.current, { credentials: 'omit', signal })
+      let words = wordsRef.current
+      if (!words) throw new Error('words_unavailable')
+      const expires = Date.parse(words.expires_at)
+      // An expired signed URL cannot succeed (e.g. a retry long after opening).
+      if (Number.isFinite(expires) && Date.now() >= expires - URL_EXPIRY_MARGIN_MS) words = (await refreshCurrent(signal)).words
+      const response = await fetch(words.url, { credentials: 'omit', signal })
       if (!response.ok) throw new Error('words_unavailable')
       return response.json()
     },
-    [sourceId],
+    [refreshCurrent],
   )
+
+  const onSuperseded = useCallback(() => {
+    setUpdateAvailable(true)
+    setVersionGone(true)
+  }, [])
 
   const loadNewVersion = () => {
     reloadCtrlRef.current?.abort()
@@ -170,6 +221,9 @@ export function ParticipantPlayerPage() {
       },
     )
   }
+
+  const descriptor = state.status === 'ready' ? state.descriptor : null
+  const sourceId = state.status === 'ready' ? `${state.descriptor.package_id}#${state.generation}` : ''
 
   return (
     <div className="page participant-player-page">
@@ -195,25 +249,36 @@ export function ParticipantPlayerPage() {
         <>
           <h1>{descriptor.title}</h1>
           <p className="catalog-artist">{descriptor.artist || 'Исполнитель не указан'}</p>
-          <div className="catalog-row-meta" aria-label="Метаданные">
+          <div className="catalog-row-meta" role="group" aria-label="Сведения о песне">
             <span className="badge">{languageLabels[descriptor.language] ?? descriptor.language}</span>
             <span className="badge">{accompanimentLabels[descriptor.accompaniment_mode]}</span>
             <span className="catalog-duration">{formatDuration(descriptor.duration_ms)}</span>
           </div>
           {updateAvailable && (
-            <div className="banner" role="status">
-              <strong>Доступна новая версия</strong> Текущее воспроизведение продолжится.{' '}
+            <div className="banner" role={versionGone ? 'alert' : 'status'}>
+              {versionGone ? (
+                <strong>Эта версия больше недоступна — загрузите новую версию</strong>
+              ) : (
+                <>
+                  <strong>Доступна новая версия</strong> Она начнётся с начала.
+                </>
+              )}{' '}
               <button type="button" onClick={loadNewVersion} disabled={reloading}>
                 Загрузить новую версию
               </button>
             </div>
+          )}
+          {reloading && (
+            <p className="muted" role="status">
+              Загрузка новой версии…
+            </p>
           )}
           {reloadFailed && (
             <p className="field-error" role="alert">
               Не удалось загрузить новую версию. Повторите попытку.
             </p>
           )}
-          <KaraokePlayerCore sourceId={sourceId} resolveVideo={resolveVideo} loadWords={loadWords} />
+          <KaraokePlayerCore sourceId={sourceId} resolveVideo={resolveVideo} loadWords={loadWords} onSuperseded={onSuperseded} />
           {historyFailed && (
             <p className="muted" role="status">
               Песня воспроизводится, но историю обновить не удалось.

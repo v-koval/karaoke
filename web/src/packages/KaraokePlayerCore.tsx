@@ -75,10 +75,12 @@ export function parseWords(data: unknown): Lyrics | null {
 // ---- player ----
 
 /**
- * Rejection a resolveVideo may use when the current source can no longer be
- * refreshed because it was superseded (e.g. a newer package was published).
- * A scheduled refresh that ends this way keeps the current source playing
- * silently; the owner of the core offers the switch explicitly.
+ * Rejection a resolveVideo or loadWords may use when the current source can no
+ * longer be refreshed because it was superseded (e.g. a newer package was
+ * published). A scheduled refresh that ends this way keeps the current source
+ * playing silently. Any other load that ends this way is not shown as a
+ * generic (retryable, but hopeless) error: the core reports it through
+ * onSuperseded and the owner offers switching to the new source.
  */
 export class SourceSupersededError extends Error {
   constructor(message = 'source_superseded') {
@@ -94,6 +96,8 @@ export type KaraokePlayerCoreProps = {
   resolveVideo: (signal?: AbortSignal) => Promise<SignedUrl>
   /** Loads the (unvalidated) words.json document; must be memoized per sourceId. */
   loadWords: (signal?: AbortSignal) => Promise<unknown>
+  /** Called when the current source can no longer be loaded (SourceSupersededError). */
+  onSuperseded?: () => void
 }
 
 const SIZES = [
@@ -104,7 +108,12 @@ const SIZES = [
 ] as const
 type CaptionSize = (typeof SIZES)[number][0]
 
-type LyricsState = { status: 'loading' } | { status: 'error' } | { status: 'invalid' } | { status: 'ready'; lyrics: Lyrics }
+type LyricsState =
+  | { status: 'loading' }
+  | { status: 'error' }
+  | { status: 'invalid' }
+  | { status: 'superseded' }
+  | { status: 'ready'; lyrics: Lyrics }
 
 function fullscreenSupported(): boolean {
   return typeof document !== 'undefined' && document.fullscreenEnabled === true && typeof HTMLElement.prototype.requestFullscreen === 'function'
@@ -119,8 +128,10 @@ const EXPIRY_MARGIN_MS = 5_000
  * video.currentTime is the only clock: it is read on animation frames while
  * playing and on seek/time/pause events, never advanced by a timer.
  */
-export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords }: KaraokePlayerCoreProps): ReactElement {
+export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperseded }: KaraokePlayerCoreProps): ReactElement {
   const ids = useId()
+  const onSupersededRef = useRef(onSuperseded)
+  onSupersededRef.current = onSuperseded
   const auth = useOptionalAuth()
   const expireRef = useRef(auth?.expire)
   expireRef.current = auth?.expire
@@ -189,13 +200,20 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords }: Karaoke
     freshRef.current = true
     setVideoUrl(null)
     setMediaError(false)
-    setWantPlay(false)
-    setMs(0)
     const el = videoRef.current
     if (el) {
       if (!el.paused) el.pause()
+      // Unload the previous media so it cannot play (from zero) before the
+      // new source's URL arrives.
+      if (el.getAttribute('src')) {
+        el.removeAttribute('src')
+        el.load()
+      }
       if (el.currentTime !== 0) el.currentTime = 0
     }
+    // After the element calls: their events (pause) sample the old position.
+    setWantPlay(false)
+    setMs(0)
   }, [sourceId, setWantPlay])
 
   useEffect(() => {
@@ -233,9 +251,15 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords }: Karaoke
       (err: unknown) => {
         if (isAbort(err) || ctrl.signal.aborted) return
         if (err instanceof ApiError && err.status === 401) expireRef.current?.()
-        // A superseded source keeps playing on its still-valid URL; only a
-        // failed recovery (retry, reload, error past expiry) is reported.
-        if (proactive && err instanceof SourceSupersededError) return
+        if (err instanceof SourceSupersededError) {
+          // A scheduled refresh keeps the superseded source playing on its
+          // still-valid URL. A failed recovery (retry, reload, error past
+          // expiry) cannot succeed: the owner offers the new source instead.
+          if (proactive) return
+          setWantPlay(false)
+          onSupersededRef.current?.()
+          return
+        }
         setMediaError(true)
       },
     )
@@ -243,7 +267,7 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords }: Karaoke
       ctrl.abort()
       clearTimeout(timer)
     }
-  }, [sourceId, resolveVideo, videoLoad])
+  }, [sourceId, resolveVideo, videoLoad, setWantPlay])
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -257,6 +281,11 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords }: Karaoke
       (err: unknown) => {
         if (isAbort(err) || ctrl.signal.aborted) return
         if (err instanceof ApiError && err.status === 401) expireRef.current?.()
+        if (err instanceof SourceSupersededError) {
+          setLyrics({ status: 'superseded' })
+          onSupersededRef.current?.()
+          return
+        }
         setLyrics({ status: 'error' })
       },
     )
@@ -502,6 +531,7 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords }: Karaoke
           Файл субтитров повреждён — видео можно смотреть без подсветки текста.
         </p>
       )}
+      {lyrics.status === 'superseded' && <p className="muted">Субтитры этой версии больше недоступны.</p>}
       {lyrics.status === 'error' && (
         <div className="field-error" role="alert">
           Не удалось загрузить субтитры.{' '}
