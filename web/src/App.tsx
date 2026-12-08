@@ -1,11 +1,12 @@
 import { lazy, Suspense, useState } from 'react'
 import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, type RouteObject } from 'react-router-dom'
+import { AdminParticipantsPage } from './admin/AdminParticipantsPage'
 import { AuthProvider, useAuth } from './auth/AuthProvider'
 import { defaultRouteFor, LoginPage } from './auth/LoginPage'
 import { PasswordChangePage } from './auth/PasswordChangePage'
 import { PasswordGate } from './auth/PasswordGate'
 import { RequireStaff } from './auth/RequireStaff'
-import { RequireUser } from './auth/RequireUser'
+import { RequireAdmin, RequireUser } from './auth/RequireUser'
 import { CatalogPage } from './catalog/CatalogPage'
 import { ParticipantPlayerPage } from './catalog/ParticipantPlayerPage'
 import { EditorPage } from './editor/EditorPage'
@@ -155,6 +156,19 @@ export const routes: RouteObject[] = [
           { path: '/packages', element: <PackagesPage /> },
           { path: '/packages/:id', element: <PackagePlayerPage /> },
         ],
+      },
+      {
+        path: '/admin/participants',
+        element: (
+          <PasswordGate>
+            <RequireUser>
+              <RequireAdmin>
+                <Shell />
+              </RequireAdmin>
+            </RequireUser>
+          </PasswordGate>
+        ),
+        children: [{ index: true, element: <AdminParticipantsPage /> }],
       },
       { path: '*', element: <p className="page">Страница не найдена.</p> },
     ],

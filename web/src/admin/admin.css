@@ -1,0 +1,95 @@
+.admin-page {
+  min-width: 0;
+}
+
+.admin-table-wrap {
+  overflow-x: auto;
+}
+
+.admin-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.admin-table th,
+.admin-table td {
+  padding: 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.admin-table thead th {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.admin-email {
+  font-weight: normal;
+  overflow-wrap: anywhere;
+}
+
+.admin-state {
+  color: var(--ok);
+}
+
+.admin-state-off {
+  color: var(--danger);
+}
+
+.admin-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.admin-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 9;
+  display: grid;
+  place-items: center;
+  padding: 1rem;
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.admin-dialog {
+  width: min(100%, 30rem);
+  box-sizing: border-box;
+}
+
+.admin-dialog h2 {
+  margin-top: 0;
+  font-size: 1.125rem;
+}
+
+.admin-dialog input {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.admin-account {
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.admin-secret code {
+  display: block;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-size: 1.125rem;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.admin-warning {
+  color: var(--accent);
+}
+
+.admin-dialog .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
