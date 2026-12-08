@@ -424,6 +424,14 @@ is ignored. The list is comma-separated IP addresses or CIDR prefixes
 nobody. `Forwarded` and `X-Forwarded-Proto` are never read: cookie security
 comes from `SECURE_COOKIES=true` only.
 
+Rate-limit grouping: every per-IP limit (login, challenge, registration,
+password change) keys on the resolved client after this proxy walk, with
+IPv4-mapped IPv6 addresses unmapped and IPv6 clients grouped by their
+**/64** prefix. One host or home network usually holds a whole /64, so a
+per-address key would let it rotate source addresses past each limit;
+consequently all devices in one IPv6 /64 share one budget, just as devices
+behind one IPv4 NAT address do.
+
 Checking client attribution: the API does not log or return client
 addresses, so check it through the per-IP login limit. Use a made-up address
 that has no account, from two devices on **different** external networks
@@ -450,9 +458,13 @@ match the network's gateway (`docker network inspect karaoke_default`).
 18–24) sets the work for a registration challenge; challenges live 5 minutes
 and are single-use. Rate policies are `<count>/<Go duration>`, both positive
 (e.g. `5/1m`, `20/1h`, `5/24h`); over the limit the API answers
-`429 rate_limited` with `Retry-After`. Successful login, registration,
-password-change and admin requests clear their keys, so those limits count
-failures. Every issued challenge counts until its window expires.
+`429 rate_limited` with `Retry-After`. A successful login clears its client
+IP + email key but **not** the per-IP key: the success refunds only its own
+attempt, and every failed attempt from that address (any email) keeps
+counting until its window passes, so one valid account cannot be used to
+reset a password-spraying run. Successful registration, password-change and
+admin requests clear their keys, so those limits count failures. Every
+issued challenge counts until its window expires.
 
 | Variable (Compose: `KARAOKE_` prefix) | Default | Key |
 |---|---|---|
@@ -463,6 +475,19 @@ failures. Every issued challenge counts until its window expires.
 | `RATE_LIMIT_REGISTRATION_EMAIL` | `5/24h` | client IP + normalized email |
 | `RATE_LIMIT_PASSWORD` | `10/1h` | account + client IP (password change) |
 | `RATE_LIMIT_ADMIN` | `120/1m` | admin account (failed participant list, disable/enable and reset requests) |
+
+Shared venue address: guests on the venue Wi-Fi usually reach the API from
+one NAT address (or one IPv6 /64) and share every per-IP budget.
+`RATE_LIMIT_LOGIN_IP` (`30/1m`) counts only failed and in-flight logins, so
+successful sign-ins never use it up; 30 mistyped passwords per minute across
+the whole room is ample for normal use, but raise it (e.g. `100/1m`) if
+`429` answers appear on login while many guests sign in at once. For an
+on-site registration event where guests register from the shared address,
+raise `RATE_LIMIT_CHALLENGE` (every challenge counts, including successful
+registrations; e.g. `300/1h`) and `RATE_LIMIT_REGISTRATION_IP` (e.g.
+`200/1h`) for the event, then restore the defaults; the per-email limits
+stay unchanged. Changing a limit needs an API restart, which also clears
+all counters.
 
 The limiter is process-local memory: run **exactly one API replica**. Several
 replicas would each keep their own counters, which is not equivalent
@@ -578,7 +603,14 @@ Then apply the upgrade in exactly this order, all with `C`:
   the participant player; never staff pages or other users' data.
 - Challenge cleanup: the API deletes unconsumed challenges one hour after
   they expire and consumed ones after 24 hours, at start and then every
-  5 minutes; it never touches accounts, favorites or history.
+  5 minutes, in batches of 100 rows until none are left; it never touches
+  accounts, favorites or history.
+- Catalog pagination state (`catalog_traversals`): a first catalog page
+  whose results need more pages stores one snapshot (single-page results
+  store nothing). Each user keeps at most the 5 newest snapshots; an older
+  cursor then answers `400 invalid_cursor` and the catalog page restarts
+  from page 1. Snapshots expire after one hour and are deleted in batches of
+  100 rows at start and every 5 minutes.
 - Disable/enable (`/admin/participants`, `PATCH
   /v1/admin/participants/{id}`): disabling deletes all of the participant's
   sessions in the same transaction and blocks login (the login answer stays
@@ -596,11 +628,12 @@ Then apply the upgrade in exactly this order, all with `C`:
   plays through on one URL; after expiry the player requests a fresh
   descriptor for the latest package. `MAX_DURATION_MS` is capped so the TTL
   stays within SigV4's seven days.
-- Log redaction: API logs carry the method, the URL path (never the query
-  string, so no signed URL parameters) and the internal error. Passwords,
-  raw challenges and nonces, session and CSRF tokens, signed query strings
-  and media contents are never logged; a challenge is stored only as its
-  SHA-256 hash.
+- Log content: API logs carry the method, the URL path (not the query
+  string, so no signed URL parameters) and the internal error. The current
+  API and worker do not log passwords, raw challenges and nonces, session
+  and CSRF tokens, signed query strings or media contents (checked by code
+  review and grep, not enforced by a redaction layer); a challenge is stored
+  only as its SHA-256 hash.
 - Production credentials: generate new secrets and a strong admin password
   for every Internet deployment. The local demo credentials in
   `deploy/docker-compose.yml`, `.env.example`, tests and acceptance scripts
@@ -660,8 +693,10 @@ Rate limits: a full run makes 4 registrations and issues 4 challenges from one
 address, against the per-IP defaults of 20 registrations and 30 challenges per
 hour ([rate limits](#registration-proof-of-work-and-rate-limits)), so about 5
 full local runs (or 5 reruns of `real-participant`) fit in one hour. Login
-limits are not a concern: each flow fails at most two participant logins and
-successful logins clear their keys. Restarting the API resets all counters.
+limits are not a concern: each flow fails at most two participant logins
+(well under the per-IP `30/1m`), and a successful login clears its IP + email
+key and does not count against the per-IP login limit. Restarting the API
+resets all counters.
 
 Artifacts: the real config turns traces, screenshots and videos off, because
 these runs type the admin and generated participant passwords, display a
@@ -721,9 +756,11 @@ separated mode exists. The manual `score_transcriber=mr_mt3` choice remains an
 experimental score-transcriber selection independent of accompaniment mode.
 The failure artifact contains exactly one file, the API and worker logs
 (`stack.log`): no Playwright test-results, traces, screenshots, videos or
-error-context snapshots, and never passwords, temporary passwords, challenges,
-nonces, signed URLs, working stems, private MinIO credentials or downloaded
-user/package media.
+error-context snapshots, working stems or downloaded user/package media. The
+current API and worker do not log passwords, temporary passwords,
+challenges, nonces, signed query strings or private MinIO credentials; this
+was verified by grep of the logging code, but there is no redaction layer, so
+a future log line could leak one. Review new log statements accordingly.
 Fast push/PR CI does not run this slow workflow.
 
 ### Historical format-1 environment and results

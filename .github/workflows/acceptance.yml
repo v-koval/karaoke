@@ -13,7 +13,9 @@
 # stored in git, an image or an artifact. The failure artifact holds only the
 # API and worker logs: Playwright test-results are never uploaded (traces,
 # screenshots and videos are off, and error-context page snapshots could show
-# passwords or signed URLs).
+# passwords or signed URLs). The current API/worker do not log passwords or
+# signed query strings; this was verified by grep, but there is no redaction
+# layer, so review new log lines before relying on it.
 name: real-acceptance
 on:
   schedule:
