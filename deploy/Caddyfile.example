@@ -1,0 +1,26 @@
+# Example HTTPS reverse proxy for an Internet-facing Karaoke stack
+# (see docs/operations.md, "Internet deployment").
+#
+# Replace both example.com names with DNS names the venue controls. Caddy
+# obtains certificates, terminates TLS and redirects HTTP to HTTPS on its own;
+# only host ports 80 and 443 are public. Run Caddy on the same host as the
+# Compose stack so the API (KARAOKE_API_BIND=127.0.0.1, port 8080) and MinIO
+# (KARAOKE_MINIO_BIND=127.0.0.1, port 9100) stay on loopback. PostgreSQL and
+# the MinIO console are never proxied.
+#
+# The API trusts this proxy's X-Forwarded-For only with
+# KARAOKE_TRUSTED_PROXIES=127.0.0.1/32,::1/128 and never trusts
+# X-Forwarded-Proto (set KARAOKE_SECURE_COOKIES=true instead).
+
+karaoke.example.com {
+	encode zstd gzip
+	reverse_proxy 127.0.0.1:8080
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+}
+
+# Public S3 endpoint (KARAOKE_S3_PUBLIC_ENDPOINT=https://s3.karaoke.example.com).
+# Signed URLs cover the Host header, which reverse_proxy passes unchanged.
+s3.karaoke.example.com {
+	reverse_proxy 127.0.0.1:9100
+	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
+}

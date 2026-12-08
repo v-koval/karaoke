@@ -103,6 +103,21 @@ services:
       # true when TLS ends at a reverse proxy: session and CSRF cookies are then
       # always Secure (the API never trusts X-Forwarded-Proto).
       SECURE_COOKIES: ${KARAOKE_SECURE_COOKIES:-false}
+      # Comma-separated IPs/CIDRs of reverse-proxy hops allowed to supply
+      # X-Forwarded-For (empty: the socket address is the client). Behind the
+      # loopback Caddy of deploy/Caddyfile.example: 127.0.0.1/32,::1/128.
+      TRUSTED_PROXIES: ${KARAOKE_TRUSTED_PROXIES:-}
+      # Registration proof-of-work: leading zero bits, 18..24.
+      REGISTRATION_POW_DIFFICULTY: ${KARAOKE_REGISTRATION_POW_DIFFICULTY:-20}
+      # Rate policies "<count>/<Go duration>". The limiter is process-local:
+      # run a single api replica (several replicas need a shared limiter).
+      RATE_LIMIT_LOGIN: ${KARAOKE_RATE_LIMIT_LOGIN:-5/1m}
+      RATE_LIMIT_LOGIN_IP: ${KARAOKE_RATE_LIMIT_LOGIN_IP:-30/1m}
+      RATE_LIMIT_CHALLENGE: ${KARAOKE_RATE_LIMIT_CHALLENGE:-30/1h}
+      RATE_LIMIT_REGISTRATION_IP: ${KARAOKE_RATE_LIMIT_REGISTRATION_IP:-20/1h}
+      RATE_LIMIT_REGISTRATION_EMAIL: ${KARAOKE_RATE_LIMIT_REGISTRATION_EMAIL:-5/24h}
+      RATE_LIMIT_PASSWORD: ${KARAOKE_RATE_LIMIT_PASSWORD:-10/1h}
+      RATE_LIMIT_ADMIN: ${KARAOKE_RATE_LIMIT_ADMIN:-120/1m}
       # Background retry of storage deletion tasks (1s..24h).
       DELETION_JANITOR_INTERVAL: ${KARAOKE_DELETION_JANITOR_INTERVAL:-5m}
       # First admin: set both (password >= 12 chars) for the first start only.

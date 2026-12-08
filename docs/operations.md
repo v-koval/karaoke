@@ -96,8 +96,8 @@ Set `KARAOKE_ADMIN_EMAIL` and `KARAOKE_ADMIN_PASSWORD` (≥ 12 characters) for
 the first start. The API creates that admin only when no active admin exists
 (log line `api: bootstrap admin account created`) and never changes an
 existing account or password. Remove both variables from the env file after
-the first login. There is no self-registration; staff accounts are created
-by an admin.
+the first login. Staff accounts are created by an admin; only participants
+register themselves (see [Participant operations](#participant-operations)).
 
 ## SoundFonts
 
@@ -310,6 +310,147 @@ client-generated id, so a create whose response was lost is retried with the
 same id and returns the same production instead of a duplicate (another
 owner or other details under that id answer `409 production_id_in_use`).
 Concurrent completions of the same cover bytes share one asset.
+
+## Internet deployment
+
+The participant catalog is reachable from the Internet, so the stack runs
+behind an HTTPS reverse proxy on the same host. `deploy/Caddyfile.example` is
+a complete Caddy configuration: replace both `karaoke.example.com` and
+`s3.karaoke.example.com` with DNS names the venue controls. Caddy obtains the
+certificates, terminates TLS, redirects HTTP to HTTPS and adds HSTS; the API
+(`127.0.0.1:8080`) and the MinIO S3 API (`127.0.0.1:9100`) stay on loopback.
+Only host ports 80 and 443 are opened in the firewall. PostgreSQL (loopback
+`15433`) and the MinIO console (loopback `9101`) are never published or
+proxied.
+
+The production env file (outside git, next to the secrets from
+[Deploy](#deploy)) must contain:
+
+<!-- production-env -->
+```sh
+KARAOKE_API_BIND=127.0.0.1
+KARAOKE_MINIO_BIND=127.0.0.1
+KARAOKE_S3_PUBLIC_ENDPOINT=https://s3.karaoke.example.com
+KARAOKE_CORS_ORIGINS=https://karaoke.example.com
+KARAOKE_SECURE_COOKIES=true
+KARAOKE_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+```
+
+`TestParticipantDeploymentEnvironment` (`internal/config`) loads exactly this
+block through the Compose `api` environment. Browsers then load signed media
+and upload URLs from the HTTPS S3 name; SigV4 signatures cover the `Host`
+header, which Caddy passes through unchanged. Recreate `minio` after changing
+`KARAOKE_CORS_ORIGINS`.
+
+Proxy trust: the API reads the client address from the socket. Only when the
+socket peer is inside `TRUSTED_PROXIES` (Compose `KARAOKE_TRUSTED_PROXIES`)
+does it walk `X-Forwarded-For` from the right, skipping trusted hops; a
+malformed header falls back to the socket address, and the header from any
+other peer is ignored. The list is comma-separated IP addresses or CIDR
+prefixes (`10.0.0.1` means `10.0.0.1/32`; `2001:db8::/32`); empty (the
+default) trusts nobody. `Forwarded` and `X-Forwarded-Proto` are never read:
+cookie security comes from `SECURE_COOKIES=true` only.
+
+### Registration proof-of-work and rate limits
+
+`REGISTRATION_POW_DIFFICULTY` (default `20` leading zero bits, allowed
+18–24) sets the work for a registration challenge; challenges live 5 minutes
+and are single-use. Rate policies are `<count>/<Go duration>`, both positive
+(e.g. `5/1m`, `20/1h`, `5/24h`); over the limit the API answers
+`429 rate_limited` with `Retry-After`. A successful request clears its key.
+
+| Variable (Compose: `KARAOKE_` prefix) | Default | Key |
+|---|---|---|
+| `RATE_LIMIT_LOGIN` | `5/1m` | client IP + normalized email |
+| `RATE_LIMIT_LOGIN_IP` | `30/1m` | client IP |
+| `RATE_LIMIT_CHALLENGE` | `30/1h` | client IP (every issued challenge) |
+| `RATE_LIMIT_REGISTRATION_IP` | `20/1h` | client IP |
+| `RATE_LIMIT_REGISTRATION_EMAIL` | `5/24h` | client IP + normalized email |
+| `RATE_LIMIT_PASSWORD` | `10/1h` | account + client IP (password change) |
+| `RATE_LIMIT_ADMIN` | `120/1m` | admin account (participant list, disable/enable, reset) |
+
+The limiter is process-local memory: run **exactly one API replica**. Several
+replicas would each keep their own counters, which is not equivalent
+protection; scaling the API requires a shared limiter first. Restarting the
+API resets all counters.
+
+Invalid values stop the API at start with an error naming the variable,
+never its value or any secret.
+
+## Participant upgrade (migrations 8–10)
+
+Apply in exactly this order (`C` as in [Backup and restore](#backup-and-restore)):
+
+1. Create and verify the PostgreSQL + bucket backup from
+   [Backup and restore](#backup-and-restore) (dump and `mc mirror` together;
+   check the dump with `pg_restore --list` and the mirrored object count).
+   Keep the pair: it is the only way back to the pre-participant schema.
+2. Ensure the database role may create the `pg_trgm` extension (the default
+   Compose role owns the database and may; with a restricted role run
+   `CREATE EXTENSION IF NOT EXISTS pg_trgm;` once as a superuser).
+   Migration 8 (`000008_participant_role.sql`, adds the `participant` enum
+   value) is goose `NO TRANSACTION`; migrations 9
+   (`000009_participant_library.sql`: `pg_trgm`, `must_change_password`,
+   registration challenges, favorites, history, indexes) and 10
+   (`000010_catalog_traversals.sql`: catalog pagination state) are
+   transactional.
+3. Migrate before starting the new API/frontend, with the new API image, and
+   check that the latest version is 10:
+   ```sh
+   $C build api
+   $C run --rm --no-deps api -migrate-only
+   $C exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT max(version_id) FROM goose_db_version WHERE is_applied"'
+   ```
+   The old API keeps working on the additive schema.
+4. Recreate the API and worker without deleting volumes
+   (`$C up -d --build api worker`; never `down -v`). Worker behaviour is
+   unchanged.
+5. Verify: `GET /healthz` over HTTPS, admin login, a participant registration
+   in a browser, playback of a v1 (synth) and a v2 (separated) package, and
+   that the player's signed media URLs start with `https://` and the S3 name.
+6. Application rollback: restore the previous API/frontend image and keep the
+   additive schema (old code ignores the new tables and enum value). Never run
+   `-migrate-down` or SQL down once participant, favorite or history data
+   exists (migration 8's down refuses while participants exist, and the enum
+   value is never removed). Restoring the paired backup is a separate
+   disaster-recovery decision that discards everything written since.
+
+## Participant operations
+
+- Registration: anyone who can reach the site registers at `/register`
+  (email, password of 12–128 characters, browser proof-of-work). Participants
+  see only the catalog (`/catalog`: search, language and accompaniment
+  filters, newest/title/artist sort), their own favorites and history, and
+  the participant player; never staff pages or other users' data.
+- Challenge cleanup: the API deletes unconsumed challenges one hour after
+  they expire and consumed ones after 24 hours, at start and then every
+  5 minutes; it never touches accounts, favorites or history.
+- Disable/enable (`/admin/participants`, `PATCH
+  /v1/admin/participants/{id}`): disabling deletes all of the participant's
+  sessions in the same transaction and blocks login (the login answer stays
+  the generic `invalid_credentials`); favorites and history are kept.
+  Enabling allows login again but restores no session. An admin cannot
+  disable their own account.
+- Temporary password (`POST /v1/admin/participants/{id}/password-reset`):
+  the admin sets a 12–128 character password without seeing the old one; the
+  participant's sessions are revoked and `must_change_password` is set. After
+  logging in with it the participant can only use `me`, logout and password
+  change until they choose a new password, which revokes their other
+  sessions. Hand the temporary password over out of band.
+- Participant media TTL: the player descriptor signs video and lyrics URLs
+  for `MAX_DURATION_MS` + 5 minutes (default 20 + 5 = 25 minutes), so a song
+  plays through on one URL; after expiry the player requests a fresh
+  descriptor for the latest package. `MAX_DURATION_MS` is capped so the TTL
+  stays within SigV4's seven days.
+- Log redaction: API logs carry the method, the URL path (never the query
+  string, so no signed URL parameters) and the internal error. Passwords,
+  raw challenges and nonces, session and CSRF tokens, signed query strings
+  and media contents are never logged; a challenge is stored only as its
+  SHA-256 hash.
+- Production credentials: generate new secrets and a strong admin password
+  for every Internet deployment. The local demo credentials in
+  `deploy/docker-compose.yml`, `.env.example`, tests and acceptance scripts
+  are forbidden in production.
 
 ## Real acceptance
 

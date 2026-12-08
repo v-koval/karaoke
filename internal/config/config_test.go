@@ -2,6 +2,9 @@ package config
 
 import (
 	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -465,5 +468,195 @@ func TestLoadRejectsInvalidRateLimitPolicies(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// participantDeploymentKeys are the API settings the Internet deployment
+// documents; each must reach Go under the same name with the same default.
+var participantDeploymentKeys = []string{
+	"SECURE_COOKIES", "TRUSTED_PROXIES", "REGISTRATION_POW_DIFFICULTY",
+	"RATE_LIMIT_LOGIN", "RATE_LIMIT_LOGIN_IP", "RATE_LIMIT_CHALLENGE",
+	"RATE_LIMIT_REGISTRATION_IP", "RATE_LIMIT_REGISTRATION_EMAIL",
+	"RATE_LIMIT_PASSWORD", "RATE_LIMIT_ADMIN",
+}
+
+func readRepoFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", filepath.FromSlash(path)))
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return strings.ReplaceAll(string(data), "\r\n", "\n")
+}
+
+// parseEnvLines returns the uncommented KEY=VALUE assignments of an env file.
+func parseEnvLines(text string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, v, ok := strings.Cut(line, "="); ok {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+var composeEnvRe = regexp.MustCompile(`^      ([A-Z0-9_]+): \$\{(KARAOKE_[A-Z0-9_]+):-([^}]*)\}$`)
+
+type composeVar struct{ source, def string }
+
+// apiComposeEnv maps each interpolated environment entry of the Compose api
+// service to its KARAOKE_* source variable and default.
+func apiComposeEnv(t *testing.T) map[string]composeVar {
+	t.Helper()
+	text := readRepoFile(t, "deploy/docker-compose.yml")
+	_, rest, ok := strings.Cut(text, "\n  api:\n")
+	if !ok {
+		t.Fatal("compose file has no api service")
+	}
+	api, _, _ := strings.Cut(rest, "\n  worker:\n")
+	out := map[string]composeVar{}
+	for _, line := range strings.Split(api, "\n") {
+		if m := composeEnvRe.FindStringSubmatch(line); m != nil {
+			out[m[1]] = composeVar{source: m[2], def: m[3]}
+		}
+	}
+	return out
+}
+
+// documentedProductionEnv is the sh block that follows the
+// "production-env" marker in docs/operations.md.
+func documentedProductionEnv(t *testing.T) map[string]string {
+	t.Helper()
+	text := readRepoFile(t, "docs/operations.md")
+	_, rest, ok := strings.Cut(text, "<!-- production-env -->\n```sh\n")
+	if !ok {
+		t.Error("docs/operations.md has no production-env block")
+		return map[string]string{}
+	}
+	block, _, ok := strings.Cut(rest, "\n```")
+	if !ok {
+		t.Fatal("unterminated production-env block")
+	}
+	return parseEnvLines(block)
+}
+
+// TestParticipantDeploymentEnvironment is the deployment contract: the
+// documented production env, interpolated through the Compose api service,
+// must load as the Internet configuration, and .env.example must document the
+// same defaults under the direct Go names.
+func TestParticipantDeploymentEnvironment(t *testing.T) {
+	compose := apiComposeEnv(t)
+	example := parseEnvLines(readRepoFile(t, ".env.example"))
+	prod := documentedProductionEnv(t)
+
+	wantDefaults := map[string]string{
+		"SECURE_COOKIES": "false", "TRUSTED_PROXIES": "", "REGISTRATION_POW_DIFFICULTY": "20",
+		"RATE_LIMIT_LOGIN": "5/1m", "RATE_LIMIT_LOGIN_IP": "30/1m", "RATE_LIMIT_CHALLENGE": "30/1h",
+		"RATE_LIMIT_REGISTRATION_IP": "20/1h", "RATE_LIMIT_REGISTRATION_EMAIL": "5/24h",
+		"RATE_LIMIT_PASSWORD": "10/1h", "RATE_LIMIT_ADMIN": "120/1m",
+	}
+	for _, key := range participantDeploymentKeys {
+		cv, ok := compose[key]
+		if !ok {
+			t.Errorf("compose api service does not pass %s", key)
+			continue
+		}
+		if cv.source != "KARAOKE_"+key || cv.def != wantDefaults[key] {
+			t.Errorf("compose %s = ${%s:-%s}, want ${KARAOKE_%s:-%s}", key, cv.source, cv.def, key, wantDefaults[key])
+		}
+		if v, ok := example[key]; !ok || v != wantDefaults[key] {
+			t.Errorf(".env.example %s=%q (present %v), want %q", key, v, ok, wantDefaults[key])
+		}
+	}
+	for _, k := range []string{"KARAOKE_API_BIND", "KARAOKE_MINIO_BIND"} {
+		if prod[k] != "127.0.0.1" {
+			t.Errorf("documented production %s=%q, want 127.0.0.1", k, prod[k])
+		}
+	}
+	for k, want := range map[string]string{
+		"KARAOKE_S3_PUBLIC_ENDPOINT": "https://s3.karaoke.example.com",
+		"KARAOKE_CORS_ORIGINS":       "https://karaoke.example.com",
+	} {
+		if prod[k] != want {
+			t.Errorf("documented production %s=%q, want %q", k, prod[k], want)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+
+	// Compose interpolation of the documented production env.
+	load := func(t *testing.T, override map[string]string) (Config, error) {
+		t.Helper()
+		setValidEnv(t)
+		t.Setenv("WORKER_TOKEN", "deploy-secret-worker-token-0123456789abcdef")
+		t.Setenv("S3_SECRET_KEY", "deploy-secret-s3-key")
+		t.Setenv("DATABASE_URL", "postgres://karaoke:deploy-secret-db-password@postgres:5432/karaoke")
+		for _, key := range participantDeploymentKeys {
+			cv := compose[key]
+			value := cv.def
+			if v := prod[cv.source]; v != "" {
+				value = v
+			}
+			if v, ok := override[key]; ok {
+				value = v
+			}
+			t.Setenv(key, value)
+		}
+		return Load()
+	}
+
+	cfg, err := load(t, nil)
+	if err != nil {
+		t.Fatalf("documented production env rejected: %v", err)
+	}
+	if !cfg.SecureCookies {
+		t.Error("documented production env does not set SECURE_COOKIES=true")
+	}
+	wantProxies := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("::1/128")}
+	if !slices.Equal(cfg.TrustedProxies, wantProxies) {
+		t.Errorf("trusted proxies %v, want exactly %v", cfg.TrustedProxies, wantProxies)
+	}
+	if cfg.RegistrationPoWDifficulty != 20 {
+		t.Errorf("difficulty %d, want 20", cfg.RegistrationPoWDifficulty)
+	}
+	want := auth.RateLimits{
+		Login:             auth.RatePolicy{Limit: 5, Window: time.Minute},
+		LoginIP:           auth.RatePolicy{Limit: 30, Window: time.Minute},
+		Challenge:         auth.RatePolicy{Limit: 30, Window: time.Hour},
+		RegistrationIP:    auth.RatePolicy{Limit: 20, Window: time.Hour},
+		RegistrationEmail: auth.RatePolicy{Limit: 5, Window: 24 * time.Hour},
+		Password:          auth.RatePolicy{Limit: 10, Window: time.Hour},
+		Admin:             auth.RatePolicy{Limit: 120, Window: time.Minute},
+	}
+	if cfg.RateLimits != want {
+		t.Errorf("rate limits %+v, want %+v", cfg.RateLimits, want)
+	}
+	if cfg.RateLimits.Challenge.Window != time.Hour || cfg.RateLimits.RegistrationIP.Window != time.Hour {
+		t.Errorf("challenge/registration windows %v/%v, want one hour",
+			cfg.RateLimits.Challenge.Window, cfg.RateLimits.RegistrationIP.Window)
+	}
+
+	secrets := []string{"deploy-secret-worker-token", "deploy-secret-s3-key", "deploy-secret-db-password"}
+	for _, key := range participantDeploymentKeys {
+		bad := "deploy-secret-invalid-value"
+		t.Run("invalid_"+key, func(t *testing.T) {
+			_, err := load(t, map[string]string{key: bad})
+			if err == nil {
+				t.Fatalf("%s=%q accepted", key, bad)
+			}
+			if !strings.Contains(err.Error(), key) {
+				t.Errorf("error %q does not name %s", err, key)
+			}
+			for _, s := range append(secrets, bad) {
+				if strings.Contains(err.Error(), s) {
+					t.Errorf("error %q leaks %q", err, s)
+				}
+			}
+		})
 	}
 }
