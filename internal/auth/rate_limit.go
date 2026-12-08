@@ -104,6 +104,22 @@ func (l *RateLimiter) Reset(key string) {
 	delete(l.fails, key)
 }
 
+// Release refunds a single reservation for key (the caller's own attempt that
+// succeeded) and keeps every other reservation, so earlier failures still
+// count until their window expires. It is a no-op for an unknown key.
+func (l *RateLimiter) Release(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	ts := l.fails[key]
+	switch len(ts) {
+	case 0:
+	case 1:
+		delete(l.fails, key)
+	default:
+		l.fails[key] = ts[:len(ts)-1]
+	}
+}
+
 // RetryAfter returns the rounded-up lifetime of the oldest active reservation
 // when the key has reached its limit, or zero while the key can be reserved.
 func (l *RateLimiter) RetryAfter(key string) time.Duration {

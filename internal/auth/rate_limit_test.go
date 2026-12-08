@@ -36,6 +36,33 @@ func TestRateLimiterRetryAndReset(t *testing.T) {
 	}
 }
 
+func TestRateLimiterReleaseRefundsOneReservation(t *testing.T) {
+	now := time.Unix(1000, 0)
+	l := NewRateLimiter(3, time.Minute, 10, func() time.Time { return now })
+	for i := 0; i < 3; i++ {
+		if !l.Reserve("key") {
+			t.Fatalf("reservation %d failed", i)
+		}
+	}
+	l.Release("key")
+	if !l.Reserve("key") {
+		t.Fatal("release must refund exactly one attempt")
+	}
+	if l.Reserve("key") {
+		t.Fatal("release must not refund the other attempts")
+	}
+	l.Release("missing") // no-op on an unknown key
+	if got := l.size(); got != 1 {
+		t.Fatalf("release of unknown key created state: size=%d", got)
+	}
+	for i := 0; i < 5; i++ {
+		l.Release("key")
+	}
+	if got := l.size(); got != 0 {
+		t.Fatalf("fully released key kept state: size=%d", got)
+	}
+}
+
 func TestRateLimiterConcurrentReservation(t *testing.T) {
 	l := NewRateLimiter(5, time.Minute, 10, time.Now)
 	var admitted atomic.Int32

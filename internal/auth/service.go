@@ -198,7 +198,11 @@ func (s *Service) Login(ctx context.Context, in LoginInput) (LoginResult, error)
 	if err := s.store.CreateSession(ctx, u.ID, tokenHash, csrfHash, exp); err != nil {
 		return LoginResult{}, err
 	}
-	s.ipLimiter.Reset(ipKey)
+	// The per-IP dimension is never cleared by a success: otherwise one valid
+	// account would let a client spray other emails indefinitely. Only this
+	// attempt's own reservation is refunded, so successful logins of many
+	// guests behind one NAT address do not use up the shared IP budget.
+	s.ipLimiter.Release(ipKey)
 	s.limiter.Reset(key)
 	return LoginResult{User: u.User, SessionToken: token, CSRFToken: csrf, ExpiresAt: exp, MaxAge: int(s.ttl.Seconds())}, nil
 }

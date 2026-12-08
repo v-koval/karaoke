@@ -3,6 +3,7 @@ package auth
 import (
 	"context"
 	"crypto/sha256"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -250,6 +251,53 @@ func TestLoginSuccessResetsLimiter(t *testing.T) {
 		}
 		if _, err := svc.Login(context.Background(), good); err != nil {
 			t.Fatalf("round %d: %v", round, err)
+		}
+	}
+}
+
+func TestLoginSuccessDoesNotClearIPFailures(t *testing.T) {
+	svc, st, c := newTestService(t)
+	st.addUser("attacker@example.com", "participant", true)
+	own := LoginInput{Email: "attacker@example.com", Password: "secret-password-1", Client: "203.0.113.7"}
+	// Spray other accounts until one attempt short of the per-IP limit.
+	for i := 0; i < loginIPLimit-1; i++ {
+		in := LoginInput{Email: fmt.Sprintf("victim-%d@example.com", i), Password: "guess", Client: own.Client}
+		if _, err := svc.Login(context.Background(), in); err != ErrInvalidCredentials {
+			t.Fatalf("spray %d: %v", i, err)
+		}
+	}
+	// The attacker's own successful login must not wipe the IP failures.
+	if _, err := svc.Login(context.Background(), own); err != nil {
+		t.Fatalf("own login: %v", err)
+	}
+	// Only the success's own attempt was refunded: one failure remains in the
+	// IP budget, after which every further failure is blocked.
+	last := LoginInput{Email: "victim-last@example.com", Password: "guess", Client: own.Client}
+	if _, err := svc.Login(context.Background(), last); err != ErrInvalidCredentials {
+		t.Fatalf("final in-budget failure: %v", err)
+	}
+	in := LoginInput{Email: "victim-final@example.com", Password: "guess", Client: own.Client}
+	if _, err := svc.Login(context.Background(), in); err != ErrRateLimited {
+		t.Fatalf("IP limit after own successful login: %v, want rate limited", err)
+	}
+	if retry := svc.loginRetryAfter(own.Client, in.Email); retry <= 0 {
+		t.Fatalf("Retry-After=%v, want positive", retry)
+	}
+	c.t = c.t.Add(61 * time.Second)
+	if _, err := svc.Login(context.Background(), in); err != ErrInvalidCredentials {
+		t.Fatalf("after window: %v", err)
+	}
+}
+
+func TestLoginIPLimitToleratesSuccessfulLoginsBehindNAT(t *testing.T) {
+	svc, st, _ := newTestService(t)
+	// Guests behind one venue NAT share an address. Successful logins refund
+	// their own attempt, so many guests can sign in within one window.
+	for i := 0; i < loginIPLimit*2; i++ {
+		email := fmt.Sprintf("guest-%d@example.com", i)
+		st.addUser(email, "participant", true)
+		if _, err := svc.Login(context.Background(), LoginInput{Email: email, Password: "secret-password-1", Client: "198.51.100.1"}); err != nil {
+			t.Fatalf("guest %d: %v", i, err)
 		}
 	}
 }
