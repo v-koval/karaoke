@@ -248,11 +248,18 @@ func (r *Repository) activeAccountByID(ctx context.Context, id string) (auth.Use
 	return user, err
 }
 
+// SweepChallenges deletes one bounded batch of at most challengeCleanupLimit
+// challenges that were consumed over 24 hours ago or expired unconsumed over
+// an hour ago. It never touches accounts, favorites or history.
 func (r *Repository) SweepChallenges(ctx context.Context, now time.Time) (int64, error) {
 	tag, err := r.pool.Exec(ctx, `
-		DELETE FROM registration_challenges
-		WHERE (consumed_at IS NOT NULL AND consumed_at < $1)
-		   OR (consumed_at IS NULL AND expires_at < $2)`,
-		now.Add(-24*time.Hour), now.Add(-time.Hour))
+		WITH old AS (
+			SELECT id FROM registration_challenges
+			WHERE (consumed_at IS NOT NULL AND consumed_at < $1)
+			   OR (consumed_at IS NULL AND expires_at < $2)
+			LIMIT $3
+		)
+		DELETE FROM registration_challenges c USING old WHERE c.id = old.id`,
+		now.Add(-24*time.Hour), now.Add(-time.Hour), challengeCleanupLimit)
 	return tag.RowsAffected(), err
 }
