@@ -7,7 +7,8 @@
 import { join } from 'node:path'
 import { expect, test, type Locator, type Page } from '@playwright/test'
 import { accompanimentLabels, type AccompanimentMode } from '../src/accompaniment'
-import { OUTPUT, real, saveResult, SOUNDFONT_NAME, verifyPackage, watchErrors, type PublishedResult } from './support/realStack'
+import type { Package } from '../src/api/packages'
+import { OUTPUT, real, saveResult, SOUNDFONT_NAME, staffApi, verifyPackage, watchErrors, type PublishedResult } from './support/realStack'
 
 const FIXTURES: { file: string; language: 'ru' | 'en'; picture: 'visualizer' | 'source' }[] = [
   { file: 'ru-audio.wav', language: 'ru', picture: 'visualizer' },
@@ -193,7 +194,15 @@ for (const fx of FIXTURES) {
         await expect(active.filter({ hasText: word.text })).toHaveCount(0)
       }
 
-      saveResult({ fixture: fx.file, mode, language: fx.language, productionId, packageId, durationMs: manifest.duration_ms, word, stages: stageRows })
+      // The staff package names the revision and SoundFont later republication reuses.
+      const pkg = await staffApi<Package>(page.request, 'GET', `/v1/packages/${packageId}`)
+      expect(pkg.production_id).toBe(productionId)
+      expect(pkg.revision_id).toBe(manifest.revision_id)
+      const soundfontId = pkg.accompaniment_mode === 'synth' ? pkg.soundfont_id : null
+      saveResult({
+        fixture: fx.file, mode, language: fx.language, productionId, packageId, revisionId: pkg.revision_id, soundfontId,
+        durationMs: manifest.duration_ms, word, stages: stageRows,
+      })
       expect(errors).toEqual([])
     })
   }

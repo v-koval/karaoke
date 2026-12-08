@@ -8,6 +8,9 @@ import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { expect, type APIRequestContext, type Page } from '@playwright/test'
 import type { AccompanimentMode } from '../../src/accompaniment'
+import type { Job } from '../../src/api/jobs'
+import type { RenderResult } from '../../src/api/packages'
+import type { Revision } from '../../src/api/revisions'
 
 const here = dirname(fileURLToPath(import.meta.url))
 export const WEB_ROOT = resolve(here, '..', '..')
@@ -37,12 +40,21 @@ export const real = {
 
 export const SOUNDFONT_NAME = 'FluidR3_GM'
 
+/**
+ * What the Chromium pipeline published, shared with the later projects through
+ * packages.json. Only public identifiers and timings: never passwords,
+ * temporary passwords, signed URLs, challenges or nonces.
+ */
 export interface PublishedResult {
   fixture: string
   mode: AccompanimentMode
   language: 'ru' | 'en'
   productionId: string
   packageId: string
+  /** The revision the package was rendered from (the production's current revision). */
+  revisionId: string
+  /** The package's SoundFont (synth only; null for separated packages). */
+  soundfontId: string | null
   durationMs: number
   /** The first word of the first line after the boundary edit (null: no words recognized). */
   word: { text: string; startMs: number; endMs: number; oldEndMs: number } | null
@@ -55,8 +67,13 @@ export function readResults(): PublishedResult[] {
 
 export function saveResult(r: PublishedResult) {
   mkdirSync(OUTPUT, { recursive: true })
+  // Explicit fields only, so nothing else (credentials, signed URLs) can ride along.
+  const record: PublishedResult = {
+    fixture: r.fixture, mode: r.mode, language: r.language, productionId: r.productionId, packageId: r.packageId,
+    revisionId: r.revisionId, soundfontId: r.soundfontId, durationMs: r.durationMs, word: r.word, stages: r.stages,
+  }
   const all = readResults().filter((x) => x.fixture !== r.fixture || x.mode !== r.mode)
-  writeFileSync(RESULTS, JSON.stringify([...all, r], null, 2))
+  writeFileSync(RESULTS, JSON.stringify([...all, record], null, 2))
 }
 
 export function watchErrors(page: Page) {
@@ -230,4 +247,79 @@ export async function verifyPackage(
     expect(Math.abs(Number(audio.format.duration) * 1000 - m.duration_ms)).toBeLessThanOrEqual(100)
   }
   return m
+}
+
+/**
+ * One staff API call with a signed-in staff request context (its session
+ * cookie, plus the CSRF header on POST); any non-2xx status fails the test
+ * with the response body.
+ */
+export async function staffApi<T>(request: APIRequestContext, method: 'GET' | 'POST', path: string, body?: unknown): Promise<T> {
+  const response = method === 'GET'
+    ? await request.get(path)
+    : await request.post(path, { headers: await csrf(request), data: body })
+  expect(response.status(), `${method} ${path}: ${await response.text()}`).toBeGreaterThanOrEqual(200)
+  expect(response.status(), `${method} ${path}`).toBeLessThan(300)
+  return response.status() === 204 ? undefined as T : await response.json() as T
+}
+
+const RENDER_TIMEOUT_MS = 15 * 60_000
+
+/**
+ * The package a render request published: at once when the configuration was
+ * already published, otherwise by polling the render job through the staff
+ * jobs list (the API has no single-job GET) until its output names the
+ * package. A failed or cancelled job, or the timeout, fails the test.
+ */
+export async function waitForPublishedPackage(request: APIRequestContext, render: RenderResult): Promise<string> {
+  if (render.package) return render.package.id
+  expect(render.job, 'a render request answers a job or a package').not.toBeNull()
+  const ref = render.job!
+  const deadline = Date.now() + RENDER_TIMEOUT_MS
+  for (;;) {
+    const { items } = await staffApi<{ items: Job[] }>(request, 'GET', `/v1/jobs?production_id=${encodeURIComponent(ref.production_id)}`)
+    const job = items.find((j) => j.id === ref.id)
+    expect(job, `render job ${ref.id} is listed`).toBeDefined()
+    const out = job!.output as { published_package_id?: unknown } | null
+    if (job!.status === 'succeeded' && typeof out?.published_package_id === 'string' && out.published_package_id) {
+      return out.published_package_id
+    }
+    if (job!.status === 'failed' || job!.status === 'cancelled') {
+      throw new Error(`render job ${ref.id} ${job!.status}: ${JSON.stringify(job!.error)}`)
+    }
+    if (Date.now() > deadline) throw new Error(`render job ${ref.id} still ${job!.status} after ${RENDER_TIMEOUT_MS} ms`)
+    await new Promise((resolve) => setTimeout(resolve, 3000))
+  }
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+/**
+ * Staff republication of a published result: a real child revision of its
+ * (current) revision that only toggles the visualizer wave, rendered and
+ * published in the same accompaniment mode (synth with the result's own
+ * SoundFont; separated never sends one), then verified like the original.
+ */
+export async function republishWithChangedVisualizer(request: APIRequestContext, result: PublishedResult): Promise<PublishedResult> {
+  const revision = await staffApi<Revision>(request, 'GET', `/v1/revisions/${result.revisionId}`)
+  const child = await staffApi<Revision>(request, 'POST', `/v1/revisions/${revision.id}/children`, {
+    base_version: revision.version,
+    score: revision.score,
+    lyrics: revision.lyrics,
+    visualizer: { ...revision.visualizer, show_wave: !revision.visualizer.show_wave },
+    change_summary: 'Participant acceptance: changed visualizer',
+  })
+  if (result.mode === 'synth') expect(result.soundfontId ?? '', 'synth republication needs the result SoundFont').toMatch(UUID)
+  const body = result.mode === 'synth'
+    ? { reviewed: true, allow_empty_score: true, accompaniment_mode: 'synth', soundfont_id: result.soundfontId }
+    : { reviewed: true, allow_empty_score: false, accompaniment_mode: 'demucs_no_vocals' }
+  const render = await staffApi<RenderResult>(request, 'POST', `/v1/revisions/${child.id}/render`, body)
+  const packageId = await waitForPublishedPackage(request, render)
+  expect(packageId).not.toBe(result.packageId)
+  await verifyPackage(request, packageId, join(OUTPUT, packageId), {
+    formatVersion: result.mode === 'synth' ? 1 : 2,
+    mode: result.mode,
+    picture: result.fixture.includes('video') ? 'source' : 'visualizer',
+  })
+  return { ...result, revisionId: child.id, packageId }
 }

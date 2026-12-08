@@ -3,8 +3,8 @@
 # workflow). It regenerates both legal fixtures, builds and starts the isolated
 # production Compose stack, and runs the real worker recovery tests, both synth
 # and separated real CPU pipelines for one matrix fixture, and the real UI suite
-# (two Chromium flows, Firefox and WebKit playback of both modes for that
-# fixture). Two independently bounded jobs cover the full fixture/mode matrix.
+# (two Chromium flows, two real participant flows with staff republication,
+# Firefox and WebKit playback of both modes for that fixture). Two independently bounded jobs cover the full fixture/mode matrix.
 # MR-MT3 remains an independent experimental score-model choice. Every
 # credential is generated for the run and masked;
 # no repository secret is needed. The SoundFont (FluidR3_GM, MIT) is taken from
@@ -31,8 +31,9 @@ concurrency:
 jobs:
   real-cpu:
     runs-on: ubuntu-latest
-    # Worst serial budget: 2*40m API + 2*(40+25)m Chromium + 90m setup/recovery.
-    timeout-minutes: 300
+    # Worst serial budget: 2*40m API + 2*(40+25)m Chromium + 2*20m participant
+    # (registration and one real republication each) + 90m setup/recovery.
+    timeout-minutes: 340
     strategy:
       fail-fast: false
       matrix:
@@ -125,7 +126,7 @@ jobs:
           KARAOKE_ACCEPT_S3_SECRET_KEY: ${{ env.ACCEPT_S3 }}
           KARAOKE_ACCEPT_S3_BUCKET: karaoke
         run: uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s -k '${{ matrix.fixture.file }}'
-      - name: Real UI (both modes in Chromium, Firefox and WebKit for ${{ matrix.fixture.file }})
+      - name: Real UI (both modes in Chromium with participant flows, Firefox and WebKit for ${{ matrix.fixture.file }})
         working-directory: web
         env:
           KARAOKE_REAL_URL: http://localhost:18180
@@ -136,6 +137,9 @@ jobs:
           npm ci
           npx playwright install --with-deps chromium firefox webkit
           npx playwright test -c playwright.real.config.ts --project=real-setup --project=real-chromium --grep 'real stack|${{ matrix.fixture.file }}'
+          # --grep does not filter dependency projects, so the participant flows
+          # run on their own (--no-deps) to keep this job to its fixture.
+          npx playwright test -c playwright.real.config.ts --project=real-participant --grep '${{ matrix.fixture.file }}' --no-deps
           npx playwright test -c playwright.real.config.ts --project=real-firefox --project=real-webkit --grep '${{ matrix.fixture.file }}' --no-deps
       - name: Stack logs
         if: always()

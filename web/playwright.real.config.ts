@@ -9,7 +9,8 @@ import { defineConfig, devices } from '@playwright/test'
 // Optional: KARAOKE_REAL_FIXTURES (default e2e/fixtures, from
 // scripts/generate_fixtures.py), KARAOKE_REAL_PIPELINE_TIMEOUT_MS, FFPROBE.
 // Projects: setup (SoundFont import) -> Chromium full pipeline for both
-// fixtures -> Firefox and WebKit playback of the packages it published.
+// fixtures -> Chromium participant flows (each republishes its package) ->
+// Firefox and WebKit playback of the latest packages recorded.
 const url = process.env.KARAOKE_REAL_URL
 if (!url) throw new Error('KARAOKE_REAL_URL is required (see docs/operations.md, "Real acceptance")')
 
@@ -36,15 +37,23 @@ export default defineConfig({
       use: { ...devices['Desktop Chrome'], ...launch('PW_CHROMIUM_EXECUTABLE') },
     },
     {
+      // Participant registration, latest-package playback, real staff
+      // republication and account administration on the published packages.
+      name: 'real-participant',
+      testMatch: /real-participant\.spec\.ts/,
+      dependencies: ['real-chromium'],
+      use: { ...devices['Desktop Chrome'], ...launch('PW_CHROMIUM_EXECUTABLE') },
+    },
+    {
       name: 'real-firefox',
       testMatch: /real-player\.spec\.ts/,
-      dependencies: ['real-chromium'],
+      dependencies: ['real-participant'],
       use: { ...devices['Desktop Firefox'], ...launch('PW_FIREFOX_EXECUTABLE') },
     },
     {
       name: 'real-webkit',
       testMatch: /real-player\.spec\.ts/,
-      dependencies: ['real-chromium'],
+      dependencies: ['real-participant'],
       use: { ...devices['Desktop Safari'], ...launch('PW_WEBKIT_EXECUTABLE') },
     },
   ],
