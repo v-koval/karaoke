@@ -482,7 +482,9 @@ C="docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.internet
 ```
 
 **Prerequisite, step 0: switch to the Internet network** (existing stacks
-started without the override only; fresh installs skip it). It runs the
+started without the override only; fresh installs skip it). Configure Caddy
+(`deploy/Caddyfile.example`, see [Internet deployment](#internet-deployment))
+and DNS first; from step 0 on, the venue is reached only through HTTPS. It runs the
 current, pre-upgrade images and changes nothing but the network, so it is a
 short, separate outage before the upgrade proper. First add the
 production-env block from [Internet deployment](#internet-deployment) to the
@@ -617,8 +619,34 @@ both modes. API acceptance runs four full pipelines: format 1 synth and format
 stem objects with acceptance-only MinIO credentials, independently compute the
 canonical mix, compare preview/FLAC/final audio, verify v2 manifests and ZIPs,
 and publish an empty-score child whose PCM is unchanged. Browser acceptance
-runs four Chromium flows and explicit Firefox/WebKit playback for every
-fixture/mode result (13 tests including SoundFont setup).
+runs four Chromium flows, four Chromium participant flows and explicit
+Firefox/WebKit playback for every fixture/mode result (17 tests including
+SoundFont setup).
+
+The `real-participant` project (`web/e2e/real-participant.spec.ts`) runs after
+`real-chromium`, and the Firefox/WebKit projects depend on it. For each
+published result it uses separate staff and participant browser contexts and
+participant credentials generated in memory: registration through the real
+proof-of-work endpoint, catalog search, playback of the latest package with
+words, a favorite and history, then a real staff republication (a child
+revision that only toggles the visualizer wave, rendered in the same mode;
+synth reuses the recorded SoundFont, separated sends none). The same
+`/catalog/{productionId}` URL must then play the new `package_id` with signed
+video/words URLs under the new package prefix while favorites and history keep
+the production ID. A participant session gets 403 from the staff package,
+file, download, revision, source, SoundFont and admin routes. The admin then
+disables the account (session revoked, generic 401 login), enables it, sets a
+temporary password and the participant must change it; favorites and history
+survive. The flows republish their productions, so `packages.json` records the
+new package and revision for the Firefox/WebKit projects; it holds only IDs,
+durations, word timing and stages (the revision and SoundFont IDs come from
+the staff package), never passwords, temporary passwords, signed URLs,
+challenges or nonces. Playwright's `--grep` does not filter dependency
+projects, so a per-fixture run selects `real-participant` in its own
+`--no-deps` command after setup and Chromium, as the workflow does. Each flow
+creates one participant; the defaults of
+[the rate limits](#registration-proof-of-work-and-rate-limits) allow a full
+run from one address.
 
 ```sh
 python scripts/generate_fixtures.py
@@ -647,7 +675,8 @@ KARAOKE_ACCEPT_S3_ACCESS_KEY=karaoke KARAOKE_ACCEPT_S3_SECRET_KEY=… \
 KARAOKE_ACCEPT_S3_BUCKET=karaoke \
   uv run --locked --directory worker pytest tests/test_real_pipeline.py -m slow -q -s
 
-# Node 22: four Chromium flows, then both modes/both fixtures in Firefox/WebKit.
+# Node 22: four Chromium flows, four participant flows, then both modes/both
+# fixtures in Firefox/WebKit.
 KARAOKE_REAL_URL=http://localhost:18180 \
 KARAOKE_REAL_ADMIN_EMAIL=… KARAOKE_REAL_ADMIN_PASSWORD=… \
 KARAOKE_REAL_SOUNDFONT=/path/FluidR3_GM.sf2 \
@@ -658,7 +687,7 @@ docker compose -p karaoke-accept --env-file /secure/accept.env -f deploy/docker-
 
 `.github/workflows/acceptance.yml` runs the same matrix nightly and on manual
 dispatch as two per-fixture jobs. Each job runs both accompaniment modes with a
-300-minute ceiling (below GitHub's 360-minute job cap) and uploads diagnostics
+340-minute ceiling (below GitHub's 360-minute job cap) and uploads diagnostics
 under a fixture-unique name. Browser acceptance is not skipped merely because
 separated mode exists. The manual `score_transcriber=mr_mt3` choice remains an
 experimental score-transcriber selection independent of accompaniment mode.
