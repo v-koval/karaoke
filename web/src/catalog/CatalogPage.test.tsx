@@ -226,6 +226,34 @@ describe('CatalogPage', () => {
     expect(within(catalog).getByRole('link', { name: 'Song One' })).toBeInTheDocument()
   })
 
+  it('restarts from the first page when load more gets an expired invalid_cursor', async () => {
+    const { fetchMock } = renderCatalog({
+      catalog: [
+        { status: 200, body: { items: [catalogItem('p1')], next_cursor: 'cursor-1' } },
+        { status: 200, body: { items: [catalogItem('p1', { title: 'Fresh One' })], next_cursor: 'cursor-2' } },
+      ],
+      routes: {
+        [`GET ${defaultCatalog}&cursor=cursor-1`]: {
+          status: 400,
+          body: { code: 'invalid_cursor', message: 'traversal expired' },
+        },
+        [`GET ${defaultCatalog}&cursor=cursor-2`]: { status: 200, body: { items: [catalogItem('p2')], next_cursor: null } },
+      },
+    })
+    const catalog = screen.getByRole('region', { name: 'Каталог' })
+    await within(catalog).findByRole('link', { name: 'Song One' })
+    fireEvent.click(screen.getByRole('button', { name: 'Показать ещё' }))
+
+    expect(await within(catalog).findByRole('link', { name: 'Fresh One' })).toBeInTheDocument()
+    expect(screen.queryByText('Не удалось загрузить следующую страницу.')).not.toBeInTheDocument()
+    const catalogUrls = () => callsTo(fetchMock, 'GET', '/v1/catalog').map(([url]) => String(url))
+    expect(catalogUrls()).toEqual([defaultCatalog, `${defaultCatalog}&cursor=cursor-1`, defaultCatalog])
+
+    fireEvent.click(screen.getByRole('button', { name: 'Показать ещё' }))
+    expect(await within(catalog).findByRole('link', { name: 'Song Two' })).toBeInTheDocument()
+    expect(catalogUrls().filter((url) => url.endsWith('cursor=cursor-1'))).toHaveLength(1)
+  })
+
   it('shows a retryable main failure instead of a false empty state', async () => {
     const { fetchMock } = renderCatalog({
       catalog: [

@@ -204,6 +204,12 @@ export function CatalogPage() {
       setNextCursor(response.next_cursor)
     } catch (err) {
       if (id !== catalogRequest.current || ctrl.signal.aborted || isAbort(err)) return
+      if (err instanceof ApiError && err.status === 400 && err.code === 'invalid_cursor') {
+        // The server-side traversal expired or was replaced; retrying this
+        // cursor can never succeed, so restart from the first page.
+        setAttempt((value) => value + 1)
+        return
+      }
       handleAuthFailure(err)
       setAppendError(true)
     } finally {
