@@ -17,6 +17,9 @@ docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env up -d
 docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env ps   # all healthy, minio-init exited 0
 ```
 
+An Internet-facing stack adds `-f deploy/docker-compose.internet.yml` to
+every command and needs the env of [Internet deployment](#internet-deployment).
+
 Services: `postgres`, `minio`, `minio-init` (one-time, idempotent private
 bucket creation), `api` (migrates the database on start, serves `/v1`,
 `/internal` and the UI, healthcheck `GET /healthz`), `worker` (one process,
@@ -314,14 +317,42 @@ Concurrent completions of the same cover bytes share one asset.
 ## Internet deployment
 
 The participant catalog is reachable from the Internet, so the stack runs
-behind an HTTPS reverse proxy on the same host. `deploy/Caddyfile.example` is
-a complete Caddy configuration: replace both `karaoke.example.com` and
-`s3.karaoke.example.com` with DNS names the venue controls. Caddy obtains the
-certificates, terminates TLS, redirects HTTP to HTTPS and adds HSTS; the API
-(`127.0.0.1:8080`) and the MinIO S3 API (`127.0.0.1:9100`) stay on loopback.
-Only host ports 80 and 443 are opened in the firewall. PostgreSQL (loopback
-`15433`) and the MinIO console (loopback `9101`) are never published or
-proxied.
+behind an HTTPS reverse proxy (Caddy) on the same Linux host, and every
+production command uses the base file **plus**
+`deploy/docker-compose.internet.yml`:
+
+```sh
+C="docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.internet.yml --env-file /secure/karaoke.env"
+$C up -d --build
+```
+
+The override changes only the Compose default network (a pinned subnet and
+gateway), so the [Backup and restore](#backup-and-restore) commands work the
+same with this `$C` or with the base file alone.
+
+`deploy/Caddyfile.example` is a complete Caddy configuration. Replace both
+`karaoke.example.com` and `s3.karaoke.example.com` with DNS names the venue
+controls. Use a dedicated subdomain, not an apex domain shared with other
+services: the HSTS header carries `includeSubDomains`, so every name below
+the one you choose must serve HTTPS for a year. Caddy obtains the
+certificates, terminates TLS, redirects HTTP to HTTPS and adds HSTS. It
+answers 404 for `/internal/*` (the worker reaches the API directly as
+`http://api:8080` on the Compose network, never through Caddy) and for
+MinIO's `/minio/admin/*` and `/minio/v2/metrics/*`. The API (`127.0.0.1:8080`)
+and the MinIO S3 API (`127.0.0.1:9100`) stay on loopback; PostgreSQL
+(loopback `15433`) and the MinIO console (loopback `9101`) are never published
+or proxied. Only host ports 80 and 443 are open to the Internet.
+
+Firewall: Docker publishes ports with its own NAT/forwarding rules, which
+bypass ufw/firewalld `INPUT` rules, so a firewall does **not** protect a
+port published on `0.0.0.0`. The loopback binds below are the protection.
+After every `up`, check that 8080, 9100, 9101 and 15433 listen on
+`127.0.0.1` only:
+
+```sh
+$C ps --format '{{.Service}}\t{{.Ports}}'        # every mapping starts with 127.0.0.1:
+ss -ltnp | grep -E ':(8080|9100|9101|15433)\b'   # 127.0.0.1:<port> only, never 0.0.0.0 or [::]
+```
 
 The production env file (outside git, next to the secrets from
 [Deploy](#deploy)) must contain:
@@ -333,23 +364,76 @@ KARAOKE_MINIO_BIND=127.0.0.1
 KARAOKE_S3_PUBLIC_ENDPOINT=https://s3.karaoke.example.com
 KARAOKE_CORS_ORIGINS=https://karaoke.example.com
 KARAOKE_SECURE_COOKIES=true
-KARAOKE_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+KARAOKE_NETWORK_SUBNET=172.30.0.0/24
+KARAOKE_NETWORK_GATEWAY=172.30.0.1
+KARAOKE_TRUSTED_PROXIES=172.30.0.1/32
 ```
 
-`TestParticipantDeploymentEnvironment` (`internal/config`) loads exactly this
-block through the Compose `api` environment. Browsers then load signed media
-and upload URLs from the HTTPS S3 name; SigV4 signatures cover the `Host`
-header, which Caddy passes through unchanged. Recreate `minio` after changing
+`TestParticipantDeploymentEnvironment` (`internal/config`) checks that this
+block, the Compose `api` environment and published ports, the override's
+network, the Caddyfile's site names and upstreams, and `.env.example` agree,
+and that the block loads through the Compose `api` environment with exactly
+the gateway as trusted proxy. Browsers load signed media and upload URLs from
+the HTTPS S3 name; SigV4 signatures cover the `Host` header, which Caddy
+passes through unchanged. Recreate `minio` after changing
 `KARAOKE_CORS_ORIGINS`.
 
-Proxy trust: the API reads the client address from the socket. Only when the
-socket peer is inside `TRUSTED_PROXIES` (Compose `KARAOKE_TRUSTED_PROXIES`)
-does it walk `X-Forwarded-For` from the right, skipping trusted hops; a
-malformed header falls back to the socket address, and the header from any
-other peer is ignored. The list is comma-separated IP addresses or CIDR
-prefixes (`10.0.0.1` means `10.0.0.1/32`; `2001:db8::/32`); empty (the
-default) trusts nobody. `Forwarded` and `X-Forwarded-Proto` are never read:
-cookie security comes from `SECURE_COOKIES=true` only.
+Why the gateway: Caddy connects to the published `127.0.0.1:8080`, but Docker
+delivers that connection to the API container from the Compose network's
+bridge gateway (through docker-proxy, or through NAT when the userland proxy
+is disabled), never from `127.0.0.1`. The override pins that gateway
+(`KARAOKE_NETWORK_GATEWAY`, default `172.30.0.1` in `172.30.0.0/24`), and
+`KARAOKE_TRUSTED_PROXIES` must be exactly `<gateway>/32`. With a loopback
+value the API would ignore `X-Forwarded-For` and see every Internet client as
+the gateway: one shared key for the challenge, registration and login limits,
+so a single script could block registration for everyone. Pick a subnet that
+no other Docker network, VPN or LAN on the host uses, and change both
+variables and `KARAOKE_TRUSTED_PROXIES` together.
+
+Trusting the gateway is safe **only** with `KARAOKE_API_BIND=127.0.0.1`:
+then only processes on the host itself (Caddy) reach the API through the
+gateway, while other containers on the Compose network connect from their
+own addresses, which are not trusted. With the API published on `0.0.0.0`,
+any LAN or Internet client would also arrive from the gateway and could forge
+`X-Forwarded-For`. Caddy itself trusts no upstream proxy by default, so it
+replaces a client-supplied `X-Forwarded-For` with the real client address.
+Docker Desktop (macOS/Windows) routes published ports through its VM and the
+peer address differs; it is not a production target, and these values are for
+Docker Engine on Linux.
+
+An existing stack whose network was created without the override keeps its
+old subnet (Compose then reports a network configuration mismatch). Switch it
+deliberately: `$C down` **without** `-v` (containers and the network are
+removed, the named volumes are kept), then `$C up -d`.
+
+Proxy trust in the API: the client address is the socket peer. Only when the
+peer is inside `TRUSTED_PROXIES` (Compose `KARAOKE_TRUSTED_PROXIES`) does the
+API walk `X-Forwarded-For` from the right, skipping trusted hops; a malformed
+header falls back to the socket address, and the header from any other peer
+is ignored. The list is comma-separated IP addresses or CIDR prefixes
+(`10.0.0.1` means `10.0.0.1/32`; `2001:db8::/32`); empty (the default) trusts
+nobody. `Forwarded` and `X-Forwarded-Proto` are never read: cookie security
+comes from `SECURE_COOKIES=true` only.
+
+Checking client attribution: the API does not log or return client
+addresses, so check it through the per-IP login limit. Use a made-up address
+that has no account, from two devices on **different** external networks
+(e.g. a laptop on another ISP and a phone on mobile data), within one minute:
+
+```sh
+for i in 1 2 3 4 5 6; do
+  curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' \
+    -d '{"email":"probe@example.invalid","password":"not-a-real-password"}' \
+    https://karaoke.example.com/v1/auth/login
+done   # device A: five 401, then 429 (RATE_LIMIT_LOGIN 5/1m, key client IP + email)
+curl -s -o /dev/null -w '%{http_code}\n' -H 'Content-Type: application/json' \
+  -d '{"email":"probe@example.invalid","password":"not-a-real-password"}' \
+  https://karaoke.example.com/v1/auth/login   # device B: 401
+```
+
+Device B must get `401`. A `429` means both devices share one key: the API
+attributes requests to the gateway, so `KARAOKE_TRUSTED_PROXIES` does not
+match the network's gateway (`docker network inspect karaoke_default`).
 
 ### Registration proof-of-work and rate limits
 
@@ -357,7 +441,9 @@ cookie security comes from `SECURE_COOKIES=true` only.
 18–24) sets the work for a registration challenge; challenges live 5 minutes
 and are single-use. Rate policies are `<count>/<Go duration>`, both positive
 (e.g. `5/1m`, `20/1h`, `5/24h`); over the limit the API answers
-`429 rate_limited` with `Retry-After`. A successful request clears its key.
+`429 rate_limited` with `Retry-After`. Successful login, registration,
+password-change and admin requests clear their keys, so those limits count
+failures. Every issued challenge counts until its window expires.
 
 | Variable (Compose: `KARAOKE_` prefix) | Default | Key |
 |---|---|---|
@@ -367,7 +453,7 @@ and are single-use. Rate policies are `<count>/<Go duration>`, both positive
 | `RATE_LIMIT_REGISTRATION_IP` | `20/1h` | client IP |
 | `RATE_LIMIT_REGISTRATION_EMAIL` | `5/24h` | client IP + normalized email |
 | `RATE_LIMIT_PASSWORD` | `10/1h` | account + client IP (password change) |
-| `RATE_LIMIT_ADMIN` | `120/1m` | admin account (participant list, disable/enable, reset) |
+| `RATE_LIMIT_ADMIN` | `120/1m` | admin account (failed participant list, disable/enable and reset requests) |
 
 The limiter is process-local memory: run **exactly one API replica**. Several
 replicas would each keep their own counters, which is not equivalent
@@ -379,12 +465,21 @@ never its value or any secret.
 
 ## Participant upgrade (migrations 8–10)
 
-Apply in exactly this order (`C` as in [Backup and restore](#backup-and-restore)):
+Apply in exactly this order, with `C` from
+[Internet deployment](#internet-deployment):
 
 1. Create and verify the PostgreSQL + bucket backup from
    [Backup and restore](#backup-and-restore) (dump and `mc mirror` together;
    check the dump with `pg_restore --list` and the mirrored object count).
    Keep the pair: it is the only way back to the pre-participant schema.
+   Then keep the running images for rollback, because `build` reuses the
+   image names (`KARAOKE_API_IMAGE`, default `karaoke-api:local`;
+   `KARAOKE_WORKER_IMAGE`, default `karaoke-worker:local`; use your values
+   if the env file sets them):
+   ```sh
+   docker image tag karaoke-api:local karaoke-api:pre-participants
+   docker image tag karaoke-worker:local karaoke-worker:pre-participants
+   ```
 2. Ensure the database role may create the `pg_trgm` extension (the default
    Compose role owns the database and may; with a restricted role run
    `CREATE EXTENSION IF NOT EXISTS pg_trgm;` once as a superuser).
@@ -397,23 +492,43 @@ Apply in exactly this order (`C` as in [Backup and restore](#backup-and-restore)
 3. Migrate before starting the new API/frontend, with the new API image, and
    check that the latest version is 10:
    ```sh
-   $C build api
+   $C build api worker
    $C run --rm --no-deps api -migrate-only
    $C exec -T postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Atc "SELECT max(version_id) FROM goose_db_version WHERE is_applied"'
    ```
    The old API keeps working on the additive schema.
 4. Recreate the API and worker without deleting volumes
-   (`$C up -d --build api worker`; never `down -v`). Worker behaviour is
-   unchanged.
+   (`$C up -d --no-build api worker`; never `down -v`). Worker behaviour is
+   unchanged. When this is the switch to the Internet override, recreate the
+   network as described above (`$C down` without `-v`, then `$C up -d`).
 5. Verify: `GET /healthz` over HTTPS, admin login, a participant registration
-   in a browser, playback of a v1 (synth) and a v2 (separated) package, and
-   that the player's signed media URLs start with `https://` and the S3 name.
-6. Application rollback: restore the previous API/frontend image and keep the
-   additive schema (old code ignores the new tables and enum value). Never run
+   in a browser, playback of a v1 (synth) and a v2 (separated) package, signed
+   media URLs that start with `https://` and the S3 name, the loopback-only
+   port check and the client-attribution check from
+   [Internet deployment](#internet-deployment).
+6. Application rollback: run the kept images and keep the additive schema
+   (old code ignores the new tables and enum value; the UI ships in the API
+   image):
+   ```sh
+   KARAOKE_API_IMAGE=karaoke-api:pre-participants KARAOKE_WORKER_IMAGE=karaoke-worker:pre-participants \
+     $C up -d --no-build api worker
+   ```
+   (Shell variables take precedence over `--env-file`.) Never run
    `-migrate-down` or SQL down once participant, favorite or history data
    exists (migration 8's down refuses while participants exist, and the enum
-   value is never removed). Restoring the paired backup is a separate
-   disaster-recovery decision that discards everything written since.
+   value is never removed).
+
+   Restoring the paired backup is a separate disaster-recovery decision that
+   discards everything written since. Never `pg_restore --clean` over the
+   upgraded database: it only drops objects contained in the dump, so the
+   participant tables and the `participant` enum value would survive next to
+   the old `goose_db_version`. Restore into empty volumes instead: either a
+   new Compose project (`$C -p karaoke-dr …`, with its own
+   `KARAOKE_NETWORK_SUBNET`/`KARAOKE_NETWORK_GATEWAY`, and the old stack
+   stopped with `$C stop` so ports do not clash), or, after a deliberate
+   decision, the same project with its `postgres-data` and `minio-data`
+   volumes removed and recreated empty. Then follow
+   [Backup and restore](#backup-and-restore) with the pre-participant images.
 
 ## Participant operations
 

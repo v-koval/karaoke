@@ -1,7 +1,9 @@
 package config
 
 import (
+	"maps"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -504,27 +506,94 @@ func parseEnvLines(text string) map[string]string {
 	return out
 }
 
+// composeService returns the body of the Compose service name (the lines
+// indented below "  name:"), wherever the service appears in the file.
+func composeService(t *testing.T, text, name string) string {
+	t.Helper()
+	var body []string
+	found := false
+	for _, line := range strings.Split(text, "\n") {
+		if !found {
+			found = line == "  "+name+":"
+			continue
+		}
+		if line != "" && !strings.HasPrefix(line, "    ") {
+			break
+		}
+		body = append(body, line)
+	}
+	if !found {
+		t.Fatalf("compose file has no %s service", name)
+	}
+	return strings.Join(body, "\n")
+}
+
 var composeEnvRe = regexp.MustCompile(`^      ([A-Z0-9_]+): \$\{(KARAOKE_[A-Z0-9_]+):-([^}]*)\}$`)
 
 type composeVar struct{ source, def string }
 
 // apiComposeEnv maps each interpolated environment entry of the Compose api
 // service to its KARAOKE_* source variable and default.
-func apiComposeEnv(t *testing.T) map[string]composeVar {
-	t.Helper()
-	text := readRepoFile(t, "deploy/docker-compose.yml")
-	_, rest, ok := strings.Cut(text, "\n  api:\n")
-	if !ok {
-		t.Fatal("compose file has no api service")
-	}
-	api, _, _ := strings.Cut(rest, "\n  worker:\n")
+func apiComposeEnv(apiBody string) map[string]composeVar {
 	out := map[string]composeVar{}
-	for _, line := range strings.Split(api, "\n") {
+	for _, line := range strings.Split(apiBody, "\n") {
 		if m := composeEnvRe.FindStringSubmatch(line); m != nil {
 			out[m[1]] = composeVar{source: m[2], def: m[3]}
 		}
 	}
 	return out
+}
+
+// publishedPortDefault is the default host port of the service port whose
+// host address is ${bindVar:-...}.
+func publishedPortDefault(t *testing.T, body, bindVar string) string {
+	t.Helper()
+	re := regexp.MustCompile(`"\$\{` + bindVar + `:-[^}]*\}:\$\{KARAOKE_[A-Z0-9_]+:-([0-9]+)\}:[0-9]+"`)
+	m := re.FindStringSubmatch(body)
+	if m == nil {
+		t.Fatalf("no port published on ${%s}", bindVar)
+	}
+	return m[1]
+}
+
+// internetNetwork returns the default subnet and gateway that
+// deploy/docker-compose.internet.yml pins for the Compose default network.
+func internetNetwork(t *testing.T) (subnet, gateway string, ok bool) {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join("..", "..", "deploy", "docker-compose.internet.yml"))
+	if err != nil {
+		t.Errorf("internet override: %v", err)
+		return "", "", false
+	}
+	text := strings.ReplaceAll(string(data), "\r\n", "\n")
+	sm := regexp.MustCompile(`(?m)^\s+- subnet: "?\$\{KARAOKE_NETWORK_SUBNET:-([^}]+)\}"?$`).FindStringSubmatch(text)
+	gm := regexp.MustCompile(`(?m)^\s+gateway: "?\$\{KARAOKE_NETWORK_GATEWAY:-([^}]+)\}"?$`).FindStringSubmatch(text)
+	if sm == nil || gm == nil {
+		t.Error("internet override does not pin ${KARAOKE_NETWORK_SUBNET} and ${KARAOKE_NETWORK_GATEWAY}")
+		return "", "", false
+	}
+	return sm[1], gm[1], true
+}
+
+// caddySites maps each site name of deploy/Caddyfile.example to its
+// reverse_proxy upstream.
+func caddySites(t *testing.T) map[string]string {
+	t.Helper()
+	siteRe := regexp.MustCompile(`^([a-z0-9.-]+) \{$`)
+	proxyRe := regexp.MustCompile(`^\s+reverse_proxy (\S+)$`)
+	sites := map[string]string{}
+	site := ""
+	for _, line := range strings.Split(readRepoFile(t, "deploy/Caddyfile.example"), "\n") {
+		if m := siteRe.FindStringSubmatch(line); m != nil {
+			site = m[1]
+			sites[site] = ""
+		} else if m := proxyRe.FindStringSubmatch(line); m != nil && site != "" {
+			sites[site] = m[1]
+		} else if line == "}" {
+			site = ""
+		}
+	}
+	return sites
 }
 
 // documentedProductionEnv is the sh block that follows the
@@ -544,12 +613,28 @@ func documentedProductionEnv(t *testing.T) map[string]string {
 	return parseEnvLines(block)
 }
 
-// TestParticipantDeploymentEnvironment is the deployment contract: the
-// documented production env, interpolated through the Compose api service,
-// must load as the Internet configuration, and .env.example must document the
-// same defaults under the direct Go names.
+func hostOf(t *testing.T, raw string) string {
+	t.Helper()
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.Port() != "" {
+		t.Errorf("%q is not a default-port https origin", raw)
+		return ""
+	}
+	return u.Hostname()
+}
+
+// TestParticipantDeploymentEnvironment is the deployment contract between
+// docs/operations.md (production-env block), deploy/docker-compose.yml (api
+// environment and published ports), deploy/docker-compose.internet.yml
+// (pinned network gateway), deploy/Caddyfile.example (site names and
+// upstreams) and .env.example (direct Go defaults). The documented env,
+// interpolated through the Compose api service, must load as the Internet
+// configuration and trust exactly the bridge gateway the proxied requests
+// arrive from.
 func TestParticipantDeploymentEnvironment(t *testing.T) {
-	compose := apiComposeEnv(t)
+	composeText := readRepoFile(t, "deploy/docker-compose.yml")
+	apiBody := composeService(t, composeText, "api")
+	compose := apiComposeEnv(apiBody)
 	example := parseEnvLines(readRepoFile(t, ".env.example"))
 	prod := documentedProductionEnv(t)
 
@@ -585,6 +670,42 @@ func TestParticipantDeploymentEnvironment(t *testing.T) {
 			t.Errorf("documented production %s=%q, want %q", k, prod[k], want)
 		}
 	}
+
+	// Caddy proxies the documented public names to the loopback-published
+	// API and MinIO ports.
+	apiPort := publishedPortDefault(t, apiBody, "KARAOKE_API_BIND")
+	minioPort := publishedPortDefault(t, composeService(t, composeText, "minio"), "KARAOKE_MINIO_BIND")
+	wantSites := map[string]string{
+		hostOf(t, prod["KARAOKE_CORS_ORIGINS"]):       "127.0.0.1:" + apiPort,
+		hostOf(t, prod["KARAOKE_S3_PUBLIC_ENDPOINT"]): "127.0.0.1:" + minioPort,
+	}
+	if sites := caddySites(t); !maps.Equal(sites, wantSites) {
+		t.Errorf("Caddyfile sites %v, want %v", sites, wantSites)
+	}
+
+	// The API sees proxied requests from the pinned bridge gateway, so that
+	// gateway (and nothing loopback) is the trusted proxy.
+	var wantProxies []netip.Prefix
+	if subnetDefault, gatewayDefault, ok := internetNetwork(t); ok {
+		subnet, gateway := subnetDefault, gatewayDefault
+		if v := prod["KARAOKE_NETWORK_SUBNET"]; v != "" {
+			subnet = v
+		}
+		if v := prod["KARAOKE_NETWORK_GATEWAY"]; v != "" {
+			gateway = v
+		}
+		sp, serr := netip.ParsePrefix(subnet)
+		gw, gerr := netip.ParseAddr(gateway)
+		if serr != nil || gerr != nil || !sp.Contains(gw) {
+			t.Errorf("network gateway %q is not inside subnet %q", gateway, subnet)
+		} else {
+			wantProxies = []netip.Prefix{netip.PrefixFrom(gw, gw.BitLen())}
+			if prod["KARAOKE_TRUSTED_PROXIES"] != wantProxies[0].String() {
+				t.Errorf("documented KARAOKE_TRUSTED_PROXIES=%q, want the bridge gateway %s",
+					prod["KARAOKE_TRUSTED_PROXIES"], wantProxies[0])
+			}
+		}
+	}
 	if t.Failed() {
 		return
 	}
@@ -617,9 +738,13 @@ func TestParticipantDeploymentEnvironment(t *testing.T) {
 	if !cfg.SecureCookies {
 		t.Error("documented production env does not set SECURE_COOKIES=true")
 	}
-	wantProxies := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32"), netip.MustParsePrefix("::1/128")}
 	if !slices.Equal(cfg.TrustedProxies, wantProxies) {
 		t.Errorf("trusted proxies %v, want exactly %v", cfg.TrustedProxies, wantProxies)
+	}
+	for _, p := range cfg.TrustedProxies {
+		if p.Addr().IsLoopback() {
+			t.Errorf("trusted proxy %v is loopback; the API never sees the host proxy as loopback", p)
+		}
 	}
 	if cfg.RegistrationPoWDifficulty != 20 {
 		t.Errorf("difficulty %d, want 20", cfg.RegistrationPoWDifficulty)
@@ -641,10 +766,13 @@ func TestParticipantDeploymentEnvironment(t *testing.T) {
 			cfg.RateLimits.Challenge.Window, cfg.RateLimits.RegistrationIP.Window)
 	}
 
+	// An invalid participant setting is rejected with an error that names the
+	// variable but echoes neither the invalid value nor the other configured
+	// secrets.
 	secrets := []string{"deploy-secret-worker-token", "deploy-secret-s3-key", "deploy-secret-db-password"}
 	for _, key := range participantDeploymentKeys {
 		bad := "deploy-secret-invalid-value"
-		t.Run("invalid_"+key, func(t *testing.T) {
+		t.Run("invalid_value_not_echoed_"+key, func(t *testing.T) {
 			_, err := load(t, map[string]string{key: bad})
 			if err == nil {
 				t.Fatalf("%s=%q accepted", key, bad)
@@ -654,7 +782,7 @@ func TestParticipantDeploymentEnvironment(t *testing.T) {
 			}
 			for _, s := range append(secrets, bad) {
 				if strings.Contains(err.Error(), s) {
-					t.Errorf("error %q leaks %q", err, s)
+					t.Errorf("error %q echoes %q", err, s)
 				}
 			}
 		})

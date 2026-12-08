@@ -75,3 +75,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose -f deploy/docker-compose.yml config --quiet
+      - run: docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.internet.yml config --quiet

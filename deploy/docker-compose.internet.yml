@@ -1,0 +1,22 @@
+# Internet deployment override (see docs/operations.md, "Internet deployment").
+# Use it together with the base file:
+#
+#   docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.internet.yml \
+#     --env-file /secure/karaoke.env ...
+#
+# The host reverse proxy (deploy/Caddyfile.example) reaches the API through
+# the loopback-published port; Docker hands those connections to the API from
+# the Compose network's bridge gateway, not from 127.0.0.1. Pinning the
+# subnet and gateway makes that address known, so the API can trust exactly
+# KARAOKE_TRUSTED_PROXIES=<gateway>/32 (172.30.0.1/32 with the defaults).
+#
+# Choose a subnet that no other Docker network, VPN or LAN on the host uses.
+# An existing stack whose default network was created without this override
+# keeps its old IPAM: recreate the network deliberately with `down` WITHOUT
+# -v (volumes are kept), then `up` with both files.
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${KARAOKE_NETWORK_SUBNET:-172.30.0.0/24}
+          gateway: ${KARAOKE_NETWORK_GATEWAY:-172.30.0.1}

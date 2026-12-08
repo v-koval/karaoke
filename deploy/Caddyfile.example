@@ -1,19 +1,26 @@
 # Example HTTPS reverse proxy for an Internet-facing Karaoke stack
 # (see docs/operations.md, "Internet deployment").
 #
-# Replace both example.com names with DNS names the venue controls. Caddy
-# obtains certificates, terminates TLS and redirects HTTP to HTTPS on its own;
-# only host ports 80 and 443 are public. Run Caddy on the same host as the
-# Compose stack so the API (KARAOKE_API_BIND=127.0.0.1, port 8080) and MinIO
-# (KARAOKE_MINIO_BIND=127.0.0.1, port 9100) stay on loopback. PostgreSQL and
-# the MinIO console are never proxied.
+# Replace both example.com names with DNS names the venue controls; use a
+# dedicated subdomain, not an apex shared with other services (HSTS below
+# includes subdomains). Caddy obtains certificates, terminates TLS and
+# redirects HTTP to HTTPS on its own; only host ports 80 and 443 are public.
+# Run Caddy on the same Linux host as the Compose stack started with
+# deploy/docker-compose.yml + deploy/docker-compose.internet.yml, so the API
+# (KARAOKE_API_BIND=127.0.0.1, port 8080) and MinIO (KARAOKE_MINIO_BIND=127.0.0.1,
+# port 9100) stay on loopback. PostgreSQL and the MinIO console are never
+# proxied.
 #
-# The API trusts this proxy's X-Forwarded-For only with
-# KARAOKE_TRUSTED_PROXIES=127.0.0.1/32,::1/128 and never trusts
-# X-Forwarded-Proto (set KARAOKE_SECURE_COOKIES=true instead).
+# The API sees these proxied connections from the Compose network's bridge
+# gateway, so it trusts this proxy's X-Forwarded-For only with
+# KARAOKE_TRUSTED_PROXIES=<gateway>/32 (172.30.0.1/32 with the override's
+# defaults). It never trusts X-Forwarded-Proto (set KARAOKE_SECURE_COOKIES=true).
 
 karaoke.example.com {
 	encode zstd gzip
+	# Worker-only API; the worker calls http://api:8080 on the Compose network.
+	@internal path /internal /internal/*
+	respond @internal 404
 	reverse_proxy 127.0.0.1:8080
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 }
@@ -21,6 +28,8 @@ karaoke.example.com {
 # Public S3 endpoint (KARAOKE_S3_PUBLIC_ENDPOINT=https://s3.karaoke.example.com).
 # Signed URLs cover the Host header, which reverse_proxy passes unchanged.
 s3.karaoke.example.com {
+	@minio_admin path /minio/admin/* /minio/v2/metrics/*
+	respond @minio_admin 404
 	reverse_proxy 127.0.0.1:9100
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
 }
