@@ -921,3 +921,9 @@ def test_fluidsynth_timeout_setting():
     assert Settings.from_env({"KARAOKE_FLUIDSYNTH_TIMEOUT_S": "60"}).fluidsynth_timeout == 60.0
     with pytest.raises(SystemExit):
         Settings.from_env({"KARAOKE_FLUIDSYNTH_TIMEOUT_S": "0"})
+
+
+def test_cover_font_dir_setting():
+    assert Settings().cover_font_dir == Path("/usr/share/fonts/truetype/dejavu")
+    assert Settings.from_env({"COVER_FONT_DIR": "/opt/fonts"}).cover_font_dir == Path("/opt/fonts")
+    assert Settings.from_env({"COVER_FONT_DIR": ""}).cover_font_dir == Path("/usr/share/fonts/truetype/dejavu")

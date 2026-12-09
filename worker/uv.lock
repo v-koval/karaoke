@@ -819,6 +819,7 @@ dependencies = [
     { name = "music21" },
     { name = "numpy", version = "1.26.4", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform == 'linux'" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "sys_platform != 'linux'" },
+    { name = "pillow" },
     { name = "pretty-midi" },
 ]
 
@@ -861,6 +862,7 @@ requires-dist = [
     { name = "numpy", specifier = ">=1.26,<3" },
     { name = "numpy", marker = "sys_platform == 'linux' and extra == 'media'", specifier = "==1.26.4" },
     { name = "numpy", marker = "sys_platform != 'linux' and extra == 'media'", specifier = ">=2,<3" },
+    { name = "pillow", specifier = ">=13,<14" },
     { name = "pretty-midi", specifier = ">=0.2,<1" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'dev'", specifier = ">=3.2,<4" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.3,<9" },

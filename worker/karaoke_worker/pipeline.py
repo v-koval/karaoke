@@ -99,6 +99,7 @@ class Settings:
     fluidsynth_timeout: float = 1800.0
     other_program: int = 0  # GM program of the "Other" score track
     workspace_root: Path | None = None  # None: the system temporary directory
+    cover_font_dir: Path = Path("/usr/share/fonts/truetype/dejavu")  # DejaVu Sans (fonts-dejavu-core)
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] = os.environ) -> "Settings":
@@ -132,6 +133,7 @@ class Settings:
         if not re.fullmatch(r"[0-9]{1,3}", other_program) or int(other_program) > 127:
             raise SystemExit("KARAOKE_OTHER_PROGRAM must be a General MIDI program number 0-127")
         root = env.get("KARAOKE_WORKSPACE_DIR")
+        cover_font_dir = env.get("COVER_FONT_DIR")
         return cls(
             max_duration_ms=positive("MAX_DURATION_MS", cls.max_duration_ms, int),
             max_source_bytes=positive("MAX_SOURCE_BYTES", cls.max_source_bytes, int),
@@ -149,6 +151,7 @@ class Settings:
             fluidsynth_timeout=positive("KARAOKE_FLUIDSYNTH_TIMEOUT_S", cls.fluidsynth_timeout, float),
             other_program=int(other_program),
             workspace_root=Path(root) if root else None,
+            cover_font_dir=Path(cover_font_dir) if cover_font_dir else cls.cover_font_dir,
         )
 
 

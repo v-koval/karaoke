@@ -66,8 +66,9 @@ The cover step needs the WAV, so it runs after the mix. Today's order
 
 **Wave.**
 
-- Placement: a ring centred at (504, 216), with an inner radius of 56 px and a
-  hub disc of radius 40 px.
+- Placement: a ring centred at (504, 196), with an inner radius of 56 px and a
+  hub disc of radius 40 px. The longest ray (radius 176) ends at y = 372,
+  above the text area.
 - Rays: 96 rays at equal angles, starting at 12 o'clock and going clockwise.
   The whole song maps once around the circle.
 - Ray length:
@@ -142,9 +143,10 @@ version give byte-identical JPEG output. No randomness and no clock are used.
 
 ### Licences and dependencies
 
-- Pillow (HPND licence) is added to the worker's `media` extra and pinned in
-  `worker/uv.lock`. Locking downloads it from PyPI once. That is the only new
-  third-party download.
+- Pillow (HPND licence) becomes a direct base dependency of the worker: the
+  CI `python` job installs only `--extra dev`, and `render.py`, which those
+  tests import, imports the cover module. Pillow 13.0.0 was already pinned in
+  `worker/uv.lock` as a transitive dependency, so nothing new is downloaded.
 - DejaVu fonts use the Bitstream Vera / DejaVu licence (free use and
   embedding); `docs/model-licenses.md` records both.
 

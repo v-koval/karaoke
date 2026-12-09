@@ -8,6 +8,8 @@ dependencies = [
   "mido>=1.3,<2",
   "music21>=9.3,<10",
   "numpy>=1.26,<3",
+  # Generated package covers (karaoke_worker.cover).
+  "pillow>=13,<14",
   "pretty-midi>=0.2,<1",
 ]
 
