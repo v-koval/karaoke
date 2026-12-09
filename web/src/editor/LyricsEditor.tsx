@@ -31,8 +31,9 @@ const LANGUAGE_NAMES: Record<Lyrics['language'], string> = { ru: 'Русский
  * Lines and words with confidence below 0.5 are marked in text, not by colour
  * alone; the line playing at the shared media time is highlighted.
  * A line's text is read-only and built from its words (editable only for a
- * line without words). Words can be merged with the next one or deleted;
- * clearing a word's text deletes it, and lines can be deleted.
+ * line without words). Words can be added after a word (sharing its time in
+ * half), merged with the next one or deleted; a word left empty is deleted,
+ * and lines can be deleted.
  */
 export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineId, onSelectLine }: LyricsEditorProps) {
   const [notice, setNotice] = useState<string | null>(null)
@@ -69,6 +70,7 @@ export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineI
     const lineIndex = lyrics.lines.findIndex((l) => l.id === action.lineId)
     if (lineIndex < 0) return
     if (action.type === 'line/delete') pendingFocus.current = { lineIndex }
+    else if (action.type === 'word/insert') pendingFocus.current = { lineIndex, lineId: action.lineId, wordIndex: action.index + 1 }
     else if (action.type === 'word/delete' || action.type === 'word/merge' || (action.type === 'word/text' && action.text.trim() === '')) {
       pendingFocus.current = { lineIndex, lineId: action.lineId, wordIndex: action.index }
     }
@@ -234,7 +236,12 @@ function LineRow({
             // Delete and merge change the word count, so the fields remount with
             // the shifted values and no stale draft survives.
             <div key={`${line.words.length}:${k}`} data-word-row="" className={`word-row${isLowConfidence(w.confidence) ? ' low-confidence' : ''}`}>
-              <TextField label={`Слово ${k + 1}`} value={w.text} onCommit={(text) => run({ type: 'word/text', lineId: line.id, index: k, text })} />
+              <TextField
+                label={`Слово ${k + 1}`}
+                value={w.text}
+                commitEmpty
+                onCommit={(text) => run({ type: 'word/text', lineId: line.id, index: k, text })}
+              />
               <NumberField
                 label={`Начало слова ${k + 1}, мс`}
                 value={w.start_ms}
@@ -260,6 +267,9 @@ function LineRow({
                   Объединить слово {k + 1} со следующим
                 </button>
               )}
+              <button type="button" onClick={() => act({ type: 'word/insert', lineId: line.id, index: k })}>
+                Добавить слово после {k + 1}
+              </button>
               <button type="button" onClick={() => act({ type: 'word/delete', lineId: line.id, index: k })}>
                 Удалить слово {k + 1}
               </button>

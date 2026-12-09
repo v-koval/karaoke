@@ -305,3 +305,43 @@ describe('LyricsEditor deleting and merging', () => {
     expect(screen.getByLabelText('Слово 2')).toHaveValue('три')
   })
 })
+
+describe('LyricsEditor adding a word', () => {
+  it('adds an empty word after the current one, focuses it and fills it from the keyboard', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Слова строки 1')
+    await press(user, 'Добавить слово после 1')
+    const added = screen.getByLabelText('Слово 2')
+    expect(added).toHaveFocus()
+    expect(added).toHaveValue('')
+    expect(screen.getByLabelText('Начало слова 2, мс')).toHaveValue(1400)
+    await user.keyboard('и{Enter}')
+    expect(doc().lines[0].words.map((w) => w.text)).toEqual(['Раз', 'и', 'два', 'три'])
+    expect(doc().lines[0].words[0].end_ms).toBe(1400)
+    expect(screen.getByRole('textbox', { name: 'Текст строки 1' })).toHaveValue('Раз и два три')
+  })
+
+  it('drops the added word when focus leaves it while still empty', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Слова строки 1')
+    await press(user, 'Добавить слово после 3')
+    expect(screen.getByLabelText('Слово 4')).toHaveFocus()
+    await user.tab()
+    expect(doc().lines[0].words.map((w) => w.text)).toEqual(['Раз', 'два', 'три'])
+    expect(screen.queryByLabelText('Слово 4')).toBeNull()
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent('Слово удалено — можно отменить')
+  })
+
+  it('explains when a word is too short to share its time', async () => {
+    const initial = lyrics()
+    initial.lines[0].words[0] = { ...initial.lines[0].words[0], end_ms: 1001 }
+    const user = userEvent.setup()
+    render(<Harness initial={initial} />)
+    await press(user, 'Слова строки 1')
+    await press(user, 'Добавить слово после 1')
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent(/слишком короткое/)
+    expect(doc().lines[0].words).toHaveLength(3)
+  })
+})

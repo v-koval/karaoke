@@ -441,3 +441,45 @@ describe('word and line deletion and merging', () => {
     }
   })
 })
+
+describe('inserting a word', () => {
+  it('inserts an empty word after the given one and splits its time in half', () => {
+    const res = applyLyricsAction(h0(), { type: 'word/insert', lineId: L1, index: 0 })
+    expect(res.applied).toBe(true)
+    const line = res.history.present.lines[0]
+    expect(line.words).toEqual([
+      { text: 'Раз', start_ms: 1000, end_ms: 1400, confidence: 0.9 },
+      { text: '', start_ms: 1400, end_ms: 1800, confidence: 1 },
+      ...lyrics().lines[0].words.slice(1),
+    ])
+    expect(line.text).toBe('Раз два три')
+    expect([line.start_ms, line.end_ms]).toEqual([1000, 4000])
+    expect(validateLyrics(res.history.present)).toEqual([])
+  })
+
+  it('rounds an odd duration down for the first half', () => {
+    const l = lyrics()
+    l.lines[0].words[2].end_ms = 3901
+    l.lines[0].words[2].start_ms = 3000
+    const res = applyLyricsAction(createLyricsHistory(l), { type: 'word/insert', lineId: L1, index: 2 })
+    const words = res.history.present.lines[0].words
+    expect([words[2].start_ms, words[2].end_ms, words[3].start_ms, words[3].end_ms]).toEqual([3000, 3450, 3450, 3901])
+  })
+
+  it('refuses words too short or untimed to share their time', () => {
+    for (const [start, end] of [[2000, 2001], [2000, 2000]]) {
+      const l = lyrics()
+      l.lines[0].words[1] = { ...l.lines[0].words[1], start_ms: start, end_ms: end }
+      const s = createLyricsHistory(l)
+      const res = applyLyricsAction(s, { type: 'word/insert', lineId: L1, index: 1 })
+      expect(res.history).toBe(s)
+      expect(res.error).toMatch(/слишком короткое/)
+    }
+    expect(applyLyricsAction(h0(), { type: 'word/insert', lineId: L1, index: 3 }).error).toBe('Слово не найдено')
+  })
+
+  it('undoes an insertion', () => {
+    const done = run({ type: 'word/insert', lineId: L2, index: 1 })
+    expect(run({ type: 'history/undo' }, done).present).toEqual(lyrics())
+  })
+})

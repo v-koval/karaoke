@@ -48,6 +48,14 @@ Buttons on every word row of an open line:
   `word/merge { lineId, index }`. The result is one word: text `a.text + b.text`
   with no separator, `start_ms = a.start_ms`, `end_ms = b.end_ms`,
   `confidence = min(a, b)`.
+- **«Добавить слово после N»**: `word/insert { lineId, index }`.
+  - Word N keeps the first half of its time, rounded down: `[start, mid)`.
+  - A new empty word (confidence 1) gets the second half `[mid, end)`.
+  - Keyboard focus moves to the new word's field.
+  - Words that are untimed or shorter than 2 ms are refused with «Слово
+    слишком короткое…».
+  - An empty word field is committed when it is left, so a new word left empty
+    is deleted like a cleared one.
 - **«Удалить слово N»**: `word/delete { lineId, index }`. The word is removed and
   the timings of the other words and of the line are unchanged.
 - Clearing a word's text (committing an empty or whitespace-only value) is the

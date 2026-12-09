@@ -32,6 +32,8 @@ export type LyricsAction =
   | { type: 'word/timing'; lineId: string; index: number; startMs?: number; endMs?: number }
   /** Joins word `index` with the following word (no space between them). */
   | { type: 'word/merge'; lineId: string; index: number }
+  /** Inserts an empty word after word `index`, giving it the second half of that word's time. */
+  | { type: 'word/insert'; lineId: string; index: number }
   /** Removes word `index`; removing the line's last word removes the line. */
   | { type: 'word/delete'; lineId: string; index: number }
   /** Removes the line. */
@@ -78,7 +80,8 @@ export function mergeLinesAction(lineId: string): LyricsAction {
 
 const isInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v)
 const hasNul = (s: string) => s.includes('\u0000')
-const joinWords = (words: readonly Word[]) => words.map((w) => w.text).join(' ')
+/** The line text shown for its words; a just-inserted empty word adds nothing. */
+const joinWords = (words: readonly Word[]) => words.map((w) => w.text).filter(Boolean).join(' ')
 
 /** A word whose timing cannot be placed: non-integer, empty or inside-out. */
 const timed = (w: Word) => isInt(w.start_ms) && isInt(w.end_ms) && w.start_ms < w.end_ms
@@ -239,6 +242,17 @@ function apply(lyrics: Lyrics, action: LyricsAction): Outcome {
       // untimed) ones are refused here rather than blocking autosave later.
       const err = wordTimingError({ ...line, words }, action.index, a.start_ms, b.end_ms)
       if (err) return { error: `Слова нельзя объединить: ${err}` }
+      return withWords(lyrics, li, words)
+    }
+    case 'word/insert': {
+      const word = line.words[action.index]
+      if (!word || !isInt(action.index)) return { error: 'Слово не найдено' }
+      if (!timed(word) || word.end_ms - word.start_ms < 2) {
+        return { error: 'Слово слишком короткое, чтобы разделить его время с новым словом (нужно не меньше 2 мс)' }
+      }
+      const mid = word.start_ms + Math.floor((word.end_ms - word.start_ms) / 2)
+      const words = line.words.slice()
+      words.splice(action.index, 1, { ...word, end_ms: mid }, { text: '', start_ms: mid, end_ms: word.end_ms, confidence: 1 })
       return withWords(lyrics, li, words)
     }
     case 'word/delete': {

@@ -54,9 +54,29 @@ export function NumberField({
   )
 }
 
-export function TextField({ label, value, disabled, className, onCommit }: BaseProps & { value: string; onCommit(value: string): string | null | void }) {
+export function TextField({
+  label,
+  value,
+  disabled,
+  className,
+  commitEmpty,
+  onCommit,
+}: BaseProps & {
+  value: string
+  /** Also commit an unchanged empty value (so an empty field can be cleaned up when left). */
+  commitEmpty?: boolean
+  onCommit(value: string): string | null | void
+}) {
   return (
-    <DraftField label={label} disabled={disabled} className={className} inputProps={{ type: 'text' }} value={value} onCommit={(raw) => onCommit(raw) ?? null} />
+    <DraftField
+      label={label}
+      disabled={disabled}
+      className={className}
+      inputProps={{ type: 'text' }}
+      value={value}
+      commitEmpty={commitEmpty}
+      onCommit={(raw) => onCommit(raw) ?? null}
+    />
   )
 }
 
@@ -66,10 +86,12 @@ function DraftField({
   disabled,
   className,
   inputProps,
+  commitEmpty,
   onCommit,
 }: BaseProps & {
   value: string
   inputProps: Record<string, string | number>
+  commitEmpty?: boolean
   onCommit(raw: string): string | null
 }) {
   const id = useId()
@@ -83,7 +105,7 @@ function DraftField({
   }, [value])
 
   const commit = () => {
-    if (draft === value) {
+    if (draft === value && !(commitEmpty && value === '')) {
       setError(null)
       return
     }
