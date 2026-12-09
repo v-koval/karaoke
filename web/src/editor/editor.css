@@ -692,10 +692,13 @@
   padding: 0;
 }
 
+/* The whole-line text is built from the words: shown as a field but clearly not one to type in. */
 .line-text-readonly {
-  margin: 0;
-  padding: 0.35rem 0.5rem;
-  border: 1px dashed var(--border);
-  border-radius: 4px;
-  min-width: 12rem;
+  border-style: dashed;
+  background: transparent;
+  cursor: default;
+}
+
+.field-hint {
+  font-size: 0.8em;
 }

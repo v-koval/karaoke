@@ -109,7 +109,7 @@ describe('EditorPage lyrics, settings and preview', () => {
     await settle(500)
     expect(callsTo(fetchMock, 'POST', POST_PATH)).toHaveLength(0)
     expect(screen.getByText(/\$\.lines\[0\]\.words\[0\]\.end_ms/)).toBeInTheDocument()
-    expect(screen.getByLabelText('Текст строки 1')).toHaveTextContent('Здравствуй')
+    expect(screen.getByLabelText('Текст строки 1')).toHaveValue('Здравствуй')
   })
 
   it('closes the words of a deleted line, also after undo', async () => {

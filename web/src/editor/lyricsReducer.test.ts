@@ -3,6 +3,7 @@ import {
   applyLyricsAction,
   createLyricsHistory,
   isLowConfidence,
+  LINE_DELETED,
   LINE_DELETED_EMPTY,
   lyricAt,
   lyricsReducer,
@@ -173,23 +174,22 @@ describe('split and merge', () => {
     expect(res.warnings[0]).toMatch(/без корректного времени/)
   })
 
-  it('keeps independently edited line text (punctuation, case) when it maps one part per word', () => {
+  it('builds both halves of a split from their words, even when the stored text diverged', () => {
     const l = lyrics()
-    l.lines[0].text = 'Раз, ДВА три!'
+    l.lines[0].text = 'Раз-два-три, огонь!' // an older hand edit that no longer maps onto the words
     const res = applyLyricsAction(createLyricsHistory(l), { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    expect(res.applied).toBe(true)
     const [a, b] = res.history.present.lines
-    expect(a.text).toBe('Раз, ДВА')
-    expect(b.text).toBe('три!')
-    expect(a.words.map((w) => w.text)).toEqual(['Раз', 'два'])
+    expect([a.text, b.text]).toEqual(['Раз два', 'три'])
   })
 
-  it('refuses to split a line whose edited text does not map onto its words, so nothing is lost', () => {
+  it('splits a line whose word contains a space', () => {
     const l = lyrics()
-    l.lines[0].text = 'Раз-два-три, огонь!' // two parts for three words: ambiguous
-    const s = createLyricsHistory(l)
-    const res = applyLyricsAction(s, { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
-    expect(res.history).toBe(s)
-    expect(res.error).toMatch(/Текст строки не совпадает с её словами/)
+    l.lines[0].words[0].text = 'при вет'
+    l.lines[0].text = 'при вет два три'
+    const res = applyLyricsAction(createLyricsHistory(l), { type: 'line/split', lineId: L1, atMs: 2700, newId: NEW })
+    expect(res.applied).toBe(true)
+    expect(res.history.present.lines.map((x) => x.text)).toEqual(['при вет два', 'три', 'четыре пять'])
   })
 
   it('refuses a split outside the line, of a line without words, or with a bad or duplicate id', () => {
@@ -356,7 +356,44 @@ describe('word and line deletion and merging', () => {
     expect(line.words).toEqual(lyrics().lines[0].words.slice(1))
     expect(line.text).toBe('два три')
     expect([line.start_ms, line.end_ms]).toEqual([1000, 4000])
-    expect(res.warnings).toEqual([])
+    expect(res.warnings).toEqual([WORD_DELETED])
+  })
+
+  it('reports a deleted line so it can be undone', () => {
+    const res = applyLyricsAction(h0(), { type: 'line/delete', lineId: L1 })
+    expect(res.warnings).toEqual([LINE_DELETED])
+  })
+
+  it('refuses to merge words whose timings are inconsistent', () => {
+    const l = lyrics()
+    l.lines[0].words[2] = { text: 'три', start_ms: 1500, end_ms: 1700, confidence: 0.9 } // out of order
+    const s = createLyricsHistory(l)
+    const res = applyLyricsAction(s, { type: 'word/merge', lineId: L1, index: 1 })
+    expect(res.history).toBe(s)
+    expect(res.error).toMatch(/^Слова нельзя объединить: /)
+  })
+
+  it('rebuilds the merged line text from its words', () => {
+    const l = lyrics()
+    l.lines[1].text = 'Четыре, пять!'
+    const res = applyLyricsAction(createLyricsHistory(l), mergeLinesAction(L1))
+    expect(res.history.present.lines[0].text).toBe('Раз два три четыре пять')
+  })
+
+  it('refuses to merge a line without words into a line with words, so its text is not lost', () => {
+    const l = lyrics()
+    l.lines[0].words = []
+    l.lines[0].text = 'ля-ля'
+    const s = createLyricsHistory(l)
+    const res = applyLyricsAction(s, mergeLinesAction(L1))
+    expect(res.history).toBe(s)
+    expect(res.error).toMatch(/без слов/)
+    const both = lyrics()
+    both.lines[0].words = []
+    both.lines[0].text = 'ля-ля'
+    both.lines[1].words = []
+    both.lines[1].text = 'ла'
+    expect(applyLyricsAction(createLyricsHistory(both), mergeLinesAction(L1)).history.present.lines[0].text).toBe('ля-ля ла')
   })
 
   it('deletes a word whose text is cleared and says it can be undone', () => {

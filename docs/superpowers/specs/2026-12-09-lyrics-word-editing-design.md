@@ -32,8 +32,13 @@ every resulting document is already valid under the current schema.
   edits) is normalized on its next word action.
 - A line with no words keeps an editable text field (`line/text`), since its text
   is the only content and the player shows it.
-- `line/split` keeps its existing check. With derived text the part count and
-  word count always match for edited lines.
+- `line/split` builds each half's text from its own words, so older lines whose
+  stored text diverged (and words containing a space) still split.
+- `line/merge` sets the merged text to the word join when the result has words.
+  It refuses to merge a line without words but with text into a line with words,
+  because that text would become invisible and be lost.
+- Merging two words with inconsistent timings (out of order, untimed) is refused
+  with «Слова нельзя объединить: …».
 
 ### Word actions (new)
 
@@ -66,8 +71,15 @@ Buttons on every word row of an open line:
 - Unknown line or word → the existing errors «Строка не найдена» / «Слово не
   найдено».
 - Buttons carry the line/word number in their text, as the existing ones do.
-- The read-only line text stays readable by screen readers, labelled
-  «Текст строки N».
+- The read-only line text is a `readonly` input labelled «Текст строки N», with
+  the hint «Меняется через слова строки».
+- Deleting a word or line reports «Слово удалено — можно отменить» / «Строка
+  удалена — можно отменить».
+- After a delete or merge, keyboard focus moves to the nearest word field. If
+  that is gone, it moves to the "Слова строки N" toggle of the line now in that
+  place, and if no lines remain, to the undo button.
+- The timeline drops a drag in progress when the selected line's word count
+  changes. Its overview names lines by their words.
 - Word rows are keyed by position, so after a delete or merge the fields must
   show the new values. A field that kept a stale local draft would be a bug.
 

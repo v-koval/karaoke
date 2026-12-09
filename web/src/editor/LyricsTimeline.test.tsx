@@ -37,8 +37,8 @@ function lyrics(): Lyrics {
 let clock: MediaClock
 const spy = vi.fn<(a: LyricsAction) => void>()
 
-function Harness() {
-  const ref = useRef(createLyricsHistory(lyrics()))
+function Harness({ initial = lyrics() }: { initial?: Lyrics }) {
+  const ref = useRef(createLyricsHistory(initial))
   const [history, setHistory] = useState(ref.current)
   const [selected, setSelected] = useState(L1)
   const dispatch = (action: LyricsAction): LyricsResult => {
@@ -52,6 +52,10 @@ function Harness() {
     <MediaClockContext.Provider value={clock}>
       <LyricsTimeline lyrics={history.present} selectedLineId={selected} onSelectLine={setSelected} dispatch={dispatch} />
       <output data-testid="doc">{JSON.stringify(history.present)}</output>
+      {/* Stands in for the editor's delete button, used while a handle is dragged. */}
+      <button type="button" onClick={() => dispatch({ type: 'word/delete', lineId: L1, index: 0 })}>
+        test-delete-first-word
+      </button>
     </MediaClockContext.Provider>
   )
 }
@@ -123,6 +127,28 @@ describe('LyricsTimeline handles', () => {
     fireEvent.pointerCancel(start, { pointerId: 2 })
     expect(spy).not.toHaveBeenCalled()
     expect(doc().lines[0].words[1].start_ms).toBe(1800)
+  })
+
+  it('drops an in-progress drag when the words shift, so it cannot land on another word', () => {
+    render(<Harness />)
+    const start = slider('Начало слова 2 «два»')
+    fireEvent.pointerDown(start, { clientX: 400, pointerId: 3, button: 0 })
+    fireEvent.pointerMove(start, { clientX: 420, pointerId: 3 })
+    fireEvent.click(screen.getByRole('button', { name: 'test-delete-first-word' }))
+    spy.mockClear()
+    const shifted = slider('Начало слова 2 «три»')
+    expect(shifted).not.toHaveClass('dragging')
+    fireEvent.pointerUp(shifted, { clientX: 420, pointerId: 3 })
+    expect(spy).not.toHaveBeenCalled()
+    expect(slider('Начало слова 1 «два»')).toHaveAttribute('aria-valuenow', '2000')
+  })
+
+  it('names overview lines by the words they show, not an older stored text', () => {
+    const initial = lyrics()
+    initial.lines[0].text = 'Раз-два-три'
+    render(<Harness initial={initial} />)
+    const overview = screen.getByRole('group', { name: 'Обзор строк' })
+    expect(within(overview).getByRole('button', { name: /Строка 1: Раз два три/ })).toBeInTheDocument()
   })
 
   it('moves handles from the keyboard by 10 ms, 100 ms with Shift, within bounds', () => {

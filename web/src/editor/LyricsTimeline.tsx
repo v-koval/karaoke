@@ -56,7 +56,7 @@ export function LyricsTimeline({ lyrics, selectedLineId, onSelectLine, dispatch 
               type="button"
               className={`timeline-line${i === selectedIndex ? ' selected' : ''}${i === activeLine ? ' active' : ''}${low ? ' low-confidence' : ''}`}
               style={{ left: pct(l.start_ms, 0, duration), width: pct(l.end_ms, l.start_ms, duration) }}
-              aria-label={`Строка ${i + 1}: ${l.text}${low ? ' (низкая уверенность)' : ''}`}
+              aria-label={`Строка ${i + 1}: ${l.words.length > 0 ? l.words.map((w) => w.text).join(' ') : l.text}${low ? ' (низкая уверенность)' : ''}`}
               aria-pressed={i === selectedIndex}
               onClick={() => onSelectLine(l.id)}
             />
@@ -66,7 +66,10 @@ export function LyricsTimeline({ lyrics, selectedLineId, onSelectLine, dispatch 
       </div>
       {line && (
         <Detail
-          key={line.id}
+          // Word handles are addressed by position: when the word count changes
+          // (delete, merge, or their undo) a drag in progress must not survive
+          // and land on whichever word now holds that position.
+          key={`${line.id}:${line.words.length}`}
           lyrics={lyrics}
           line={line}
           lineNumber={selectedIndex + 1}

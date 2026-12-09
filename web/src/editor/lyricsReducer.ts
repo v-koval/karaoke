@@ -53,8 +53,10 @@ export interface LyricsResult {
 export const LOW_CONFIDENCE = 0.5
 export const LANGUAGES = ['ru', 'en'] as const
 
-/** Notice for a word removed by clearing its text. */
+/** Notice for a removed word (by its button or by clearing its text). */
 export const WORD_DELETED = 'Слово удалено — можно отменить'
+/** Notice for a removed line. */
+export const LINE_DELETED = 'Строка удалена — можно отменить'
 /** Notice for a line removed because its last word was removed. */
 export const LINE_DELETED_EMPTY = 'Строка удалена — в ней не осталось слов'
 
@@ -138,34 +140,20 @@ function split(lyrics: Lyrics, li: number, atMs: number, id: string): Outcome {
     return { error: `Точка разделения должна быть внутри строки (${line.start_ms}–${line.end_ms} мс)` }
   }
   if (line.words.length === 0) return { error: 'В строке нет слов — разделять нечего' }
-  // The line text may have been edited independently (punctuation, case). It
-  // is split losslessly when it has one whitespace-separated part per word;
-  // otherwise the split is refused rather than regenerating the text from the
-  // words and silently dropping the edit.
-  const parts = line.text.trim().split(/\s+/).filter(Boolean)
-  if (parts.length !== line.words.length) {
-    return {
-      error: `Текст строки не совпадает с её словами (${parts.length} част. текста, ${line.words.length} слов): ` +
-        'исправьте текст строки или слова так, чтобы каждому слову соответствовала одна часть, затем разделите строку',
-    }
-  }
+  // A line with words shows the join of its words, so each half's text is
+  // built from its own words (an older diverged text is not visible anyway).
   const left: Word[] = []
   const right: Word[] = []
-  const leftParts: string[] = []
-  const rightParts: string[] = []
   let untimed = 0
-  line.words.forEach((w, i) => {
+  line.words.forEach((w) => {
     const placeable = timed(w) && w.start_ms >= line.start_ms && w.end_ms <= line.end_ms
     if (!placeable) {
       untimed++
       left.push(w)
-      leftParts.push(parts[i])
     } else if ((w.start_ms + w.end_ms) / 2 < atMs) {
       left.push(w)
-      leftParts.push(parts[i])
     } else {
       right.push(w)
-      rightParts.push(parts[i])
     }
   })
   // Keep both lines valid: the boundary may not cut a timed word.
@@ -173,8 +161,8 @@ function split(lyrics: Lyrics, li: number, atMs: number, id: string): Outcome {
   const firstRightStart = Math.min(line.end_ms, ...right.map((w) => w.start_ms))
   const boundary = Math.min(Math.max(atMs, lastLeftEnd), firstRightStart)
   if (boundary <= line.start_ms || boundary >= line.end_ms) return { error: 'Обе части строки должны иметь ненулевую длительность' }
-  const first: Line = { ...line, text: leftParts.join(' '), end_ms: boundary, words: left }
-  const second: Line = { id, text: rightParts.join(' '), start_ms: boundary, end_ms: line.end_ms, confidence: line.confidence, words: right }
+  const first: Line = { ...line, text: joinWords(left), end_ms: boundary, words: left }
+  const second: Line = { id, text: joinWords(right), start_ms: boundary, end_ms: line.end_ms, confidence: line.confidence, words: right }
   const lines = lyrics.lines.slice()
   lines.splice(li, 1, first, second)
   const warnings = untimed
@@ -187,13 +175,19 @@ function merge(lyrics: Lyrics, li: number): Outcome {
   const a = lyrics.lines[li]
   const b = lyrics.lines[li + 1]
   if (!b) return { error: 'Это последняя строка — объединять не с чем' }
+  const wordless = (l: Line) => l.words.length === 0 && l.text.trim() !== ''
+  if ((wordless(a) && b.words.length > 0) || (wordless(b) && a.words.length > 0)) {
+    return { error: 'Строку без слов нельзя объединить со строкой со словами — её текст пропал бы. Удалите её или оставьте отдельно' }
+  }
+  const words = [...a.words, ...b.words]
   const merged: Line = {
     id: a.id,
-    text: [a.text.trim(), b.text.trim()].filter(Boolean).join(' '),
+    // A line with words shows their join; two word-less lines keep their texts.
+    text: words.length > 0 ? joinWords(words) : [a.text.trim(), b.text.trim()].filter(Boolean).join(' '),
     start_ms: a.start_ms,
     end_ms: b.end_ms,
     confidence: Math.min(a.confidence, b.confidence),
-    words: [...a.words, ...b.words],
+    words,
   }
   const lines = lyrics.lines.slice()
   lines.splice(li, 2, merged)
@@ -241,16 +235,20 @@ function apply(lyrics: Lyrics, action: LyricsAction): Outcome {
       if (!b) return { error: 'Это последнее слово строки — объединять не с чем' }
       const words = line.words.slice()
       words.splice(action.index, 2, { ...a, text: a.text + b.text, end_ms: b.end_ms, confidence: Math.min(a.confidence, b.confidence) })
+      // Valid words always merge cleanly; inconsistent (e.g. out-of-order or
+      // untimed) ones are refused here rather than blocking autosave later.
+      const err = wordTimingError({ ...line, words }, action.index, a.start_ms, b.end_ms)
+      if (err) return { error: `Слова нельзя объединить: ${err}` }
       return withWords(lyrics, li, words)
     }
     case 'word/delete': {
       if (!line.words[action.index] || !isInt(action.index)) return { error: 'Слово не найдено' }
       const words = line.words.slice()
       words.splice(action.index, 1)
-      return withWords(lyrics, li, words)
+      return withWords(lyrics, li, words, WORD_DELETED)
     }
     case 'line/delete':
-      return { lyrics: removeLine(lyrics, li) }
+      return { lyrics: removeLine(lyrics, li), warnings: [LINE_DELETED] }
     case 'word/timing': {
       const word = line.words[action.index]
       if (!word || !isInt(action.index)) return { error: 'Слово не найдено' }

@@ -86,12 +86,13 @@ describe('LyricsEditor keyboard-only editing', () => {
   it('shows the line text read-only, built from the words', async () => {
     const user = userEvent.setup()
     render(<Harness />)
-    const text = screen.getByLabelText('Текст строки 1')
-    expect(text.tagName).not.toBe('INPUT')
-    expect(text).toHaveTextContent('Раз два три')
+    const text = screen.getByRole('textbox', { name: 'Текст строки 1' })
+    expect(text).toHaveAttribute('readonly')
+    expect(text).toHaveValue('Раз два три')
+    expect(text).toHaveAccessibleDescription('Меняется через слова строки')
     await press(user, 'Слова строки 1')
     await typeInto(user, 'Слово 1', 'Рас')
-    expect(screen.getByLabelText('Текст строки 1')).toHaveTextContent('Рас два три')
+    expect(screen.getByRole('textbox', { name: 'Текст строки 1' })).toHaveValue('Рас два три')
   })
 
   it('keeps the line text editable for a line without words', async () => {
@@ -143,15 +144,14 @@ describe('LyricsEditor keyboard-only editing', () => {
     expect(doc().lines[0].words).toEqual(lyrics().lines[0].words)
   })
 
-  it('explains instead of silently dropping edited line text on split', async () => {
+  it('splits an older line whose stored text diverged, using the words it shows', async () => {
     const initial = lyrics()
     initial.lines[0].text = 'Раз-два-три'
     const user = userEvent.setup()
     render(<Harness initial={initial} />)
     await press(user, 'Слова строки 1')
     await press(user, 'Разделить строку перед словом 3')
-    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent(/Текст строки не совпадает с её словами/)
-    expect(doc().lines.map((l) => l.text)).toEqual(['Раз-два-три', 'четыре пять'])
+    expect(doc().lines.map((l) => l.text)).toEqual(['Раз два', 'три', 'четыре пять'])
   })
 
   it('shows the warning when untimed words stay on the left line', async () => {
@@ -263,8 +263,45 @@ describe('LyricsEditor deleting and merging', () => {
     render(<Harness />)
     await press(user, 'Удалить строку 1')
     expect(doc().lines.map((l) => l.id)).toEqual([L2])
-    expect(screen.getByLabelText('Текст строки 1')).toHaveTextContent('четыре пять')
+    expect(screen.getByLabelText('Текст строки 1')).toHaveValue('четыре пять')
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent('Строка удалена — можно отменить')
+    expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveFocus()
     await press(user, 'Удалить строку 1')
     expect(screen.getByText('В тексте нет строк.')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Отменить правку текста' })).toHaveFocus()
+  })
+
+  it('keeps keyboard focus on the nearest word after a delete or merge', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Слова строки 1')
+    await press(user, 'Удалить слово 1')
+    expect(screen.getByLabelText('Слово 1')).toHaveFocus()
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent('Слово удалено — можно отменить')
+    await press(user, 'Объединить слово 1 со следующим')
+    expect(screen.getByLabelText('Слово 1')).toHaveFocus()
+    await typeInto(user, 'Слово 1', '')
+    // The line lost its last word and was removed: focus moves to the line now in its place.
+    expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveFocus()
+  })
+
+  it('moves focus to the previous line when the last line loses its last word', async () => {
+    const initial = lyrics()
+    initial.lines[1].words = initial.lines[1].words.slice(0, 1)
+    initial.lines[1].text = 'четыре'
+    const user = userEvent.setup()
+    render(<Harness initial={initial} />)
+    await press(user, 'Слова строки 2')
+    await press(user, 'Удалить слово 1')
+    expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveFocus()
+  })
+
+  it('keeps focus on the same word field after deleting a middle word by clearing it', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Слова строки 1')
+    await typeInto(user, 'Слово 2', '')
+    expect(screen.getByLabelText('Слово 2')).toHaveFocus()
+    expect(screen.getByLabelText('Слово 2')).toHaveValue('три')
   })
 })
