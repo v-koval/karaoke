@@ -644,18 +644,50 @@
 
 .visualizer-preview img,
 .generated-cover {
-  width: 4rem;
-  height: 4rem;
+  width: 6rem;
+  height: 6rem;
   flex: none;
   object-fit: cover;
   border-radius: 4px;
 }
 
+/* Approximation of the worker's generated cover (karaoke_worker/cover.py). */
 .generated-cover {
-  display: grid;
-  place-items: center;
-  font-size: 2rem;
-  border: 1px solid currentColor;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 0.35rem;
+  overflow: hidden;
+  background: linear-gradient(135deg, var(--cover-from, transparent), var(--cover-to, transparent));
+  font-size: 0.6rem;
+  line-height: 1.15;
+}
+
+.generated-cover-wave {
+  position: absolute;
+  top: 0.5rem;
+  right: 0.5rem;
+  width: 1.6rem;
+  height: 1.6rem;
+  border-radius: 50%;
+  border: 3px dotted currentColor;
+}
+
+.generated-cover-title {
+  font-weight: 700;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.generated-cover-artist {
+  opacity: 0.7;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .preview-title {

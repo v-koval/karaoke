@@ -25,6 +25,7 @@ function Harness({ initial }: { initial: Visualizer }) {
       <VisualizerSettings
         productionId={PRODUCTION}
         title="Калинка"
+        artist="Народная"
         visualizer={v}
         onChange={(next) => {
           onChange(next)
@@ -88,6 +89,19 @@ describe('VisualizerSettings', () => {
     expect(preview.style.background).toBe('rgb(16, 32, 48)')
     expect(preview).toHaveTextContent('Калинка')
     expect(preview.querySelector('img')?.getAttribute('src')).toBe('http://s3/cover1.png?sig=1')
+    expect(document.querySelector('.generated-cover')).toBeNull()
+    expect(screen.queryByText('Волна строится по звуку песни при сборке')).toBeNull()
+  })
+
+  it('previews the generated cover with gradient, title and artist when no cover is selected', async () => {
+    await open({}, { ...base(), background: '#2b1055' })
+    const generated = document.querySelector<HTMLElement>('.generated-cover')!
+    expect(generated.style.getPropertyValue('--cover-from')).toBe('#2b1055')
+    expect(generated.style.getPropertyValue('--cover-to')).toBe('#551051')
+    expect(generated).toHaveTextContent('Калинка')
+    expect(generated).toHaveTextContent('Народная')
+    expect(generated).toHaveAttribute('aria-hidden', 'true')
+    expect(screen.getByText('Волна строится по звуку песни при сборке')).toBeInTheDocument()
   })
 
   it('selects an uploaded cover or the generated default', async () => {

@@ -355,7 +355,7 @@ function EditorBody({ productionId }: { productionId: string }) {
         {visualizer && (
           <section className="editor-section" aria-labelledby="visualizer-heading">
             <h2 id="visualizer-heading">Оформление</h2>
-            <VisualizerSettings productionId={productionId} title={production?.title ?? ''} visualizer={visualizer} onChange={rev.setVisualizer} />
+            <VisualizerSettings productionId={productionId} title={production?.title ?? ''} artist={production?.artist ?? ''} visualizer={visualizer} onChange={rev.setVisualizer} />
           </section>
         )}
         <section className="editor-section" aria-labelledby="metadata-heading">

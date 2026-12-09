@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent } from 'react'
+import { useCallback, useEffect, useId, useRef, useState, type ChangeEvent, type CSSProperties } from 'react'
 import { ApiError, isAbort } from '../api/client'
 import {
   completeCoverUpload,
@@ -10,6 +10,7 @@ import {
   type ListedCover,
 } from '../api/productions'
 import { refreshDelay } from '../api/signedUrl'
+import { rotateHue } from './coverColors'
 import { TextField } from './fields'
 import { COLOR_RE, validateVisualizer } from './lyricsReducer'
 import type { Visualizer } from './types'
@@ -18,6 +19,8 @@ export interface VisualizerSettingsProps {
   productionId: string
   /** Shown in the preview card. */
   title: string
+  /** Shown on the generated-cover preview; empty for none. */
+  artist?: string
   visualizer: Visualizer
   onChange(next: Visualizer): void
 }
@@ -53,9 +56,10 @@ function withoutCover(v: Visualizer): Visualizer {
  * Package appearance stored in the revision's visualizer document (autosaved
  * with the revision): theme, exact #RRGGBB colours, wave visibility and an
  * optional cover asset uploaded through a server-issued ticket. Without a
- * cover the renderer generates the default one.
+ * cover the renderer generates the default one (gradient, song wave, title and
+ * artist), previewed here approximately: the wave needs the rendered audio.
  */
-export function VisualizerSettings({ productionId, title, visualizer, onChange }: VisualizerSettingsProps) {
+export function VisualizerSettings({ productionId, title, artist = '', visualizer, onChange }: VisualizerSettingsProps) {
   const fileId = useId()
   const latest = useRef(visualizer)
   latest.current = visualizer
@@ -230,11 +234,24 @@ export function VisualizerSettings({ productionId, title, visualizer, onChange }
         {selectedCover ? (
           <img src={selectedCover.url} alt="" onError={onImageError} onLoad={onImageLoad} />
         ) : (
-          <span className="generated-cover" aria-hidden="true">♪</span>
+          <span
+            className="generated-cover"
+            aria-hidden="true"
+            style={
+              COLOR_RE.test(visualizer.background)
+                ? ({ '--cover-from': visualizer.background, '--cover-to': rotateHue(visualizer.background) } as CSSProperties)
+                : undefined
+            }
+          >
+            <span className="generated-cover-wave" />
+            <span className="generated-cover-title">{title}</span>
+            {artist.trim() && <span className="generated-cover-artist">{artist}</span>}
+          </span>
         )}
         <span className="preview-title">{title}</span>
         {visualizer.show_wave && <span className="preview-wave" aria-hidden="true" />}
       </div>
+      {!selectedCover && <p className="muted field-hint">Волна строится по звуку песни при сборке</p>}
       {errors.length > 0 && (
         <ul className="field-error">
           {errors.map((e) => (
