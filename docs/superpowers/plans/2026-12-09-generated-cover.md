@@ -47,7 +47,7 @@ Spec: `docs/superpowers/specs/2026-12-09-generated-cover-design.md`.
   ```
 - Worker cover tests with fonts (Docker, Debian bookworm like the worker image):
   ```
-  MSYS_NO_PATHCONV=1 docker run --rm -v "/d/Project/Karaoke/worker:/src:ro" python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 sh -c "apt-get update -qq && apt-get install -y -qq fonts-dejavu-core >/dev/null && pip install -q uv==0.8.22 && cp -r /src /w && cd /w && rm -rf .venv && uv sync -q --locked --extra dev && uv run --locked pytest -q tests/test_cover.py"
+  MSYS_NO_PATHCONV=1 docker run --rm -v "/d/Project/Karaoke/worker:/src:ro" python:3.11-slim-bookworm@sha256:ef56ae98435cc40d8a27020b0b32a9941515acd5840f0fba34858bb34dd362d1 sh -c "apt-get update -qq && apt-get install -y -qq fonts-dejavu-core >/dev/null && pip install -q uv==0.8.22 && mkdir /w && cp -r /src/pyproject.toml /src/uv.lock /src/karaoke_worker /src/tests /w/ && cd /w && uv sync -q --locked --extra dev && uv run --locked pytest -q tests/test_cover.py"
   ```
 - Go:
   ```

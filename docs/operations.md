@@ -135,7 +135,11 @@ title and artist in DejaVu Sans. Nothing is sent to external services.
   elsewhere; the directory must hold `DejaVuSans.ttf` and
   `DejaVuSans-Bold.ttf`.
 - A missing font fails the render with `encode_failed` «Cover font not found:
-  …»; there is no fallback font.
+  …», an unreadable one with «Cover font cannot be loaded: …»; there is no
+  fallback font (the worker loads exactly that file, never a same-named font
+  from system folders).
+- DejaVu Sans covers Latin and Cyrillic. Characters it lacks (CJK, emoji) are
+  drawn as empty boxes on the generated cover; upload a cover for such titles.
 - The API's `RENDERER_VERSION` default is `karaoke-render-2` (generated covers).
   Rendering an unchanged revision again builds a new package; published
   packages keep their covers.

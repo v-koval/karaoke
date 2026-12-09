@@ -160,3 +160,57 @@ def test_cover_refuses_an_empty_title(tmp_path):
     with pytest.raises(StageError) as err:
         draw(tmp_path, title="   ", font_dir=tmp_path)
     assert err.value.code == "invalid_input"
+
+
+# ---- review fixes ----
+
+def _truncated(tmp_path, cut):
+    path = ramp_wav(tmp_path / "full.wav")
+    data = path.read_bytes()
+    bad = tmp_path / "cut.wav"
+    bad.write_bytes(data[:cut])
+    return bad
+
+
+@pytest.mark.parametrize("cut", [100045, 100046])  # mid-sample (odd) and frame-aligned (even) truncation
+def test_ray_lengths_refuse_a_truncated_mix(tmp_path, cut):
+    with pytest.raises(StageError) as err:
+        cover.ray_lengths(_truncated(tmp_path, cut))
+    assert err.value.code == "encode_failed"
+
+
+@pytest.mark.parametrize("colors", [{"background": "#ggg000", "foreground": "#ffffff"},
+                                    {"background": "#2b1055", "foreground": "red"}])
+def test_cover_refuses_malformed_colours(tmp_path, colors):
+    with pytest.raises(StageError) as err:
+        draw(tmp_path, visualizer=colors, font_dir=tmp_path)
+    assert err.value.code == "invalid_input"
+
+
+def test_cover_refuses_a_corrupt_font_without_searching_elsewhere(tmp_path):
+    fonts = tmp_path / "fonts"
+    fonts.mkdir()
+    for name in (cover.FONT_REGULAR, cover.FONT_BOLD):
+        (fonts / name).write_bytes(b"not a font")
+    with pytest.raises(StageError) as err:
+        draw(tmp_path, font_dir=fonts)
+    assert err.value.code == "encode_failed"
+    assert "Cover font cannot be loaded:" in err.value.message
+
+
+def test_font_loading_never_uses_pillow_name_search(monkeypatch, tmp_path):
+    # ImageFont.truetype falls back to same-named files in system font folders;
+    # the cover must load exactly the configured file.
+    monkeypatch.setattr(cover.ImageFont, "truetype", lambda *a, **k: pytest.fail("truetype searches other folders"))
+    with pytest.raises(StageError):
+        cover._load(tmp_path / "missing.ttf", 40)
+
+
+@needs_font
+@pytest.mark.parametrize("title", ["W" * 500, "Ш" * 500, "Слово " * 83])
+def test_title_layout_of_a_500_character_title_is_fast(title):
+    import time
+    start = time.monotonic()
+    size, lines = cover.title_layout(title, FONT_DIR / cover.FONT_BOLD)
+    assert time.monotonic() - start < 2.0
+    assert size == cover.TITLE_MIN_SIZE and len(lines) == 3 and lines[-1].endswith("…")

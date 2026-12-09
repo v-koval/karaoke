@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import colorsys
 import math
+import re
 import wave
 from pathlib import Path
 from typing import Any, Mapping
@@ -35,6 +36,7 @@ ARTIST_SIZE, ARTIST_ALPHA = 32, 179  # 70 % opacity
 LINE_SPACING = 1.15
 JPEG_QUALITY = 92
 ELLIPSIS = "…"
+_COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -79,10 +81,10 @@ def ray_lengths(wav_path: Path, count: int = RAYS) -> list[float]:
                 pos += frames
     except StageError:
         raise
-    except (wave.Error, EOFError, OSError) as exc:
+    except (wave.Error, EOFError, OSError, ValueError) as exc:  # ValueError: cut mid-sample
         raise _wave_failed(f"cannot read the mix ({exc})") from None
-    if pos == 0:
-        raise _wave_failed("the mix has no samples")
+    if pos < total:
+        raise _wave_failed(f"the mix is truncated ({pos} of {total} frames)")
     rms = np.sqrt(sums / np.maximum(counts, 1))
     peak = float(rms.max())
     norm = rms / peak if peak > 0 else np.zeros(count)
@@ -97,17 +99,35 @@ def _font_path(font_dir: Path, name: str) -> Path:
 
 
 def _load(path: Path, size: int) -> ImageFont.FreeTypeFont:
+    # FreeTypeFont opens exactly this file; ImageFont.truetype would fall back
+    # to same-named fonts in system folders, a hidden substitute.
     try:
-        return ImageFont.truetype(str(path), size * SCALE)
+        return ImageFont.FreeTypeFont(str(path), size * SCALE)
     except OSError as exc:
-        raise StageError("encode_failed", f"Cover font not found: {path} ({exc})", False) from None
+        raise StageError("encode_failed", f"Cover font cannot be loaded: {path} ({exc})", False) from None
 
 
-def _wrap(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
-    """Greedy wrap on spaces; a word wider than the box breaks by characters."""
+def _fit(text: str, font: ImageFont.FreeTypeFont, width: float, suffix: str = "") -> int:
+    """The longest prefix length k (at least 1) with text[:k] + suffix within width (binary search)."""
+    lo, hi = 1, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if font.getlength(text[:mid].rstrip() + suffix) <= width:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def _wrap(text: str, font: ImageFont.FreeTypeFont, width: float, max_lines: int) -> tuple[list[str], bool]:
+    """Greedy wrap on spaces; a word wider than the box breaks by characters.
+
+    Stops after max_lines lines: returns them and whether text was left over.
+    """
     lines: list[str] = []
     cur = ""
-    for word in text.split():
+    words = text.split()
+    for i, word in enumerate(words):
         cand = f"{cur} {word}" if cur else word
         if font.getlength(cand) <= width:
             cur = cand
@@ -115,24 +135,22 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
         if cur:
             lines.append(cur)
             cur = ""
-        while font.getlength(word) > width:
-            k = len(word) - 1
-            while k > 1 and font.getlength(word[:k]) > width:
-                k -= 1
+        while font.getlength(word) > width and len(lines) < max_lines:
+            k = _fit(word, font, width)
             lines.append(word[:k])
             word = word[k:]
+        if len(lines) >= max_lines:
+            return lines[:max_lines], True
         cur = word
     if cur:
         lines.append(cur)
-    return lines
+    return lines[:max_lines], len(lines) > max_lines
 
 
-def _ellipsize(text: str, font: ImageFont.FreeTypeFont, width: float) -> str:
-    if font.getlength(text) <= width:
+def _ellipsize(text: str, font: ImageFont.FreeTypeFont, width: float, force: bool = False) -> str:
+    if not force and font.getlength(text) <= width:
         return text
-    while text and font.getlength(text.rstrip() + ELLIPSIS) > width:
-        text = text[:-1]
-    return text.rstrip() + ELLIPSIS
+    return text[: _fit(text, font, width, ELLIPSIS)].rstrip() + ELLIPSIS
 
 
 def title_layout(title: str, bold: Path) -> tuple[int, list[str]]:
@@ -141,17 +159,16 @@ def title_layout(title: str, bold: Path) -> tuple[int, list[str]]:
     width = TEXT_WIDTH * SCALE
     size, lines = TITLE_MAX_SIZE, []
     for size in range(TITLE_MAX_SIZE, TITLE_MIN_SIZE - 1, -TITLE_STEP):
-        lines = _wrap(title, _load(bold, size), width)
-        if len(lines) <= TITLE_MAX_LINES:
+        lines, overflow = _wrap(title, _load(bold, size), width, TITLE_MAX_LINES)
+        if not overflow:
             return size, lines
     font = _load(bold, size)
-    rest = " ".join(lines[TITLE_MAX_LINES - 1:])
-    return size, lines[: TITLE_MAX_LINES - 1] + [_ellipsize(rest + ELLIPSIS, font, width)]
+    return size, lines[:-1] + [_ellipsize(lines[-1], font, width, force=True)]
 
 
 def _gradient(start: tuple[int, int, int], end: tuple[int, int, int], size: int) -> Image.Image:
-    t = (np.arange(size)[:, None] + np.arange(size)[None, :]) / (2 * (size - 1))
-    arr = np.empty((size, size, 3))
+    t = (np.arange(size, dtype=np.float32)[:, None] + np.arange(size, dtype=np.float32)[None, :]) / (2 * (size - 1))
+    arr = np.empty((size, size, 3), dtype=np.float32)
     for c in range(3):
         arr[..., c] = start[c] + (end[c] - start[c]) * t
     return Image.fromarray(np.rint(arr).astype(np.uint8), "RGB").convert("RGBA")
@@ -177,6 +194,10 @@ def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: 
     title = title.strip() if isinstance(title, str) else ""
     if not title:
         raise StageError("invalid_input", "Cover title is empty", False)
+    for key in ("background", "foreground"):
+        value = visualizer.get(key)
+        if not (isinstance(value, str) and _COLOR.match(value)):
+            raise StageError("invalid_input", f"Cover {key} colour must be #RRGGBB", False)
     bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
     lengths = ray_lengths(wav)
     fg = _rgb(visualizer["foreground"])
