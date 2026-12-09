@@ -462,9 +462,12 @@ and are single-use. Rate policies are `<count>/<Go duration>`, both positive
 IP + email key but **not** the per-IP key: the success refunds only its own
 attempt, and every failed attempt from that address (any email) keeps
 counting until its window passes, so one valid account cannot be used to
-reset a password-spraying run. Successful registration, password-change and
-admin requests clear their keys, so those limits count failures. Every
-issued challenge counts until its window expires.
+reset a password-spraying run. Registration works the same way: a success
+clears its client IP + email key and refunds only its own attempt on the
+per-IP key, so earlier failed registrations from that address keep counting.
+Successful password-change and admin requests clear their keys, so those
+limits count failures. Every issued challenge counts until its window
+expires.
 
 | Variable (Compose: `KARAOKE_` prefix) | Default | Key |
 |---|---|---|

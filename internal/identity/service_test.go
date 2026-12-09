@@ -57,7 +57,41 @@ func TestServiceRegistrationConflictIsGeneric(t *testing.T) {
 	}
 }
 
-func TestSuccessfulRegistrationResetsBothRateLimits(t *testing.T) {
+func TestRegistrationSuccessDoesNotClearIPFailures(t *testing.T) {
+	limits := auth.RateLimits{
+		Challenge:         auth.RatePolicy{Limit: 10, Window: time.Hour},
+		RegistrationIP:    auth.RatePolicy{Limit: 3, Window: time.Hour},
+		RegistrationEmail: auth.RatePolicy{Limit: 5, Window: time.Hour},
+	}
+	svc := NewService(NewRepository(testPool(t)), Options{TTL: time.Hour, Difficulty: 18, Limits: limits})
+	const client = "192.0.2.23"
+	fail := func(email string) error {
+		_, err := svc.Register(context.Background(), client, RegistrationRequest{Email: email, Password: "service-password-12"})
+		return err
+	}
+	for _, email := range []string{"not-an-email-1", "not-an-email-2"} {
+		if err := fail(email); !errors.Is(err, ErrInvalidEmail) {
+			t.Fatalf("failure %s: %v", email, err)
+		}
+	}
+	req := serviceRegistration(t, svc, "ip-success@example.com", client)
+	if _, err := svc.Register(context.Background(), client, req); err != nil {
+		t.Fatalf("successful registration: %v", err)
+	}
+	// The success refunds only its own attempt: two earlier failures still
+	// count, so one more failure reaches the limit of three.
+	if err := fail("not-an-email-3"); !errors.Is(err, ErrInvalidEmail) {
+		t.Fatalf("third failure: %v", err)
+	}
+	if err := fail("not-an-email-4"); !errors.Is(err, auth.ErrRateLimited) {
+		t.Fatalf("after success plus failures the IP must be limited, got %v", err)
+	}
+	if retry := svc.RegistrationRetryAfter(client, "not-an-email-4"); retry <= 0 {
+		t.Fatalf("retry-after: %v", retry)
+	}
+}
+
+func TestSuccessfulRegistrationReleasesIPAndResetsEmailLimit(t *testing.T) {
 	limits := auth.RateLimits{
 		Challenge:         auth.RatePolicy{Limit: 10, Window: time.Hour},
 		RegistrationIP:    auth.RatePolicy{Limit: 1, Window: time.Hour},

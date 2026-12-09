@@ -180,7 +180,11 @@ func (s *Service) Register(ctx context.Context, client string, req RegistrationR
 		return RegistrationResult{}, err
 	}
 
-	s.ipLimiter.Reset(ipKey)
+	// Refund only this attempt's IP reservation: earlier failures from the
+	// same client keep counting until their window passes, so a successful
+	// registration cannot wipe the per-IP history (venues behind one NAT still
+	// register freely, since each success costs nothing net).
+	s.ipLimiter.Release(ipKey)
 	s.emailLimiter.Reset(emailKey)
 	session := auth.LoginResult{
 		User: user, SessionToken: sessionToken, CSRFToken: csrfToken,
