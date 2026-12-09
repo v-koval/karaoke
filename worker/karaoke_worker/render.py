@@ -59,6 +59,7 @@ from importlib import metadata
 from pathlib import Path
 from typing import Any, Mapping
 
+from . import cover as cover_art
 from . import manifest as mf
 from . import package
 from . import separated
@@ -285,11 +286,14 @@ def _package_input(job: Any) -> dict:
     return {"production": production, "source": source}
 
 
-def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path) -> Path:
+def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path, wav: Path, production: Mapping[str, Any]) -> Path:
+    """The uploaded cover asset letterboxed by FFmpeg, or the generated cover
+    (karaoke_worker.cover) drawn from the final mix, colours, title and artist."""
     cover = r.job.input.get("cover")
     timeout = r.settings.ffmpeg_timeout
     if cover is None:
-        run_bounded(video.cover_command(dest, visualizer), timeout, r.cancel, failure_code="encode_failed")
+        cover_art.render_cover(wav, dest, visualizer=visualizer, title=production["title"],
+                               artist=production.get("artist"), font_dir=r.settings.cover_font_dir)
     else:
         if not (isinstance(cover, Mapping) and isinstance(cover.get("storage_key"), str)
                 and cover["storage_key"].startswith(f"productions/{r.job.production_id}/")
@@ -298,7 +302,7 @@ def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path) -> Path:
         image = r.download_verified(cover["storage_key"], cover["sha256"], r.ws / "cover-source", "cover image")
         run_bounded(video.cover_from_image_command(image, dest, visualizer), timeout, r.cancel, failure_code="encode_failed")
     if not dest.is_file() or dest.stat().st_size == 0:
-        raise StageError("encode_failed", "FFmpeg produced no cover image", False)
+        raise StageError("encode_failed", "No cover image was produced", False)
     return dest
 
 
@@ -381,7 +385,7 @@ def render_package(r: _Render) -> HandlerResult:
     package.encode_audio(wav, flac, m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
     video.check_audio(ffmpeg.probe(flac, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "flac")
     video.check_audio(ffmpeg.probe(m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "aac")
-    cover = _cover(r, visualizer, root / "cover.jpg")
+    cover = _cover(r, visualizer, root / "cover.jpg", wav, production)
     r.checkpoint(55)
     _final_video(r, source, wav, cover, visualizer, duration, root / "video" / "final.mp4")
     r.checkpoint(80)

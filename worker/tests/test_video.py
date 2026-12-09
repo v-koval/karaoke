@@ -101,13 +101,6 @@ def test_visualizer_without_wave_has_no_showwaves():
     assert "showwaves" not in cmd[cmd.index("-filter_complex") + 1]
 
 
-def test_cover_generated_from_theme():
-    cmd = video.cover_command(Path("cover.jpg"), dict(VIS, background="#000000", foreground="#ff0000"))
-    joined = " ".join(cmd)
-    assert "color=c=0x000000" in joined and "0xff0000" in joined
-    assert cmd[-1] == "cover.jpg" and "-frames:v" in cmd
-
-
 def final_probe(video_ms=5000, audio_ms=5000, extra=()):
     return probe_body(dict(vstream(), duration=f"{video_ms / 1000:.6f}"),
                       {"codec_type": "audio", "codec_name": "aac", "duration": f"{audio_ms / 1000:.6f}"}, *extra)

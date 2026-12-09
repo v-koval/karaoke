@@ -130,16 +130,6 @@ def visualizer_command(audio: Path, cover: Path, out: Path, visualizer: Mapping[
             *_output_args(out, duration_ms)]
 
 
-def cover_command(out: Path, visualizer: Mapping[str, Any]) -> list[str]:
-    """A plain theme cover: background colour with a foreground frame and centre block."""
-    background, foreground = _hex(visualizer["background"]), _hex(visualizer["foreground"])
-    s = COVER_SIZE
-    vf = (f"drawbox=x={s // 6}:y={s // 6}:w={s * 2 // 3}:h={s * 2 // 3}:color={foreground}:t=24,"
-          f"drawbox=x={s * 3 // 8}:y={s * 3 // 8}:w={s // 4}:h={s // 4}:color={foreground}:t=fill,format=yuvj420p")
-    return ["ffmpeg", "-nostdin", "-y", "-f", "lavfi", "-i", f"color=c={background}:s={s}x{s}:d=1", "-vf", vf,
-            "-frames:v", "1", "-q:v", "2", str(out)]
-
-
 def cover_from_image_command(image: Path, out: Path, visualizer: Mapping[str, Any]) -> list[str]:
     """An authorized cover image letterboxed into a square JPEG on the theme background."""
     s = COVER_SIZE

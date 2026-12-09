@@ -10,6 +10,7 @@ from pathlib import Path
 import httpx
 import numpy as np
 import pytest
+from PIL import Image
 
 from karaoke_worker import manifest as mf
 from karaoke_worker import package, pipeline, render, separated
@@ -221,6 +222,7 @@ class Media:
     def __init__(self):
         self.renders, self.mixes, self.commands = [], [], []
         self.audio_inputs = []
+        self.covers = []
         self.source_video = {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
                              "height": 720, "avg_frame_rate": "30/1"}
         self.source_streams = None
@@ -256,6 +258,12 @@ class Media:
     def encode_aac(self, wav, m4a, *, timeout, cancel_event):
         Path(m4a).write_bytes(b"m4a preview")
 
+    def cover(self, wav, out, *, visualizer, title, artist, font_dir):
+        self.covers.append({"wav": Path(wav).name, "colors": (visualizer["background"], visualizer["foreground"]),
+                            "title": title, "artist": artist, "font_dir": font_dir})
+        Path(out).write_bytes(b"generated cover")
+        return Path(out)
+
     def run(self, command, timeout, cancel_event=None, **kw):
         self.commands.append(list(command))
         Path(command[-1]).write_bytes(b"media:" + Path(command[-1]).name.encode())
@@ -283,6 +291,7 @@ def media(monkeypatch):
     monkeypatch.setattr("karaoke_worker.package.encode_audio", m.encode_audio)
     monkeypatch.setattr("karaoke_worker.package.encode_aac", m.encode_aac)
     monkeypatch.setattr("karaoke_worker.separated.mix_no_vocals", m.mix)
+    monkeypatch.setattr("karaoke_worker.cover.render_cover", m.cover)
     monkeypatch.setattr("karaoke_worker.render.run_bounded", m.run)
     monkeypatch.setattr("karaoke_worker.adapters.ffmpeg.probe", m.probe)
     monkeypatch.setattr("karaoke_worker.adapters.fluidsynth.version", lambda *a, **k: "2.3.1")
@@ -330,6 +339,14 @@ def test_render_package_uploads_nine_files_then_manifest_last(api, client, setti
     assert [vis_cmd[i + 1] for i, a in enumerate(vis_cmd) if a == "-map"] == ["[v]", "2:a:0"]
     # the full, exact revision score was rendered at the production duration
     assert media.renders == [(sample_score(), 4000)]
+
+
+def test_package_without_cover_asset_draws_the_generated_cover_from_the_mix(api, client, settings, media):
+    run("render_package", package_job(), client, settings)
+    assert media.covers == [{"wav": "accompaniment.wav", "colors": (VIS["background"], VIS["foreground"]),
+                             "title": "Песня", "artist": "Артист", "font_dir": settings.cover_font_dir}]
+    assert not any(c[-1].endswith("cover.jpg") for c in media.commands)  # no FFmpeg placeholder
+    assert api.objects[PREFIX + "cover.jpg"] == b"generated cover"
 
 
 def test_video_source_copies_compatible_video_with_new_audio_only(api, client, settings, media):
@@ -833,6 +850,13 @@ def test_real_ffmpeg_separated_package_pcm_depends_on_stems_not_score_edits(
     api.revision["lyrics"] = {"schema_version": 1, "duration_ms": 1000, "language": "ru", "lines": []}
     production = {"title": "T", "artist": "", "language": "ru", "duration_ms": 1000}
     forbid_separated_package_synth_and_demucs(monkeypatch)
+    # This test is about the audio; the generated cover (fonts) has its own tests.
+    # The real FFmpeg visualizer reads the cover, so the stand-in is a real JPEG.
+    def plain_cover(wav, out, **kw):
+        Image.new("RGB", (16, 16), (16, 24, 40)).save(out, "JPEG")
+        return out
+
+    monkeypatch.setattr("karaoke_worker.cover.render_cover", plain_cover)
 
     first = run("render_package", separated_package_job(api, stem_bytes=stem_bytes, production=production), client, settings)
     first_flac = api.objects[PREFIX + "audio/accompaniment.flac"]
