@@ -11,6 +11,10 @@ import type { Line, Lyrics, Visualizer, Word } from './types'
 //
 // Words have no persistent IDs in schema version 1: a word is addressed by
 // its line ID and its position in that line.
+//
+// A line's text is the join of its words: every word edit rebuilds it, and a
+// line left without words is removed. `line/text` stays for lines that have
+// no words.
 
 export type LyricsHistory = History<Lyrics>
 
@@ -26,6 +30,12 @@ export type LyricsAction =
   | { type: 'line/merge'; lineId: string }
   | { type: 'word/text'; lineId: string; index: number; text: string }
   | { type: 'word/timing'; lineId: string; index: number; startMs?: number; endMs?: number }
+  /** Joins word `index` with the following word (no space between them). */
+  | { type: 'word/merge'; lineId: string; index: number }
+  /** Removes word `index`; removing the line's last word removes the line. */
+  | { type: 'word/delete'; lineId: string; index: number }
+  /** Removes the line. */
+  | { type: 'line/delete'; lineId: string }
   | { type: 'history/undo' }
   | { type: 'history/redo' }
   | { type: 'history/reset'; lyrics: Lyrics }
@@ -42,6 +52,11 @@ export interface LyricsResult {
 
 export const LOW_CONFIDENCE = 0.5
 export const LANGUAGES = ['ru', 'en'] as const
+
+/** Notice for a word removed by clearing its text. */
+export const WORD_DELETED = 'Слово удалено — можно отменить'
+/** Notice for a line removed because its last word was removed. */
+export const LINE_DELETED_EMPTY = 'Строка удалена — в ней не осталось слов'
 
 export function isLowConfidence(confidence: number): boolean {
   return !(confidence >= LOW_CONFIDENCE)
@@ -72,6 +87,22 @@ function replaceLine(lyrics: Lyrics, index: number, line: Line): Lyrics {
   const lines = lyrics.lines.slice()
   lines[index] = line
   return { ...lyrics, lines }
+}
+
+function removeLine(lyrics: Lyrics, index: number): Lyrics {
+  const lines = lyrics.lines.slice()
+  lines.splice(index, 1)
+  return { ...lyrics, lines }
+}
+
+/**
+ * Stores new words for line li. The line text is always the word join; a line
+ * left without words is removed. `notice` is reported when the line stays.
+ */
+function withWords(lyrics: Lyrics, li: number, words: Word[], notice?: string): Outcome {
+  if (words.length === 0) return { lyrics: removeLine(lyrics, li), warnings: [LINE_DELETED_EMPTY] }
+  const line = lyrics.lines[li]
+  return { lyrics: replaceLine(lyrics, li, { ...line, words, text: joinWords(words) }), warnings: notice ? [notice] : [] }
 }
 
 /** Checks the edited line li against its neighbours, the duration and its words. */
@@ -196,11 +227,30 @@ function apply(lyrics: Lyrics, action: LyricsAction): Outcome {
       if (!word || !isInt(action.index)) return { error: 'Слово не найдено' }
       if (hasNul(action.text)) return { error: 'Текст не может содержать символ NUL' }
       const words = line.words.slice()
+      if (action.text.trim() === '') {
+        words.splice(action.index, 1)
+        return withWords(lyrics, li, words, WORD_DELETED)
+      }
       words[action.index] = { ...word, text: action.text }
-      // Keep the line text in step only while it is exactly the word join.
-      const text = line.text === joinWords(line.words) ? joinWords(words) : line.text
-      return { lyrics: replaceLine(lyrics, li, { ...line, text, words }) }
+      return withWords(lyrics, li, words)
     }
+    case 'word/merge': {
+      const a = line.words[action.index]
+      if (!a || !isInt(action.index)) return { error: 'Слово не найдено' }
+      const b = line.words[action.index + 1]
+      if (!b) return { error: 'Это последнее слово строки — объединять не с чем' }
+      const words = line.words.slice()
+      words.splice(action.index, 2, { ...a, text: a.text + b.text, end_ms: b.end_ms, confidence: Math.min(a.confidence, b.confidence) })
+      return withWords(lyrics, li, words)
+    }
+    case 'word/delete': {
+      if (!line.words[action.index] || !isInt(action.index)) return { error: 'Слово не найдено' }
+      const words = line.words.slice()
+      words.splice(action.index, 1)
+      return withWords(lyrics, li, words)
+    }
+    case 'line/delete':
+      return { lyrics: removeLine(lyrics, li) }
     case 'word/timing': {
       const word = line.words[action.index]
       if (!word || !isInt(action.index)) return { error: 'Слово не найдено' }

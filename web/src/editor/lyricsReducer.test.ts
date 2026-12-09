@@ -3,6 +3,7 @@ import {
   applyLyricsAction,
   createLyricsHistory,
   isLowConfidence,
+  LINE_DELETED_EMPTY,
   lyricAt,
   lyricsReducer,
   mergeLinesAction,
@@ -10,6 +11,7 @@ import {
   timingBounds,
   validateLyrics,
   validateVisualizer,
+  WORD_DELETED,
   type LyricsAction,
 } from './lyricsReducer'
 import { HISTORY_LIMIT } from './scoreReducer'
@@ -64,10 +66,10 @@ describe('text edits', () => {
     expect(next.present.lines[0].text).toBe('Раз ДВА три')
   })
 
-  it('leaves a hand-edited line text alone when a word changes', () => {
+  it('rebuilds a hand-edited line text from the words when a word changes', () => {
     let s = run({ type: 'line/text', lineId: L1, text: 'Раз — два — три' })
     s = run({ type: 'word/text', lineId: L1, index: 0, text: 'Рас' }, s)
-    expect(s.present.lines[0].text).toBe('Раз — два — три')
+    expect(s.present.lines[0].text).toBe('Рас два три')
     expect(s.present.lines[0].words[0].text).toBe('Рас')
   })
 
@@ -323,5 +325,82 @@ describe('confidence and media time lookup', () => {
     expect(lyricAt(l, 6500)).toEqual({ line: 1, word: 1 })
     expect(lyricAt(l, 7000)).toEqual({ line: -1, word: -1 })
     expect(lyricAt(l, null)).toEqual({ line: -1, word: -1 })
+  })
+})
+
+describe('word and line deletion and merging', () => {
+  it('merges a word with the next one without a space', () => {
+    const res = applyLyricsAction(h0(), { type: 'word/merge', lineId: L1, index: 1 })
+    expect(res.applied).toBe(true)
+    const line = res.history.present.lines[0]
+    expect(line.words).toEqual([
+      { text: 'Раз', start_ms: 1000, end_ms: 1800, confidence: 0.9 },
+      { text: 'дватри', start_ms: 2000, end_ms: 3900, confidence: 0.4 },
+    ])
+    expect(line.text).toBe('Раз дватри')
+    expect(line.start_ms).toBe(1000)
+    expect(line.end_ms).toBe(4000)
+    expect(validateLyrics(res.history.present)).toEqual([])
+  })
+
+  it('refuses to merge the last word of a line', () => {
+    const s = h0()
+    const res = applyLyricsAction(s, { type: 'word/merge', lineId: L1, index: 2 })
+    expect(res.history).toBe(s)
+    expect(res.error).toMatch(/последнее слово/)
+  })
+
+  it('deletes a word, rebuilds the line text and keeps every timing', () => {
+    const res = applyLyricsAction(h0(), { type: 'word/delete', lineId: L1, index: 0 })
+    const line = res.history.present.lines[0]
+    expect(line.words).toEqual(lyrics().lines[0].words.slice(1))
+    expect(line.text).toBe('два три')
+    expect([line.start_ms, line.end_ms]).toEqual([1000, 4000])
+    expect(res.warnings).toEqual([])
+  })
+
+  it('deletes a word whose text is cleared and says it can be undone', () => {
+    const res = applyLyricsAction(h0(), { type: 'word/text', lineId: L1, index: 1, text: '   ' })
+    expect(res.applied).toBe(true)
+    expect(res.warnings).toEqual([WORD_DELETED])
+    expect(res.history.present.lines[0].words.map((w) => w.text)).toEqual(['Раз', 'три'])
+    expect(res.history.present.lines[0].text).toBe('Раз три')
+  })
+
+  it('removes the line when its last word is deleted', () => {
+    let res = applyLyricsAction(h0(), { type: 'word/delete', lineId: L2, index: 0 })
+    res = applyLyricsAction(res.history, { type: 'word/text', lineId: L2, index: 0, text: '' })
+    expect(res.history.present.lines.map((l) => l.id)).toEqual([L1])
+    expect(res.warnings).toEqual([LINE_DELETED_EMPTY])
+  })
+
+  it('deletes lines, including the last remaining one', () => {
+    let s = run({ type: 'line/delete', lineId: L1 })
+    expect(s.present.lines.map((l) => l.id)).toEqual([L2])
+    s = run({ type: 'line/delete', lineId: L2 }, s)
+    expect(s.present.lines).toEqual([])
+    expect(validateLyrics(s.present)).toEqual([])
+  })
+
+  it('refuses unknown lines and word positions', () => {
+    const s = h0()
+    expect(applyLyricsAction(s, { type: 'line/delete', lineId: NEW }).error).toBe('Строка не найдена')
+    expect(applyLyricsAction(s, { type: 'word/delete', lineId: L1, index: 3 }).error).toBe('Слово не найдено')
+    expect(applyLyricsAction(s, { type: 'word/delete', lineId: L1, index: 0.5 }).error).toBe('Слово не найдено')
+    expect(applyLyricsAction(s, { type: 'word/merge', lineId: L1, index: -1 }).error).toBe('Слово не найдено')
+  })
+
+  it('undoes every new action back to the original document', () => {
+    const actions: LyricsAction[] = [
+      { type: 'word/merge', lineId: L1, index: 0 },
+      { type: 'word/delete', lineId: L1, index: 2 },
+      { type: 'word/text', lineId: L2, index: 1, text: '' },
+      { type: 'line/delete', lineId: L2 },
+    ]
+    for (const action of actions) {
+      const done = run(action)
+      expect(done.past).toHaveLength(1)
+      expect(run({ type: 'history/undo' }, done).present).toEqual(lyrics())
+    }
   })
 })
