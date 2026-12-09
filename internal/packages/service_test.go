@@ -2257,3 +2257,10 @@ func TestPackageFileURLAsJSONForMediaElements(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultRendererVersionIsRender2(t *testing.T) {
+	// karaoke-render-2: packages without an uploaded cover get the generated cover.
+	if DefaultRendererVersion != "karaoke-render-2" {
+		t.Fatalf("DefaultRendererVersion = %q, want karaoke-render-2", DefaultRendererVersion)
+	}
+}
