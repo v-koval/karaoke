@@ -30,6 +30,9 @@ const LANGUAGE_NAMES: Record<Lyrics['language'], string> = { ru: 'Русский
  * the reducer refuses stays in its field with the reason and is not applied.
  * Lines and words with confidence below 0.5 are marked in text, not by colour
  * alone; the line playing at the shared media time is highlighted.
+ * A line's text is read-only and built from its words (editable only for a
+ * line without words). Words can be merged with the next one or deleted;
+ * clearing a word's text deletes it, and lines can be deleted.
  */
 export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineId, onSelectLine }: LyricsEditorProps) {
   const [notice, setNotice] = useState<string | null>(null)
@@ -133,7 +136,13 @@ function LineRow({
         <span className="muted confidence">уверенность {Math.round(line.confidence * 100)}%</span>
       </div>
       <div className="lyrics-line-fields">
-        <TextField className="line-text" label={`Текст строки ${number}`} value={line.text} onCommit={(text) => run({ type: 'line/text', lineId: line.id, text })} />
+        {line.words.length === 0 ? (
+          <TextField className="line-text" label={`Текст строки ${number}`} value={line.text} onCommit={(text) => run({ type: 'line/text', lineId: line.id, text })} />
+        ) : (
+          <p className="line-text line-text-readonly" aria-label={`Текст строки ${number}`}>
+            {line.words.map((w) => w.text).join(' ')}
+          </p>
+        )}
         <NumberField
           label={`Начало строки ${number}, мс`}
           value={line.start_ms}
@@ -158,13 +167,18 @@ function LineRow({
             Объединить строку {number} со следующей
           </button>
         )}
+        <button type="button" onClick={() => act({ type: 'line/delete', lineId: line.id })}>
+          Удалить строку {number}
+        </button>
       </div>
       {open && (
         <fieldset className="lyrics-words" id={wordsId} aria-label={`Слова строки ${number}`}>
           <legend>Слова строки {number}</legend>
           {line.words.length === 0 && <p className="muted">В строке нет слов.</p>}
           {line.words.map((w, k) => (
-            <div key={k} className={`word-row${isLowConfidence(w.confidence) ? ' low-confidence' : ''}`}>
+            // Delete and merge change the word count, so the fields remount with
+            // the shifted values and no stale draft survives.
+            <div key={`${line.words.length}:${k}`} className={`word-row${isLowConfidence(w.confidence) ? ' low-confidence' : ''}`}>
               <TextField label={`Слово ${k + 1}`} value={w.text} onCommit={(text) => run({ type: 'word/text', lineId: line.id, index: k, text })} />
               <NumberField
                 label={`Начало слова ${k + 1}, мс`}
@@ -186,6 +200,14 @@ function LineRow({
                   Разделить строку перед словом {k + 1}
                 </button>
               )}
+              {k < line.words.length - 1 && (
+                <button type="button" onClick={() => act({ type: 'word/merge', lineId: line.id, index: k })}>
+                  Объединить слово {k + 1} со следующим
+                </button>
+              )}
+              <button type="button" onClick={() => act({ type: 'word/delete', lineId: line.id, index: k })}>
+                Удалить слово {k + 1}
+              </button>
             </div>
           ))}
         </fieldset>

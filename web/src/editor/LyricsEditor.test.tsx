@@ -83,11 +83,24 @@ beforeEach(() => {
 })
 
 describe('LyricsEditor keyboard-only editing', () => {
-  it('edits a line text with the keyboard', async () => {
+  it('shows the line text read-only, built from the words', async () => {
     const user = userEvent.setup()
     render(<Harness />)
-    await typeInto(user, 'Текст строки 1', 'Раз, два, три!')
-    expect(doc().lines[0].text).toBe('Раз, два, три!')
+    const text = screen.getByLabelText('Текст строки 1')
+    expect(text.tagName).not.toBe('INPUT')
+    expect(text).toHaveTextContent('Раз два три')
+    await press(user, 'Слова строки 1')
+    await typeInto(user, 'Слово 1', 'Рас')
+    expect(screen.getByLabelText('Текст строки 1')).toHaveTextContent('Рас два три')
+  })
+
+  it('keeps the line text editable for a line without words', async () => {
+    const initial = lyrics()
+    initial.lines[1].words = []
+    const user = userEvent.setup()
+    render(<Harness initial={initial} />)
+    await typeInto(user, 'Текст строки 2', 'ля-ля')
+    expect(doc().lines[1].text).toBe('ля-ля')
   })
 
   it('edits line timing in numeric fields and keeps an invalid value visible with the reason', async () => {
@@ -155,11 +168,12 @@ describe('LyricsEditor keyboard-only editing', () => {
     const user = userEvent.setup()
     render(<Harness />)
     expect(screen.getByRole('button', { name: 'Отменить правку текста' })).toBeDisabled()
-    await typeInto(user, 'Текст строки 2', 'пять шесть')
+    await press(user, 'Слова строки 2')
+    await typeInto(user, 'Слово 2', 'шесть')
     await press(user, 'Отменить правку текста')
     expect(doc().lines[1].text).toBe('четыре пять')
     await press(user, 'Повторить правку текста')
-    expect(doc().lines[1].text).toBe('пять шесть')
+    expect(doc().lines[1].text).toBe('четыре шесть')
   })
 
   it('changes the lyrics language', async () => {
@@ -191,5 +205,66 @@ describe('LyricsEditor highlighting', () => {
     expect(second).toHaveAttribute('aria-current', 'true')
     act(() => clock.set(4500))
     expect(second).not.toHaveClass('active')
+  })
+})
+
+describe('LyricsEditor deleting and merging', () => {
+  it('merges a word with the next one', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Слова строки 1')
+    expect(screen.queryByRole('button', { name: 'Объединить слово 3 со следующим' })).toBeNull()
+    await press(user, 'Объединить слово 2 со следующим')
+    expect(doc().lines[0].words.map((w) => w.text)).toEqual(['Раз', 'дватри'])
+    expect(screen.getByLabelText('Слово 2')).toHaveValue('дватри')
+    expect(screen.queryByLabelText('Слово 3')).toBeNull()
+  })
+
+  it('deletes a word with its button and shows the shifted words', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Слова строки 1')
+    await press(user, 'Удалить слово 1')
+    expect(doc().lines[0].words.map((w) => w.text)).toEqual(['два', 'три'])
+    expect(screen.getByLabelText('Слово 1')).toHaveValue('два')
+    expect(screen.getByLabelText('Начало слова 1, мс')).toHaveValue(2000)
+  })
+
+  it('deletes a cleared word, leaves no empty field and offers undo', async () => {
+    const initial = lyrics()
+    initial.lines[0].words[1].text = 'да'
+    initial.lines[0].words[2].text = 'да'
+    initial.lines[0].text = 'Раз да да'
+    const user = userEvent.setup()
+    render(<Harness initial={initial} />)
+    await press(user, 'Слова строки 1')
+    await typeInto(user, 'Слово 2', '')
+    expect(doc().lines[0].words.map((w) => w.text)).toEqual(['Раз', 'да'])
+    expect(screen.getByLabelText('Слово 2')).toHaveValue('да')
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent('Слово удалено — можно отменить')
+    await press(user, 'Отменить правку текста')
+    expect(doc().lines[0].words.map((w) => w.text)).toEqual(['Раз', 'да', 'да'])
+  })
+
+  it('removes a line when its last word is deleted and says so', async () => {
+    const initial = lyrics()
+    initial.lines[1].words = initial.lines[1].words.slice(0, 1)
+    initial.lines[1].text = 'четыре'
+    const user = userEvent.setup()
+    render(<Harness initial={initial} />)
+    await press(user, 'Слова строки 2')
+    await press(user, 'Удалить слово 1')
+    expect(doc().lines.map((l) => l.id)).toEqual([L1])
+    expect(screen.getByRole('status', { name: 'Сообщения редактора текста' })).toHaveTextContent('Строка удалена — в ней не осталось слов')
+  })
+
+  it('deletes a line', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await press(user, 'Удалить строку 1')
+    expect(doc().lines.map((l) => l.id)).toEqual([L2])
+    expect(screen.getByLabelText('Текст строки 1')).toHaveTextContent('четыре пять')
+    await press(user, 'Удалить строку 1')
+    expect(screen.getByText('В тексте нет строк.')).toBeInTheDocument()
   })
 })
