@@ -74,6 +74,7 @@ it synthesizes is output, not a copy of the program.
 | jsonschema | 4.26.0 | MIT |
 | httpx | 0.28.1 | BSD-3-Clause |
 | setuptools | 80.10.2 | MIT |
+| pillow | 13.0.0 | MIT-CMU (HPND); draws the generated package cover (`karaoke_worker/cover.py`) |
 
 ## System tools in the worker image (Debian bookworm packages)
 
@@ -83,6 +84,7 @@ it synthesizes is output, not a copy of the program.
 | fluidsynth | 2.3.1-2 | LGPL-2.1+ |
 | libsndfile1 | 1.2.0-1+deb12u1 | LGPL-2.1+ (with gsm and Apache-2.0 parts) |
 | espeak-ng | 1.51+dfsg-10+deb12u2 | GPL-3+ (a few source files under other terms) |
+| fonts-dejavu-core | Debian bookworm package (see `dpkg -s fonts-dejavu-core` in the image) | Bitstream Vera Fonts licence plus public-domain DejaVu changes: free use, modification and embedding. Used only to draw text on generated covers; the font files are installed from Debian, never stored in the repository. |
 
 ## API and web UI
 

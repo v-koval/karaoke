@@ -123,6 +123,23 @@ duplicate_soundfont`. `ensure_soundfont` in `worker/tests/test_real_pipeline.py`
 and `ensureSoundFont` in `web/e2e/support/realStack.ts` are working examples.
 Uploads are capped by `KARAOKE_MAX_SOUNDFONT_BYTES` (2 GiB).
 
+## Generated covers
+
+A package whose revision has no uploaded cover gets a cover drawn by the worker
+(`worker/karaoke_worker/cover.py`, Pillow): a gradient from the theme
+background, a ring of rays following the loudness of the accompaniment, and the
+title and artist in DejaVu Sans. Nothing is sent to external services.
+
+- The fonts come from the Debian package `fonts-dejavu-core` in the worker
+  image. `COVER_FONT_DIR` (default `/usr/share/fonts/truetype/dejavu`) points
+  elsewhere; the directory must hold `DejaVuSans.ttf` and
+  `DejaVuSans-Bold.ttf`.
+- A missing font fails the render with `encode_failed` «Cover font not found:
+  …»; there is no fallback font.
+- The API's `RENDERER_VERSION` default is `karaoke-render-2` (generated covers).
+  Rendering an unchanged revision again builds a new package; published
+  packages keep their covers.
+
 ## Accompaniment modes
 
 Preview and publication each offer **Синтез** (`synth`) and **Оригинал без
