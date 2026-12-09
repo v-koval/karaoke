@@ -84,7 +84,8 @@ describe('EditorPage lyrics, settings and preview', () => {
 
   it('autosaves lyrics edits made on the page together with the score', async () => {
     const fetchMock = await open()
-    commit('Текст строки 1', 'Здравствуй')
+    fireEvent.click(screen.getByRole('button', { name: 'Слова строки 1' }))
+    commit('Слово 1', 'Здравствуй')
     await settle(500)
     const posts = callsTo(fetchMock, 'POST', POST_PATH)
     expect(posts).toHaveLength(1)
@@ -103,11 +104,23 @@ describe('EditorPage lyrics, settings and preview', () => {
     const bad = makeRevision()
     bad.lyrics!.lines[0].words[0].end_ms = 900
     const fetchMock = await open({ [`GET /v1/revisions/${REV1}`]: { status: 200, body: bad } })
-    commit('Текст строки 1', 'Здравствуй')
+    fireEvent.click(screen.getByRole('button', { name: 'Слова строки 1' }))
+    commit('Слово 1', 'Здравствуй')
     await settle(500)
     expect(callsTo(fetchMock, 'POST', POST_PATH)).toHaveLength(0)
     expect(screen.getByText(/\$\.lines\[0\]\.words\[0\]\.end_ms/)).toBeInTheDocument()
-    expect(screen.getByLabelText('Текст строки 1')).toHaveValue('Здравствуй')
+    expect(screen.getByLabelText('Текст строки 1')).toHaveTextContent('Здравствуй')
+  })
+
+  it('closes the words of a deleted line, also after undo', async () => {
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Слова строки 1' }))
+    expect(screen.getByRole('group', { name: 'Слова строки 1' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Удалить строку 1' }))
+    expect(screen.getByText('В тексте нет строк.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Отменить правку текста' }))
+    expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveAttribute('aria-expanded', 'false')
+    expect(screen.queryByRole('group', { name: 'Слова строки 1' })).toBeNull()
   })
 })
 

@@ -102,6 +102,11 @@ function EditorBody({ productionId }: { productionId: string }) {
     }
   }
 
+  // A deleted line cannot stay selected (undo would otherwise reopen it).
+  useEffect(() => {
+    if (lyricLine && rev.lyrics && !rev.lyrics.lines.some((l) => l.id === lyricLine)) setLyricLine(null)
+  }, [rev.lyrics, lyricLine])
+
   const header = (
     <header className="editor-header">
       <p>
