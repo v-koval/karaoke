@@ -10,10 +10,13 @@ same inputs always give the same bytes: no randomness, no clock.
 from __future__ import annotations
 
 import colorsys
+import math
 import wave
 from pathlib import Path
+from typing import Any, Mapping
 
 import numpy as np
+from PIL import Image, ImageDraw, ImageFont
 
 from .adapters.base import StageError
 
@@ -23,6 +26,15 @@ RAYS = 96
 MIN_RAY, RAY_RANGE = 8.0, 112.0
 _CHUNK_FRAMES = 1 << 16
 FONT_REGULAR, FONT_BOLD = "DejaVuSans.ttf", "DejaVuSans-Bold.ttf"
+SCALE = 2  # drawn at 1440x1440 and downsampled: smooth rays and edges
+WAVE_CENTER = (504, 196)
+INNER_RADIUS, HUB_RADIUS, RAY_WIDTH = 56, 40, 6
+TEXT_LEFT, TEXT_WIDTH, TEXT_BOTTOM = 48, 624, 672
+TITLE_MAX_SIZE, TITLE_MIN_SIZE, TITLE_STEP, TITLE_MAX_LINES = 64, 36, 4, 3
+ARTIST_SIZE, ARTIST_ALPHA = 32, 179  # 70 % opacity
+LINE_SPACING = 1.15
+JPEG_QUALITY = 92
+ELLIPSIS = "…"
 
 
 def _rgb(hex_color: str) -> tuple[int, int, int]:
@@ -75,3 +87,119 @@ def ray_lengths(wav_path: Path, count: int = RAYS) -> list[float]:
     peak = float(rms.max())
     norm = rms / peak if peak > 0 else np.zeros(count)
     return [MIN_RAY + RAY_RANGE * float(v) for v in norm]
+
+
+def _font_path(font_dir: Path, name: str) -> Path:
+    path = Path(font_dir) / name
+    if not path.is_file():
+        raise StageError("encode_failed", f"Cover font not found: {path}", False)
+    return path
+
+
+def _load(path: Path, size: int) -> ImageFont.FreeTypeFont:
+    try:
+        return ImageFont.truetype(str(path), size * SCALE)
+    except OSError as exc:
+        raise StageError("encode_failed", f"Cover font not found: {path} ({exc})", False) from None
+
+
+def _wrap(text: str, font: ImageFont.FreeTypeFont, width: float) -> list[str]:
+    """Greedy wrap on spaces; a word wider than the box breaks by characters."""
+    lines: list[str] = []
+    cur = ""
+    for word in text.split():
+        cand = f"{cur} {word}" if cur else word
+        if font.getlength(cand) <= width:
+            cur = cand
+            continue
+        if cur:
+            lines.append(cur)
+            cur = ""
+        while font.getlength(word) > width:
+            k = len(word) - 1
+            while k > 1 and font.getlength(word[:k]) > width:
+                k -= 1
+            lines.append(word[:k])
+            word = word[k:]
+        cur = word
+    if cur:
+        lines.append(cur)
+    return lines
+
+
+def _ellipsize(text: str, font: ImageFont.FreeTypeFont, width: float) -> str:
+    if font.getlength(text) <= width:
+        return text
+    while text and font.getlength(text.rstrip() + ELLIPSIS) > width:
+        text = text[:-1]
+    return text.rstrip() + ELLIPSIS
+
+
+def title_layout(title: str, bold: Path) -> tuple[int, list[str]]:
+    """The largest size (64 down to 36 by 4) at which the title wraps to at most
+    3 lines; at 36 px the third line ends with an ellipsis."""
+    width = TEXT_WIDTH * SCALE
+    size, lines = TITLE_MAX_SIZE, []
+    for size in range(TITLE_MAX_SIZE, TITLE_MIN_SIZE - 1, -TITLE_STEP):
+        lines = _wrap(title, _load(bold, size), width)
+        if len(lines) <= TITLE_MAX_LINES:
+            return size, lines
+    font = _load(bold, size)
+    rest = " ".join(lines[TITLE_MAX_LINES - 1:])
+    return size, lines[: TITLE_MAX_LINES - 1] + [_ellipsize(rest + ELLIPSIS, font, width)]
+
+
+def _gradient(start: tuple[int, int, int], end: tuple[int, int, int], size: int) -> Image.Image:
+    t = (np.arange(size)[:, None] + np.arange(size)[None, :]) / (2 * (size - 1))
+    arr = np.empty((size, size, 3))
+    for c in range(3):
+        arr[..., c] = start[c] + (end[c] - start[c]) * t
+    return Image.fromarray(np.rint(arr).astype(np.uint8), "RGB").convert("RGBA")
+
+
+def _draw_wave(draw: ImageDraw.ImageDraw, lengths: list[float], color: tuple[int, int, int]) -> None:
+    cx, cy = WAVE_CENTER[0] * SCALE, WAVE_CENTER[1] * SCALE
+    width, r0, half = RAY_WIDTH * SCALE, INNER_RADIUS * SCALE, RAY_WIDTH * SCALE / 2
+    for i, length in enumerate(lengths):
+        a = -math.pi / 2 + 2 * math.pi * i / len(lengths)  # 12 o'clock, clockwise (y grows down)
+        r1 = r0 + length * SCALE
+        ends = [(cx + r0 * math.cos(a), cy + r0 * math.sin(a)), (cx + r1 * math.cos(a), cy + r1 * math.sin(a))]
+        draw.line(ends, fill=color, width=width)
+        for x, y in ends:  # round caps
+            draw.ellipse([x - half, y - half, x + half, y + half], fill=color)
+    hub = HUB_RADIUS * SCALE
+    draw.ellipse([cx - hub, cy - hub, cx + hub, cy + hub], fill=color)
+
+
+def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: str, artist: str | None,
+                 font_dir: Path) -> Path:
+    """Draws the default cover for a package without an uploaded one."""
+    title = title.strip() if isinstance(title, str) else ""
+    if not title:
+        raise StageError("invalid_input", "Cover title is empty", False)
+    bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
+    lengths = ray_lengths(wav)
+    fg = _rgb(visualizer["foreground"])
+    img = _gradient(_rgb(visualizer["background"]), _rgb(rotate_hue(visualizer["background"])), SIZE * SCALE)
+    draw = ImageDraw.Draw(img)
+    _draw_wave(draw, lengths, fg)
+
+    size, lines = title_layout(title, bold)
+    font = _load(bold, size)
+    line_h = round(size * SCALE * LINE_SPACING)
+    artist = (artist or "").strip()
+    artist_h = round(ARTIST_SIZE * SCALE * LINE_SPACING) if artist else 0
+    x = TEXT_LEFT * SCALE
+    y = TEXT_BOTTOM * SCALE - artist_h - line_h * len(lines)
+    for line in lines:
+        draw.text((x, y), line, font=font, fill=fg, anchor="la")
+        y += line_h
+    if artist:
+        artist_font = _load(regular, ARTIST_SIZE)
+        layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        ImageDraw.Draw(layer).text((x, y), _ellipsize(artist, artist_font, TEXT_WIDTH * SCALE),
+                                   font=artist_font, fill=fg + (ARTIST_ALPHA,), anchor="la")
+        img = Image.alpha_composite(img, layer)
+
+    img.resize((SIZE, SIZE), Image.Resampling.LANCZOS).convert("RGB").save(out, "JPEG", quality=JPEG_QUALITY)
+    return out
