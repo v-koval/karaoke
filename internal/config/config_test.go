@@ -375,16 +375,20 @@ func TestLoadLyricsSearch(t *testing.T) {
 		t.Fatal("invalid LYRICS_SEARCH_ENABLED accepted")
 	}
 	t.Setenv("LYRICS_SEARCH_ENABLED", "false")
-	for _, ok := range []string{"https://lrclib.net", "https://lyrics.example/base", "http://127.0.0.1:9999", "http://localhost:8080", "http://[::1]:1"} {
+	for _, ok := range []string{"https://lrclib.net", "https://lyrics.example/base", "http://127.0.0.1:9999", "http://localhost:8080", "http://[::1]:1", "HTTPS://lrclib.net", "http://127.0.0.2", "http://LOCALHOST:8080"} {
 		t.Setenv("LYRICS_SEARCH_URL", ok)
 		if cfg, err := Load(); err != nil || cfg.LyricsSearchURL != ok {
 			t.Fatalf("%q rejected: %v", ok, err)
 		}
 	}
-	for _, bad := range []string{"http://lrclib.net", "ftp://lrclib.net", "lrclib.net", "https://user:pw@lrclib.net", "https://lrclib.net/?q=1", "https://lrclib.net/#x", "https://"} {
+	for _, bad := range []string{"http://lrclib.net", "ftp://lrclib.net", "lrclib.net", "https://user:pw@lrclib.net", "https://lrclib.net/?q=1", "https://lrclib.net/#x", "https://", "https://:443", "https://lrclib.net/?", "http://192.168.1.1", "https:lrclib.net"} {
 		t.Setenv("LYRICS_SEARCH_URL", bad)
-		if _, err := Load(); err == nil {
+		_, err := Load()
+		if err == nil {
 			t.Fatalf("%q accepted", bad)
+		}
+		if strings.Contains(err.Error(), "pw") {
+			t.Fatalf("error for %q leaks the password: %v", bad, err)
 		}
 	}
 }

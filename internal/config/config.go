@@ -340,7 +340,7 @@ func checkLyricsSearchURL(raw string) error {
 		return nil
 	case "http":
 		host := u.Hostname()
-		if host == "localhost" {
+		if strings.EqualFold(host, "localhost") {
 			return nil
 		}
 		if ip, err := netip.ParseAddr(host); err == nil && ip.IsLoopback() {
