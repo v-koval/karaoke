@@ -734,3 +734,16 @@
 .field-hint {
   font-size: 0.8em;
 }
+
+/* Reference lyrics panel */
+.reference-panel { margin: 0.75rem 0; }
+.reference-body { display: grid; gap: 0.5rem; margin-top: 0.5rem; }
+.reference-body textarea { width: 100%; box-sizing: border-box; font: inherit; }
+.reference-search { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem; }
+.reference-candidates { list-style: none; margin: 0; padding: 0; display: grid; gap: 0.25rem; }
+.reference-candidates button { text-align: left; width: 100%; }
+.reference-lines { display: grid; gap: 0.25rem; padding-left: 1.5rem; }
+.ref-replaced del, .ref-removed { text-decoration: line-through; opacity: 0.7; }
+.ref-replaced ins, .ref-inserted { text-decoration: underline; font-weight: 600; }
+.reference-unplaced { opacity: 0.6; font-style: italic; }
+.ref-tag { font-size: 0.85em; }
