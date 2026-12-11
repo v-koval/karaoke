@@ -33,5 +33,17 @@ describe('lyrics/replace', () => {
     const h0 = createLyricsHistory(doc('Привет'))
     const r = applyLyricsAction(h0, { type: 'lyrics/replace', lyrics: { ...doc('Пока'), duration_ms: 5000 } })
     expect(r.applied).toBe(false)
+    expect(r.history).toBe(h0)
+    expect(r.error).toBe('Текст не применён: длительность не совпадает с песней')
+  })
+
+  it('clears the redo stack', () => {
+    const edited = applyLyricsAction(createLyricsHistory(doc('Привет')), { type: 'lyrics/replace', lyrics: doc('Пока') })
+    const undone = applyLyricsAction(edited.history, { type: 'history/undo' })
+    expect(undone.history.future).toHaveLength(1)
+    const r = applyLyricsAction(undone.history, { type: 'lyrics/replace', lyrics: doc('Здравствуй') })
+    expect(r.applied).toBe(true)
+    expect(r.history.future).toEqual([])
+    expect(r.history.past).toHaveLength(1)
   })
 })

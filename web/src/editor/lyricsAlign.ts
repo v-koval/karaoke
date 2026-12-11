@@ -311,7 +311,8 @@ interface Recognized {
  * The recognized document in reading order. Words with no letters or digits
  * (a lone dash) and lines without words do not take part in the alignment;
  * they are shown as removed where they stood, a word-less line as its
- * whitespace-separated tokens, each counted in `stats.removed`.
+ * whitespace-separated tokens, each counted in `stats.removed`. Empty words
+ * are left out entirely.
  */
 function recognizedStream(lyrics: Lyrics): (Skipped | Recognized)[] {
   const stream: (Skipped | Recognized)[] = []
@@ -322,6 +323,8 @@ function recognizedStream(lyrics: Lyrics): (Skipped | Recognized)[] {
       continue
     }
     for (const word of line.words) {
+      // An empty word (just inserted in the editor, not typed yet) is not text at all.
+      if (word.text.trim() === '') continue
       stream.push(normalizeWord(word.text) === '' ? { skipped: true, old: [word.text] } : { skipped: false, line, word })
     }
   }

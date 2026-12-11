@@ -217,6 +217,19 @@ describe('alignReference', () => {
     ])
   })
 
+  it('ignores an empty recognized word (one just inserted in the editor)', () => {
+    const lyrics = base()
+    lyrics.lines[0].words.splice(1, 0, { text: '', start_ms: 1800, end_ms: 2000, confidence: 0.4 })
+    const r = align('Раз два три\nчетыре пять', lyrics)
+    expect(r.lyrics).toEqual(base())
+    expect(r.stats).toEqual({ kept: 5, replaced: 0, inserted: 0, removed: 0, unplaced: 0 })
+    expect(r.lines[0].words).toEqual([
+      { kind: 'kept', text: 'Раз' },
+      { kind: 'kept', text: 'два' },
+      { kind: 'kept', text: 'три' },
+    ])
+  })
+
   it('does not cut the anchors when the words would not fit anyway', () => {
     const lyrics: Lyrics = {
       schema_version: 1, duration_ms: 10000, language: 'ru',

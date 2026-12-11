@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from 'react'
+import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import { ApiError, isAbort } from '../api/client'
 import { lyricsSearchEnabled, searchLyrics, type LyricsCandidate } from '../api/lyricsSearch'
 import { alignReference, LOW_MATCH_RATIO, type AlignmentResult, type PreviewWord } from './lyricsAlign'
@@ -16,6 +16,12 @@ interface ReferencePanelProps {
 }
 
 type Ready = Extract<AlignmentResult, { ok: true }>
+
+/** A check result together with the lyrics it was computed against. */
+interface Checked {
+  result: AlignmentResult
+  against: Lyrics
+}
 
 function clock(ms: number): string {
   const s = Math.round(ms / 1000)
@@ -37,31 +43,61 @@ function searchErrorText(err: unknown): string {
   if (err instanceof ApiError) {
     if (err.status === 429) return 'Слишком часто, попробуйте через пару секунд'
     if (err.code === 'lyrics_search_disabled') return 'Поиск текстов выключен на сервере'
+    if (err.code === 'lyrics_search_unavailable' || err.status >= 500) {
+      return 'LRCLIB недоступен — попробуйте позже или вставьте текст вручную'
+    }
+    if (err.code === 'not_found' || err.status === 404) return 'Запись не найдена или нет доступа'
+    if (err.status === 401 || err.status === 403) return 'Нет доступа — войдите снова'
+    if (err.code === 'network_error' || err.status === 0) return 'Нет связи с сервером'
+    if (err.code === 'invalid_request' || err.status === 400) return 'Некорректный запрос'
   }
-  return 'LRCLIB недоступен — попробуйте позже или вставьте текст вручную'
+  return 'Поиск не удался — попробуйте позже или вставьте текст вручную'
 }
 
 export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePanelProps) {
+  const ids = useId()
+  const bodyId = `${ids}-body`
+  const textId = `${ids}-text`
   const [open, setOpen] = useState(false)
   const [enabled, setEnabled] = useState<boolean | null>(null)
   const [searching, setSearching] = useState(false)
   const [message, setMessage] = useState('')
+  const [applyError, setApplyError] = useState('')
   const [candidates, setCandidates] = useState<LyricsCandidate[]>([])
   const [text, setText] = useState('')
-  const [result, setResult] = useState<AlignmentResult | null>(null)
+  const [checked, setChecked] = useState<Checked | null>(null)
   const searchCtrl = useRef<AbortController | null>(null)
+  const statusFailed = useRef(false)
+  const textRef = useRef<HTMLTextAreaElement>(null)
+  const result = checked?.result ?? null
 
   useEffect(() => {
     if (!open || enabled !== null) return
     const ctrl = new AbortController()
     lyricsSearchEnabled(ctrl.signal).then(setEnabled, (err) => {
-      if (!isAbort(err)) setEnabled(false)
+      if (isAbort(err)) return
+      statusFailed.current = true
+      setEnabled(false)
     })
     return () => ctrl.abort()
   }, [open, enabled])
   useEffect(() => () => searchCtrl.current?.abort(), [])
   // A preview belongs to the lyrics it was checked against.
-  useEffect(() => setResult(null), [lyrics])
+  useEffect(() => setChecked(null), [lyrics])
+
+  const toggle = () => {
+    if (open && statusFailed.current) {
+      // The status request failed: ask the server again on the next open.
+      statusFailed.current = false
+      setEnabled(null)
+    }
+    setOpen(!open)
+  }
+
+  const clearCheck = () => {
+    setChecked(null)
+    setApplyError('')
+  }
 
   const search = async () => {
     searchCtrl.current?.abort()
@@ -83,24 +119,35 @@ export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePane
     }
   }
 
+  const backToText = () => {
+    clearCheck()
+    textRef.current?.focus()
+  }
+
   const apply = () => {
-    if (!result?.ok) return
-    const out = dispatch({ type: 'lyrics/replace', lyrics: result.lyrics })
+    if (!checked?.result.ok) return
+    if (checked.against !== lyrics) {
+      setChecked(null)
+      setApplyError('Текст изменился после сверки — сверьте ещё раз')
+      return
+    }
+    const out = dispatch({ type: 'lyrics/replace', lyrics: checked.result.lyrics })
     if (out.applied) {
-      setResult(null)
+      clearCheck()
       setMessage(REFERENCE_APPLIED)
+      textRef.current?.focus()
     } else {
-      setMessage(out.error ?? 'Текст уже совпадает с эталоном')
+      setApplyError(out.error ?? 'Текст уже совпадает с эталоном')
     }
   }
 
   return (
     <div className="reference-panel">
-      <button type="button" aria-expanded={open} aria-controls="reference-body" onClick={() => setOpen((o) => !o)}>
+      <button type="button" aria-expanded={open} aria-controls={open ? bodyId : undefined} onClick={toggle}>
         Эталонный текст
       </button>
       {open && (
-        <div id="reference-body" className="reference-body">
+        <div id={bodyId} className="reference-body">
           {enabled && (
             <div className="reference-search">
               <button type="button" onClick={() => void search()} disabled={searching}>
@@ -120,7 +167,7 @@ export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePane
                     type="button"
                     onClick={() => {
                       setText(c.plain_lyrics)
-                      setResult(null)
+                      clearCheck()
                     }}
                   >
                     {candidateLabel(c, lyrics.duration_ms)}
@@ -129,27 +176,40 @@ export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePane
               ))}
             </ul>
           )}
-          <label htmlFor="reference-text">Эталонный текст песни</label>
+          <label htmlFor={textId}>Эталонный текст песни</label>
           <textarea
-            id="reference-text"
+            id={textId}
+            ref={textRef}
             rows={10}
             value={text}
             onChange={(e) => {
               setText(e.target.value)
-              setResult(null)
+              clearCheck()
             }}
           />
           <div className="actions">
-            <button type="button" onClick={() => setResult(alignReference(lyrics, text))} disabled={text.trim() === ''}>
+            <button
+              type="button"
+              onClick={() => {
+                setApplyError('')
+                setChecked({ result: alignReference(lyrics, text), against: lyrics })
+              }}
+              disabled={text.trim() === ''}
+            >
               Сверить
             </button>
           </div>
+          {applyError && (
+            <p className="field-error" role="alert">
+              {applyError}
+            </p>
+          )}
           {result && !result.ok && (
             <p className="field-error" role="alert">
               {result.error}
             </p>
           )}
-          {result?.ok && <ReferencePreview result={result} onApply={apply} onBack={() => setResult(null)} />}
+          {result?.ok && <ReferencePreview result={result} onApply={apply} onBack={backToText} />}
         </div>
       )}
     </div>
@@ -160,7 +220,7 @@ function ReferencePreview({ result, onApply, onBack }: { result: Ready; onApply(
   const s = result.stats
   return (
     <div className="reference-preview">
-      <p>{`Оставлено ${s.kept} · заменено ${s.replaced} · добавлено ${s.inserted} · удалено ${s.removed} · не размещено ${s.unplaced}`}</p>
+      <p aria-live="polite">{`Оставлено ${s.kept} · заменено ${s.replaced} · добавлено ${s.inserted} · удалено ${s.removed} · не размещено ${s.unplaced}`}</p>
       <p className="hint">Добавленные слова получат примерное время и будут подсвечены для проверки.</p>
       {result.matchRatio < LOW_MATCH_RATIO && (
         <p className="notice" role="alert">
