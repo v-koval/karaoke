@@ -22,6 +22,8 @@ export type TimingTarget = { lineId: string; edge: 'start' | 'end'; index?: numb
 
 export type LyricsAction =
   | { type: 'lyrics/language'; language: Lyrics['language'] }
+  /** Replaces the whole document (reference lyrics applied); one undo step. */
+  | { type: 'lyrics/replace'; lyrics: Lyrics }
   | { type: 'line/text'; lineId: string; text: string }
   | { type: 'line/timing'; lineId: string; startMs?: number; endMs?: number }
   /** Splits a line at atMs; the second line gets newId (a new lowercase UUID, see splitLineAction). */
@@ -61,6 +63,8 @@ export const WORD_DELETED = 'Слово удалено — можно отмен
 export const LINE_DELETED = 'Строка удалена — можно отменить'
 /** Notice for a line removed because its last word was removed. */
 export const LINE_DELETED_EMPTY = 'Строка удалена — в ней не осталось слов'
+/** Notice for reference lyrics applied with lyrics/replace. */
+export const REFERENCE_APPLIED = 'Текст сверен с эталоном — можно отменить'
 
 export function isLowConfidence(confidence: number): boolean {
   return !(confidence >= LOW_CONFIDENCE)
@@ -200,6 +204,12 @@ function merge(lyrics: Lyrics, li: number): Outcome {
 function apply(lyrics: Lyrics, action: LyricsAction): Outcome {
   if (action.type === 'lyrics/language') {
     return (LANGUAGES as readonly string[]).includes(action.language) ? { lyrics: { ...lyrics, language: action.language } } : { error: 'Язык должен быть ru или en' }
+  }
+  if (action.type === 'lyrics/replace') {
+    if (action.lyrics.duration_ms !== lyrics.duration_ms) return { error: 'Текст не применён: длительность не совпадает с песней' }
+    const errors = validateLyrics(action.lyrics)
+    if (errors.length > 0) return { error: `Текст не применён: ${errors[0].message}` }
+    return { lyrics: action.lyrics, warnings: [REFERENCE_APPLIED] }
   }
   if (!('lineId' in action)) return { error: 'Неизвестное действие' }
   const li = lyrics.lines.findIndex((l) => l.id === action.lineId)
