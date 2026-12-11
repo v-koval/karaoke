@@ -109,7 +109,7 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 			writeProblem(w, http.StatusNotFound, "not_found", "Production not found")
 			return
 		}
-		log.Printf("lyricsref: load production %s: %v", r.PathValue("id"), err)
+		log.Printf("lyricsref: load production %q: %v", r.PathValue("id"), err)
 		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error")
 		return
 	}
