@@ -9,6 +9,7 @@ import (
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/library"
+	"karaoke/internal/lyricsref"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
@@ -45,6 +46,9 @@ type Dependencies struct {
 	CatalogPlayer catalog.PlayerAPI
 	// Library mounts only the current actor's favorites and history routes.
 	Library library.API
+	// LyricsSearch mounts the editor's reference lyrics routes
+	// (/v1/lyrics-search/status and /v1/productions/{id}/lyrics-search).
+	LyricsSearch *lyricsref.Handler
 	// WebDist, when set, serves the built SPA from that directory for every
 	// non-API GET/HEAD request (see SPAHandler). API paths (/v1, /internal,
 	// /healthz) are never answered with the SPA.
@@ -83,6 +87,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.Library != nil {
 		library.NewHandler(deps.Library).Register(mux)
+	}
+	if deps.LyricsSearch != nil {
+		deps.LyricsSearch.Register(mux)
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.

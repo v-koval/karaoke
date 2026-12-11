@@ -25,6 +25,7 @@ import (
 	"karaoke/internal/identity"
 	"karaoke/internal/jobs"
 	"karaoke/internal/library"
+	"karaoke/internal/lyricsref"
 	"karaoke/internal/packages"
 	"karaoke/internal/productions"
 	"karaoke/internal/revisions"
@@ -132,6 +133,18 @@ func run() error {
 	participantMediaTTL := time.Duration(cfg.MaxDurationMS)*time.Millisecond + 5*time.Minute
 	catalogSvc := catalog.NewService(catalogRepo, catalog.Options{PlayerSigner: packageSvc, PlayerMediaTTL: participantMediaTTL})
 	librarySvc := library.NewService(library.NewRepository(pool, catalogRepo), library.Options{})
+	var lyricsSearcher lyricsref.Searcher
+	if cfg.LyricsSearchEnabled {
+		s, err := lyricsref.NewLRCLIB(cfg.LyricsSearchURL)
+		if err != nil {
+			return fmt.Errorf("lyrics search: %w", err)
+		}
+		lyricsSearcher = s
+		log.Printf("api: reference lyrics search enabled (%s)", cfg.LyricsSearchURL)
+	}
+	lyricsSearch := lyricsref.NewHandler(lyricsref.Options{
+		Enabled: cfg.LyricsSearchEnabled, Searcher: lyricsSearcher, Productions: productionSvc,
+	})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
 		Productions:   productionSvc,
@@ -142,6 +155,7 @@ func run() error {
 		Catalog:       catalogSvc,
 		CatalogPlayer: catalogSvc,
 		Library:       librarySvc,
+		LyricsSearch:  lyricsSearch,
 		WebDist:       webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 

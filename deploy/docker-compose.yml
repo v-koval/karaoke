@@ -100,6 +100,11 @@ services:
       ASR_WHISPER_MODEL: ${KARAOKE_ASR_WHISPER_MODEL:-small}
       DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
       SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
+      # Reference lyrics search in the editor. Off by default: when true, the
+      # editor's LRCLIB button makes the API send the production title and
+      # artist (nothing else) to LYRICS_SEARCH_URL.
+      LYRICS_SEARCH_ENABLED: ${KARAOKE_LYRICS_SEARCH_ENABLED:-false}
+      LYRICS_SEARCH_URL: ${KARAOKE_LYRICS_SEARCH_URL:-https://lrclib.net}
       # true when TLS ends at a reverse proxy: session and CSRF cookies are then
       # always Secure (the API never trusts X-Forwarded-Proto).
       SECURE_COOKIES: ${KARAOKE_SECURE_COOKIES:-false}

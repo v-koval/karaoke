@@ -191,6 +191,7 @@ rerun Demucs. Cancellation, expiry and failed verification publish no package.
 | Stage time limits (worker) | FFmpeg 900 s, Demucs 3600 s, Whisper 3600 s, Basic Pitch 1800 s per stem, MR-MT3 7200 s, FluidSynth 1800 s | `KARAOKE_*_TIMEOUT_S` worker variables; MR-MT3 uses `KARAOKE_MR_MT3_TIMEOUT_S` |
 | Whisper CPU threads | 4 in Compose | `KARAOKE_WHISPER_CPU_THREADS` |
 | Pipeline models | Whisper `small`, Demucs `htdemucs`; score transcriber `basic_pitch` (default), `mr_mt3` (experimental) | `KARAOKE_ASR_WHISPER_MODEL`, `KARAOKE_DEMUCS_MODEL`, `KARAOKE_SCORE_TRANSCRIBER` (API: copied into each new pipeline's job parameters; the job outputs record the model used) |
+| Reference lyrics search | Off; LRCLIB at `https://lrclib.net` | `KARAOKE_LYRICS_SEARCH_ENABLED`, `KARAOKE_LYRICS_SEARCH_URL` (API). When on, the editor's «Найти в LRCLIB» button makes the API send the production title and artist, and nothing else, to that URL (8 s timeout, 2 MB response cap, one search per user per 2 s). Without the button nothing is sent; pasting lyrics by hand always works |
 
 A timed-out stage is killed and fails with a structured error; nothing loops
 silently. A lost lease stops the worker's subprocesses at the next check.
