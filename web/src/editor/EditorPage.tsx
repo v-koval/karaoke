@@ -10,6 +10,7 @@ import { MetadataForm } from './MetadataForm'
 import { NoteInspector } from './NoteInspector'
 import { PianoRoll } from './PianoRoll'
 import { PreviewPanel } from './PreviewPanel'
+import { ReferencePanel } from './ReferencePanel'
 import { RevisionProvider, useRevision, type SaveStatus } from './RevisionProvider'
 import { beatLengthAt, copyNotesAction, newId, type NoteRef } from './scoreReducer'
 import { TempoEditor } from './TempoEditor'
@@ -328,6 +329,7 @@ function EditorBody({ productionId }: { productionId: string }) {
       {lyrics && (
         <section className="editor-section lyrics-section" aria-labelledby="lyrics-heading">
           <h2 id="lyrics-heading">Текст и тайминг</h2>
+          <ReferencePanel productionId={productionId} lyrics={lyrics} dispatch={rev.dispatchLyrics} />
           <LyricsTimeline lyrics={lyrics} selectedLineId={lyricLine} onSelectLine={setLyricLine} dispatch={rev.dispatchLyrics} />
           <LyricsEditor
             lyrics={lyrics}

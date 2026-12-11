@@ -22,6 +22,7 @@ const routes = (extra: Record<string, RouteReply | RouteReply[]> = {}) => ({
   [POST1]: () => json(201, makeRevision({ id: REV2, number: 2, version: 2, parent_id: REV1 })),
   'GET /v1/soundfonts': { status: 200, body: { items: [] } },
   [`GET /v1/productions/${PRODUCTION}/covers`]: { status: 200, body: { items: [] } },
+  'GET /v1/lyrics-search/status': { status: 200, body: { enabled: false } },
   ...extra,
 })
 
@@ -121,6 +122,21 @@ describe('EditorPage lyrics, settings and preview', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Отменить правку текста' }))
     expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveAttribute('aria-expanded', 'false')
     expect(screen.queryByRole('group', { name: 'Слова строки 1' })).toBeNull()
+  })
+
+  it('applies reference lyrics as one edit that autosaves', async () => {
+    const fetchMock = await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Эталонный текст' }))
+    await settle()
+    fireEvent.change(screen.getByLabelText('Эталонный текст песни'), { target: { value: 'Привет мир' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Сверить' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Применить' }))
+    await settle(600)
+    const posts = callsTo(fetchMock, 'POST', POST_PATH)
+    expect(posts).toHaveLength(1)
+    const line = body(posts[0]).lyrics.lines[0]
+    expect(line.text).toBe('Привет мир')
+    expect(line.words[1]).toEqual({ text: 'мир', start_ms: 500, end_ms: 1100, confidence: 0.4 })
   })
 })
 
