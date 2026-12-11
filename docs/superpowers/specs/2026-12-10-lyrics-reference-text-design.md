@@ -41,7 +41,7 @@
 
 ### Пакет `internal/lyricsref`
 
-- Интерфейс `Searcher { Search(ctx, title, artist string) ([]Candidate, error) }` и реализация для LRCLIB:
+- Интерфейс `Searcher { Search(ctx, title, artist string, durationMS int64) ([]Candidate, error) }` (`durationMS` нужен только для сортировки и никогда не отправляется в LRCLIB) и реализация для LRCLIB:
   - запрос `GET {base}/api/search?track_name=<title>&artist_name=<artist>`; параметр `artist_name` не передаётся, если исполнитель пустой.
 - Собственный `http.Client`:
   - без cookie jar;

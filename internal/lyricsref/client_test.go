@@ -1,13 +1,13 @@
 package lyricsref
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -141,12 +141,10 @@ func TestSearchTruncatesLongFields(t *testing.T) {
 
 func TestSearchUnavailable(t *testing.T) {
 	cases := map[string]http.HandlerFunc{
-		"500":      func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
-		"429":      func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) },
-		"bad json": reply(`{"not":"a list"`),
-		"too large": func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = w.Write(bytes.Repeat([]byte(" "), MaxResponseBytes+1))
-		},
+		"500":       func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusInternalServerError) },
+		"429":       func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusTooManyRequests) },
+		"bad json":  reply(`{"not":"a list"`),
+		"too large": reply("[" + strings.Repeat(" ", MaxResponseBytes) + "]"),
 	}
 	for name, h := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -221,5 +219,86 @@ func TestNewLRCLIBRejectsBadURLs(t *testing.T) {
 		if _, err := NewLRCLIB(bad); err == nil {
 			t.Fatalf("%q accepted", bad)
 		}
+	}
+}
+
+func TestSearchAcceptsBodyOfExactlyMaxSize(t *testing.T) {
+	body := "[" + strings.Repeat(" ", MaxResponseBytes-2) + "]"
+	if len(body) != MaxResponseBytes {
+		t.Fatalf("len %d", len(body))
+	}
+	l, _ := fakeLRCLIB(t, reply(body))
+	if _, err := l.Search(context.Background(), "Song", "B", 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestSearchFollowsAtMostThreeRedirects(t *testing.T) {
+	var n atomic.Int32
+	l, _ := fakeLRCLIB(t, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		http.Redirect(w, r, "/loop", http.StatusFound)
+	})
+	if _, err := l.Search(context.Background(), "Song", "B", 0); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err %v", err)
+	}
+	if n.Load() != 4 {
+		t.Fatalf("requests %d, want 4", n.Load())
+	}
+}
+
+func TestSearchRefusesRedirectWithCredentials(t *testing.T) {
+	var n atomic.Int32
+	var l *LRCLIB
+	l, srv := fakeLRCLIB(t, func(w http.ResponseWriter, r *http.Request) {
+		n.Add(1)
+		http.Redirect(w, r, "http://u:p@"+r.Host+"/x", http.StatusFound)
+	})
+	_ = srv
+	if _, err := l.Search(context.Background(), "Song", "B", 0); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("err %v", err)
+	}
+	if n.Load() != 1 {
+		t.Fatalf("requests %d", n.Load())
+	}
+}
+
+func TestSearchDoesNotSendCookiesOnRedirect(t *testing.T) {
+	var second *http.Request
+	l, _ := fakeLRCLIB(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/search" {
+			http.SetCookie(w, &http.Cookie{Name: "s", Value: "1", Path: "/"})
+			http.Redirect(w, r, "/v2/search?"+r.URL.RawQuery, http.StatusFound)
+			return
+		}
+		second = r.Clone(context.Background())
+		reply(`[]`)(w, r)
+	})
+	if _, err := l.Search(context.Background(), "Song", "Band", 0); err != nil {
+		t.Fatal(err)
+	}
+	if second == nil {
+		t.Fatal("redirect not followed")
+	}
+	if c := second.Header.Get("Cookie"); c != "" {
+		t.Fatalf("cookie %q", c)
+	}
+	q := second.URL.Query()
+	if q.Get("track_name") != "Song" || q.Get("artist_name") != "Band" {
+		t.Fatalf("query %v", q)
+	}
+}
+
+func TestCleaningDropsFormatAndSeparatorChars(t *testing.T) {
+	in := "a\u202Eb\u200Bc\u2028d\u2029e"
+	if got := cleanField(in); got != "abc d e" {
+		t.Fatalf("field %q", got)
+	}
+	if got := cleanLyrics(in); got != "abc\nd\ne" {
+		t.Fatalf("lyrics %q", got)
+	}
+	cut := strings.Repeat("a", MaxFieldRunes-1) + " bbb"
+	if got := cleanField(cut); got != strings.Repeat("a", MaxFieldRunes-1) {
+		t.Fatalf("cut %d", len(got))
 	}
 }

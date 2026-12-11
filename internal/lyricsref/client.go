@@ -62,13 +62,19 @@ func NewLRCLIB(baseURL string) (*LRCLIB, error) {
 		return nil, errors.New("lyrics search URL must be an absolute http(s) URL without credentials, query or fragment")
 	}
 	scheme, host := u.Scheme, u.Host
+	// The clone keeps ProxyFromEnvironment: with an explicit HTTPS proxy the
+	// proxy only sees the CONNECT host, not the path or query.
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	return &LRCLIB{base: u, http: &http.Client{
 		Timeout:   RequestTimeout,
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
-			if len(via) >= maxRedirects {
+			// via includes the original request: allow maxRedirects redirects.
+			if len(via) > maxRedirects {
 				return errors.New("too many redirects")
+			}
+			if req.URL.User != nil {
+				return errors.New("redirect with credentials")
 			}
 			if req.URL.Scheme != scheme || req.URL.Host != host {
 				return errors.New("redirect to another host")
@@ -174,7 +180,10 @@ func cleanLyrics(s string) string {
 		if r == '\n' || r == '\t' {
 			return r
 		}
-		if unicode.IsControl(r) {
+		if r == ' ' || r == ' ' {
+			return '\n'
+		}
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			return -1
 		}
 		return r
@@ -185,13 +194,16 @@ func cleanLyrics(s string) string {
 // result is trimmed and cut to MaxFieldRunes.
 func cleanField(s string) string {
 	s = strings.TrimSpace(strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
+		if r == ' ' || r == ' ' || unicode.IsControl(r) {
 			return ' '
+		}
+		if unicode.Is(unicode.Cf, r) {
+			return -1
 		}
 		return r
 	}, s))
 	if utf8.RuneCountInString(s) > MaxFieldRunes {
-		s = string([]rune(s)[:MaxFieldRunes])
+		s = strings.TrimSpace(string([]rune(s)[:MaxFieldRunes]))
 	}
 	return s
 }
