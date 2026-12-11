@@ -4,10 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -54,17 +55,20 @@ type rig struct {
 	mux   *http.ServeMux
 	s     *fakeSearcher
 	clock time.Time
+	user  string
+	prods *fakeProductions
 }
 
 func newRig(t *testing.T, enabled bool) *rig {
 	t.Helper()
-	r := &rig{s: &fakeSearcher{}, clock: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	r := &rig{s: &fakeSearcher{}, user: "u1", clock: time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)}
+	r.prods = &fakeProductions{p: productions.Production{ID: prodID, Title: "Желтый лист", Artist: "Группа"}}
 	r.h = NewHandler(Options{
 		Enabled: enabled, Searcher: r.s,
-		Productions: &fakeProductions{p: productions.Production{ID: prodID, Title: "Желтый лист", Artist: "Группа"}},
+		Productions: r.prods,
 		Now:         func() time.Time { return r.clock },
 	})
-	r.h.actor = func(*http.Request) (auth.User, bool) { return auth.User{ID: "u1", Role: auth.RoleEditor}, true }
+	r.h.actor = func(*http.Request) (auth.User, bool) { return auth.User{ID: r.user, Role: auth.RoleEditor}, true }
 	r.mux = http.NewServeMux()
 	r.mux.HandleFunc("GET /v1/lyrics-search/status", r.h.status)
 	r.mux.HandleFunc("GET /v1/productions/{id}/lyrics-search", r.h.search)
@@ -93,6 +97,9 @@ func TestStatus(t *testing.T) {
 		rec := newRig(t, enabled).get("/v1/lyrics-search/status")
 		if rec.Code != 200 || decode(t, rec)["enabled"] != enabled {
 			t.Fatalf("enabled=%v: %d %s", enabled, rec.Code, rec.Body)
+		}
+		if rec.Header().Get("Cache-Control") != "no-store" {
+			t.Fatalf("status Cache-Control %q", rec.Header().Get("Cache-Control"))
 		}
 	}
 }
@@ -146,13 +153,18 @@ func TestSearchUnavailableIs502(t *testing.T) {
 	if rec.Code != 502 || decode(t, rec)["code"] != "lyrics_search_unavailable" {
 		t.Fatalf("%d %s", rec.Code, rec.Body)
 	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("error Cache-Control %q", rec.Header().Get("Cache-Control"))
+	}
 }
 
 func TestSearchRejectsBadDuration(t *testing.T) {
 	r := newRig(t, true)
-	for _, q := range []string{"?duration_ms=-1", "?duration_ms=abc", "?duration_ms=604800001"} {
+	for _, q := range []string{"?duration_ms=-1", "?duration_ms=abc", "?duration_ms=604800001", "?duration_ms=%2B5", "?duration_ms=%205"} {
 		if rec := r.get(searchPath(q)); rec.Code != 400 {
 			t.Fatalf("%s: %d", q, rec.Code)
+		} else if decode(t, rec)["code"] != "invalid_request" {
+			t.Fatalf("%s: %s", q, rec.Body)
 		}
 	}
 	if len(r.s.calls) != 0 {
@@ -178,14 +190,93 @@ func TestSearchRateLimitPerUser(t *testing.T) {
 	}
 }
 
+func TestSearchRateLimitIsPerUser(t *testing.T) {
+	r := newRig(t, true)
+	if rec := r.get(searchPath("")); rec.Code != 200 {
+		t.Fatalf("u1 first %d", rec.Code)
+	}
+	if rec := r.get(searchPath("")); rec.Code != 429 {
+		t.Fatalf("u1 second %d", rec.Code)
+	}
+	r.user = "u2"
+	if rec := r.get(searchPath("")); rec.Code != 200 {
+		t.Fatalf("u2 in the same window %d", rec.Code)
+	}
+}
+
+func TestSearchRejectedRequestsDoNotConsumeTheSlot(t *testing.T) {
+	r := newRig(t, true)
+	if rec := r.get(searchPath("?duration_ms=abc")); rec.Code != 400 {
+		t.Fatalf("%d", rec.Code)
+	}
+	if rec := r.get("/v1/productions/1b8f8c3e-6a7d-4f1e-9a2b-3c4d5e6f7a8b/lyrics-search"); rec.Code != 404 {
+		t.Fatalf("%d", rec.Code)
+	}
+	if len(r.s.calls) != 0 {
+		t.Fatal("searched on a rejected request")
+	}
+	if rec := r.get(searchPath("")); rec.Code != 200 {
+		t.Fatalf("valid request after rejects %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestSearchForbiddenIsNotFound(t *testing.T) {
+	r := newRig(t, true)
+	r.prods.err = productions.ErrForbidden
+	rec := r.get(searchPath(""))
+	if rec.Code != 404 || decode(t, rec)["code"] != "not_found" || len(r.s.calls) != 0 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestSearchLoadFailureIs500(t *testing.T) {
+	r := newRig(t, true)
+	r.prods.err = errors.New("db down")
+	rec := r.get(searchPath(""))
+	if rec.Code != 500 || decode(t, rec)["code"] != "internal_error" || len(r.s.calls) != 0 {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestSearchBlankTitleSkipsTheSearcherAndTheSlot(t *testing.T) {
+	r := newRig(t, true)
+	r.prods.p.Title = "  	 "
+	rec := r.get(searchPath(""))
+	if rec.Code != 200 || strings.TrimSpace(rec.Body.String()) != `{"candidates":[]}` || len(r.s.calls) != 0 {
+		t.Fatalf("%d %s calls=%d", rec.Code, rec.Body, len(r.s.calls))
+	}
+	r.prods.p.Title = "Желтый лист"
+	if rec := r.get(searchPath("")); rec.Code != 200 || len(r.s.calls) != 1 {
+		t.Fatalf("after blank %d calls=%d", rec.Code, len(r.s.calls))
+	}
+}
+
 func TestSearchLogsNoTitleOrArtist(t *testing.T) {
 	var buf bytes.Buffer
+	prev := log.Writer()
 	log.SetOutput(&buf)
-	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	t.Cleanup(func() { log.SetOutput(prev) })
 	r := newRig(t, true)
 	r.get(searchPath(""))
 	if !strings.Contains(buf.String(), prodID) || strings.Contains(buf.String(), "Желтый") || strings.Contains(buf.String(), "Группа") {
 		t.Fatalf("log %q", buf.String())
+	}
+}
+
+func TestSearchFailureLogsNoTitleOrArtist(t *testing.T) {
+	var buf bytes.Buffer
+	prev := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(prev) })
+	r := newRig(t, true)
+	r.s.err = fmt.Errorf("%w: Желтый лист Группа", ErrUnavailable)
+	rec := r.get(searchPath(""))
+	if rec.Code != 502 || strings.Contains(rec.Body.String(), "Желтый") || strings.Contains(rec.Body.String(), "Группа") {
+		t.Fatalf("%d %s", rec.Code, rec.Body)
+	}
+	l := buf.String()
+	if !strings.Contains(l, "outcome=unavailable") || !strings.Contains(l, prodID) || strings.Contains(l, "Желтый") || strings.Contains(l, "Группа") {
+		t.Fatalf("log %q", l)
 	}
 }
 

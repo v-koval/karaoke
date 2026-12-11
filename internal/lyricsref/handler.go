@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -66,6 +67,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }
@@ -93,8 +95,9 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 	}
 	var duration int64
 	if v := r.URL.Query().Get("duration_ms"); v != "" {
+		// ParseInt would accept a leading sign; only plain digits are valid.
 		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n < 0 || n > maxQueryDurationMS {
+		if v[0] < '0' || v[0] > '9' || err != nil || n < 0 || n > maxQueryDurationMS {
 			writeProblem(w, http.StatusBadRequest, "invalid_request", "duration_ms must be an integer between 0 and 604800000")
 			return
 		}
@@ -108,6 +111,11 @@ func (h *Handler) search(w http.ResponseWriter, r *http.Request) {
 		}
 		log.Printf("lyricsref: load production %s: %v", r.PathValue("id"), err)
 		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error")
+		return
+	}
+	if strings.TrimSpace(p.Title) == "" {
+		// Nothing to search for: no outbound call and no rate-limit slot used.
+		writeJSON(w, http.StatusOK, map[string]any{"candidates": []Candidate{}})
 		return
 	}
 	if !h.limiter.allow(user.ID) {
@@ -148,6 +156,7 @@ func (l *limiter) allow(key string) bool {
 		return false
 	}
 	l.last[key] = t
+	// Keys are staff user ids, a small set: 10000 is only a safety bound.
 	if len(l.last) > 10000 {
 		for k, v := range l.last {
 			if t.Sub(v) >= l.interval {
