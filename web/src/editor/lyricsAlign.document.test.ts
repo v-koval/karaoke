@@ -5,7 +5,13 @@ import type { Lyrics } from './types'
 
 const A = '219f3c3b-99b0-4970-a1ed-315f1630bb6b'
 const B = '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
-const NEW = '5e0c4b7a-1d2f-4e3a-9b8c-7d6e5f4a3b2c'
+/** The n-th id a test's makeId returns. */
+const NEW = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+/** A fresh makeId that returns unique ids, like newId. */
+function ids() {
+  let n = 0
+  return () => NEW(++n)
+}
 
 function base(): Lyrics {
   return {
@@ -36,7 +42,7 @@ function ok(r: AlignmentResult) {
   return r
 }
 
-const align = (ref: string, lyrics = base()) => ok(alignReference(lyrics, ref, () => NEW))
+const align = (ref: string, lyrics = base()) => ok(alignReference(lyrics, ref, ids()))
 const words = (r: ReturnType<typeof ok>, li: number) => r.lyrics.lines[li].words.map((w) => [w.text, w.start_ms, w.end_ms, w.confidence])
 
 describe('alignReference', () => {
@@ -104,7 +110,7 @@ describe('alignReference', () => {
 
   it('places a missing line into the pause before the next line', () => {
     const r = align('Раз два три\nновая строка тут\nчетыре пять')
-    expect(r.lyrics.lines.map((l) => l.id)).toEqual([A, NEW, B])
+    expect(r.lyrics.lines.map((l) => l.id)).toEqual([A, NEW(1), B])
     expect(words(r, 1)).toEqual([
       ['новая', 3902, 4268, 0.4],
       ['строка', 4268, 4634, 0.4],
@@ -119,7 +125,8 @@ describe('alignReference', () => {
     const r = align('Раз два три\nновая строка тут\nчетыре пять', lyrics)
     expect(r.lyrics.lines.map((l) => l.id)).toEqual([A, B])
     expect(r.unplaced).toEqual(['новая строка тут'])
-    expect(r.stats.unplaced).toBe(1)
+    expect(r.stats.unplaced).toBe(3)
+    expect(r.stats.inserted).toBe(0)
     expect(r.lines[1].placed).toBe(false)
   })
 
@@ -149,6 +156,112 @@ describe('alignReference', () => {
       ['раз', 0, 5000, 0.4],
       ['два', 5000, 10000, 0.4],
     ])
+  })
+
+  it('gives a new id when the best source line is already taken', () => {
+    const C = '3b2a1c0d-9e8f-4a7b-8c6d-5e4f3a2b1c0d'
+    const D = '4c3b2a1d-0f9e-4b8a-9d7c-6f5e4d3c2b1a'
+    const w = (text: string, start: number, confidence: number) => ({ text, start_ms: start, end_ms: start + 500, confidence })
+    const lyrics: Lyrics = {
+      schema_version: 1, duration_ms: 10000, language: 'ru',
+      lines: [
+        { id: C, text: 'a b c d', start_ms: 1000, end_ms: 3000, confidence: 0.9, words: [w('a', 1000, 0.9), w('b', 1500, 0.9), w('c', 2000, 0.9), w('d', 2500, 0.9)] },
+        { id: D, text: 'e f', start_ms: 4000, end_ms: 5000, confidence: 0.7, words: [w('e', 4000, 0.9), w('f', 4500, 0.9)] },
+      ],
+    }
+    const r = align('a b\nc d e\nf', lyrics)
+    expect(r.lyrics.lines.map((l) => [l.id, l.text, l.confidence])).toEqual([
+      [C, 'a b', 0.9],
+      [NEW(1), 'c d e', 1],
+      [D, 'f', 0.7],
+    ])
+  })
+
+  it('leaves recognized punctuation-only words out of the alignment', () => {
+    const lyrics = base()
+    lyrics.lines[0] = {
+      id: A, text: 'раз — два', start_ms: 1000, end_ms: 2600, confidence: 0.9,
+      words: [
+        { text: 'раз', start_ms: 1000, end_ms: 1800, confidence: 0.9 },
+        { text: '—', start_ms: 1800, end_ms: 2000, confidence: 0.9 },
+        { text: 'два', start_ms: 2000, end_ms: 2600, confidence: 0.9 },
+      ],
+    }
+    const r = align('раз и два\nчетыре пять', lyrics)
+    expect(words(r, 0)).toEqual([
+      ['раз', 1000, 1800, 0.9],
+      ['и', 1800, 2000, 0.4],
+      ['два', 2000, 2600, 0.9],
+    ])
+    expect(r.stats).toEqual({ kept: 4, replaced: 0, inserted: 1, removed: 1, unplaced: 0 })
+    expect(r.lines[0].words).toEqual([
+      { kind: 'kept', text: 'раз' },
+      { kind: 'removed', old: '—' },
+      { kind: 'inserted', text: 'и' },
+      { kind: 'kept', text: 'два' },
+    ])
+  })
+
+  it('shows a recognized line without words as removed', () => {
+    const lyrics = base()
+    lyrics.lines.splice(1, 0, { id: '6a5b4c3d-2e1f-4a0b-9c8d-7e6f5a4b3c2d', text: 'ля  ля', start_ms: 4000, end_ms: 4500, confidence: 0.5, words: [] })
+    const r = align('Раз два три\nчетыре пять', lyrics)
+    expect(r.lyrics).toEqual(base())
+    expect(r.stats).toEqual({ kept: 5, replaced: 0, inserted: 0, removed: 2, unplaced: 0 })
+    expect(r.lines[0].words).toEqual([
+      { kind: 'kept', text: 'Раз' },
+      { kind: 'kept', text: 'два' },
+      { kind: 'kept', text: 'три' },
+      { kind: 'removed', old: 'ля' },
+      { kind: 'removed', old: 'ля' },
+    ])
+  })
+
+  it('does not cut the anchors when the words would not fit anyway', () => {
+    const lyrics: Lyrics = {
+      schema_version: 1, duration_ms: 10000, language: 'ru',
+      lines: [{
+        id: A, text: 'а б', start_ms: 100, end_ms: 108, confidence: 0.9,
+        words: [
+          { text: 'а', start_ms: 100, end_ms: 104, confidence: 0.9 },
+          { text: 'б', start_ms: 104, end_ms: 108, confidence: 0.8 },
+        ],
+      }],
+    }
+    const r = align('а x y z w v б', lyrics)
+    expect(words(r, 0)).toEqual([
+      ['а', 100, 104, 0.9],
+      ['б', 104, 108, 0.8],
+    ])
+    expect(r.stats).toEqual({ kept: 2, replaced: 0, inserted: 0, removed: 0, unplaced: 5 })
+    expect(r.unplaced).toEqual(['«x y z w v» в строке «а x y z w v б»'])
+    expect(r.lines[0].placed).toBe(false)
+  })
+
+  it('aligns 3000 against 3000 words quickly', () => {
+    const vocab = Array.from({ length: 300 }, (_, k) => `слово${k}`)
+    const n = 3000
+    const perLine = 6
+    const lines: Lyrics['lines'] = []
+    for (let l = 0; l < n / perLine; l++) {
+      const ws = Array.from({ length: perLine }, (_, k) => {
+        const i = l * perLine + k
+        return { text: vocab[(i * 7) % 300], start_ms: i * 100, end_ms: i * 100 + 80, confidence: 0.9 }
+      })
+      lines.push({ id: `11111111-0000-4000-8000-${String(l).padStart(12, '0')}`, text: ws.map((w) => w.text).join(' '), start_ms: ws[0].start_ms, end_ms: ws[perLine - 1].end_ms, confidence: 0.9, words: ws })
+    }
+    const lyrics: Lyrics = { schema_version: 1, duration_ms: n * 100 + 1000, language: 'ru', lines }
+    const ref: string[] = []
+    for (let l = 0; l < n / perLine; l++) {
+      ref.push(Array.from({ length: perLine }, (_, k) => {
+        const i = l * perLine + k
+        return vocab[(i * 7 + (i % 10 === 0 ? 1 : 0)) % 300]
+      }).join(' '))
+    }
+    const t0 = performance.now()
+    const r = align(ref.join('\n'), lyrics)
+    expect(performance.now() - t0).toBeLessThan(3000)
+    expect(r.lyrics.lines).toHaveLength(n / perLine)
   })
 
   it('refuses an empty or too long text', () => {

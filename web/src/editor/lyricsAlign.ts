@@ -46,7 +46,43 @@ export function levenshtein(a: string, b: string): number {
   return prev[b.length]
 }
 
-const substitutionCost = (a: string, b: string) => (a === b ? 0 : levenshtein(a, b) / Math.max(a.length, b.length, 1))
+const substitutionCost = (a: string, b: string) => {
+  if (a === b) return 0
+  const longest = Math.max(a.length, b.length, 1)
+  // The edit distance is at least the length difference and at most the longer length.
+  if (Math.abs(a.length - b.length) >= longest) return 1
+  return levenshtein(a, b) / longest
+}
+
+/**
+ * Substitution costs computed once per distinct pair of words: songs repeat
+ * a small vocabulary, so a 3000×3000 alignment needs far fewer edit distances.
+ */
+function costTable(a: readonly string[], b: readonly string[]) {
+  const vocab = new Map<string, number>()
+  const indexOf = (w: string) => {
+    let k = vocab.get(w)
+    if (k === undefined) {
+      k = vocab.size
+      vocab.set(w, k)
+    }
+    return k
+  }
+  const ai = Int32Array.from(a, indexOf)
+  const bi = Int32Array.from(b, indexOf)
+  const size = vocab.size
+  const cache = new Map<number, number>()
+  return (i: number, j: number): number => {
+    if (ai[i] === bi[j]) return 0
+    const key = ai[i] * size + bi[j]
+    let cost = cache.get(key)
+    if (cost === undefined) {
+      cost = substitutionCost(a[i], b[j])
+      cache.set(key, cost)
+    }
+    return cost
+  }
+}
 
 export type AlignOp = { kind: 'match' | 'sub'; a: number; b: number } | { kind: 'del'; a: number } | { kind: 'ins'; b: number }
 
@@ -62,6 +98,7 @@ export function alignSequences(a: readonly string[], b: readonly string[]): Alig
   const UP = 2
   const LEFT = 3
   const width = m + 1
+  const cost = costTable(a, b)
   const dir = new Uint8Array((n + 1) * width)
   let prev = new Float64Array(width)
   for (let j = 1; j <= m; j++) {
@@ -73,7 +110,7 @@ export function alignSequences(a: readonly string[], b: readonly string[]): Alig
     cur[0] = i
     dir[i * width] = UP
     for (let j = 1; j <= m; j++) {
-      let best = prev[j - 1] + substitutionCost(a[i - 1], b[j - 1])
+      let best = prev[j - 1] + cost(i - 1, j - 1)
       let d = DIAG
       if (prev[j] + 1 < best) {
         best = prev[j] + 1
@@ -124,7 +161,7 @@ export type PreviewWord =
 
 export interface PreviewLine {
   words: PreviewWord[]
-  /** False when none of the line's words could be placed. */
+  /** False when some of the line's words could not be placed (they are listed in `unplaced`). */
   placed: boolean
 }
 
@@ -186,14 +223,18 @@ function placeUnpaired(items: Item[], refLines: string[][], duration: number, un
     }
     run.forEach((it) => (it.dropped = true))
   }
+  // Borrowing half of an anchor longer than 1 ms: the left one keeps its first
+  // half, the right one its second half. The gains are known in advance so an
+  // anchor is cut only when the borrowed time is actually enough.
+  const half = (it: Item) => Math.floor((it.end - it.start) / 2)
+  const endGain = (p: Item | null) => (p && p.end - p.start >= 2 ? p.end - p.start - half(p) : 0)
+  const startGain = (q: Item | null) => (q && q.end - q.start >= 2 ? half(q) : 0)
   const stealEnd = (p: Item) => {
-    if (p.end - p.start < 2) return
-    p.end = p.start + Math.floor((p.end - p.start) / 2)
+    p.end = p.start + half(p)
     p.estimated = true
   }
   const stealStart = (q: Item) => {
-    if (q.end - q.start < 2) return
-    q.start = q.start + Math.floor((q.end - q.start) / 2)
+    q.start = q.start + half(q)
     q.estimated = true
   }
   const fit = (tail: Item[], middle: Item[], head: Item[], p: Item | null, q: Item | null): boolean => {
@@ -210,10 +251,12 @@ function placeUnpaired(items: Item[], refLines: string[][], duration: number, un
   }
   const placeRun = (run: Item[], p: Item | null, q: Item | null) => {
     if (p && q && p.line === q.line) {
-      if (q.start - p.end < run.length) stealEnd(p)
-      if (q.start - p.end < run.length) stealStart(q)
-      if (q.start - p.end < run.length) dropWords(run)
-      else place(run, p.end, Math.floor((q.start - p.end) / run.length))
+      const gap = q.start - p.end
+      const need = run.length
+      if (gap < need && gap + endGain(p) + startGain(q) < need) return dropWords(run)
+      if (gap < need) stealEnd(p)
+      if (q.start - p.end < need) stealStart(q)
+      place(run, p.end, Math.floor((q.start - p.end) / need))
       return
     }
     const tail = run.filter((it) => p !== null && it.line === p.line)
@@ -222,10 +265,14 @@ function placeUnpaired(items: Item[], refLines: string[][], duration: number, un
     if (fit(tail, middle, head, p, q)) return
     dropLines(middle)
     if (fit(tail, [], head, p, q)) return
-    if (tail.length > 0 && p) stealEnd(p)
-    if (head.length > 0 && q) stealStart(q)
-    if (fit(tail, [], head, p, q)) return
-    dropWords([...tail, ...head])
+    const from = p ? p.end : 0
+    const to = q ? q.start : duration
+    const gainP = tail.length > 0 ? endGain(p) : 0
+    const gainQ = head.length > 0 ? startGain(q) : 0
+    if (to - from + gainP + gainQ < tail.length + head.length) return dropWords([...tail, ...head])
+    if (gainP > 0) stealEnd(p!)
+    if (gainQ > 0) stealStart(q!)
+    if (!fit(tail, [], head, p, q)) dropWords([...tail, ...head])
   }
 
   if (!items.some((it) => it.srcWord)) {
@@ -248,17 +295,57 @@ function placeUnpaired(items: Item[], refLines: string[][], duration: number, un
   if (run.length > 0) placeRun(run, prev, null)
 }
 
+/** A recognized entry the alignment leaves out: a punctuation-only word or a line without words. */
+interface Skipped {
+  skipped: true
+  old: string[]
+}
+
+interface Recognized {
+  skipped: false
+  line: Line
+  word: Word
+}
+
+/**
+ * The recognized document in reading order. Words with no letters or digits
+ * (a lone dash) and lines without words do not take part in the alignment;
+ * they are shown as removed where they stood, a word-less line as its
+ * whitespace-separated tokens, each counted in `stats.removed`.
+ */
+function recognizedStream(lyrics: Lyrics): (Skipped | Recognized)[] {
+  const stream: (Skipped | Recognized)[] = []
+  for (const line of lyrics.lines) {
+    if (line.words.length === 0) {
+      const old = line.text.split(/\s+/).filter((t) => t !== '')
+      if (old.length > 0) stream.push({ skipped: true, old })
+      continue
+    }
+    for (const word of line.words) {
+      stream.push(normalizeWord(word.text) === '' ? { skipped: true, old: [word.text] } : { skipped: false, line, word })
+    }
+  }
+  return stream
+}
+
 /**
  * Builds the lyrics the reference text describes: its words and line breaks,
  * Whisper's timings. Returns the new document (always valid), a preview with
  * kept/replaced/inserted/removed words per reference line, statistics and the
  * text that could not be placed. Line bounds are recomputed from the words.
+ * `stats.unplaced` counts words; unplaced words are not counted as inserted,
+ * and a preview line with any unplaced word has `placed: false`.
  */
 export function alignReference(lyrics: Lyrics, reference: string, makeId: () => string = newId): AlignmentResult {
   const refLines = parseReference(reference)
   const refWords = refLines.flatMap((ws, line) => ws.map((text) => ({ line, text })))
   if (refWords.length === 0) return { ok: false, error: 'В эталонном тексте нет слов' }
-  const recognized = lyrics.lines.flatMap((line) => line.words.map((word) => ({ line, word })))
+  const stream = recognizedStream(lyrics)
+  const position: number[] = []
+  stream.forEach((s, k) => {
+    if (!s.skipped) position.push(k)
+  })
+  const recognized = position.map((k) => stream[k] as Recognized)
   if (refWords.length > MAX_ALIGN_WORDS || recognized.length > MAX_ALIGN_WORDS) {
     return { ok: false, error: `Текст слишком длинный для сверки (больше ${MAX_ALIGN_WORDS} слов)` }
   }
@@ -271,16 +358,28 @@ export function alignReference(lyrics: Lyrics, reference: string, makeId: () => 
   const preview: PreviewLine[] = refLines.map(() => ({ words: [], placed: true }))
   const stats: AlignmentStats = { kept: 0, replaced: 0, inserted: 0, removed: 0, unplaced: 0 }
   let lastLine = 0
+  const removed = (old: string) => {
+    stats.removed++
+    preview[lastLine].words.push({ kind: 'removed', old })
+  }
+  // Shows the skipped entries that follow stream position k, up to the next aligned word.
+  const flushSkipped = (k: number) => {
+    for (; k < stream.length; k++) {
+      const s = stream[k]
+      if (!s.skipped) return
+      s.old.forEach(removed)
+    }
+  }
+  flushSkipped(0)
   for (const op of ops) {
     if (op.kind === 'del') {
-      stats.removed++
-      preview[lastLine].words.push({ kind: 'removed', old: recognized[op.a].word.text })
+      removed(recognized[op.a].word.text)
+      flushSkipped(position[op.a] + 1)
       continue
     }
     const item = items[op.b]
     lastLine = item.line
     if (op.kind === 'ins') {
-      stats.inserted++
       preview[item.line].words.push({ kind: 'inserted', text: item.text })
       continue
     }
@@ -298,27 +397,36 @@ export function alignReference(lyrics: Lyrics, reference: string, makeId: () => 
       stats.replaced++
       preview[item.line].words.push({ kind: 'replaced', text: item.text, old: src.word.text })
     }
+    flushSkipped(position[op.a] + 1)
   }
 
   const unplaced: string[] = []
   placeUnpaired(items, refLines, lyrics.duration_ms, unplaced)
+  for (const it of items) {
+    if (it.dropped) stats.unplaced++
+    else if (it.kind === 'inserted') stats.inserted++
+  }
 
   const used = new Set<string>()
   const lines: Line[] = []
   refLines.forEach((_, li) => {
-    const own = items.filter((it) => it.line === li && !it.dropped)
-    preview[li].placed = own.length > 0
+    const mine = items.filter((it) => it.line === li)
+    const own = mine.filter((it) => !it.dropped)
+    preview[li].placed = own.length === mine.length
     if (own.length === 0) return
+    // The recognized line that gave the most pairs (the first one on a tie);
+    // if an earlier line already took its ID, this line gets a new one.
     const counts = new Map<Line, number>()
     for (const it of own) if (it.srcLine) counts.set(it.srcLine, (counts.get(it.srcLine) ?? 0) + 1)
-    let source: Line | undefined
-    let best = 0
+    let best: Line | undefined
+    let bestCount = 0
     for (const [line, count] of counts) {
-      if (count > best && !used.has(line.id)) {
-        source = line
-        best = count
+      if (count > bestCount) {
+        best = line
+        bestCount = count
       }
     }
+    const source = best && !used.has(best.id) ? best : undefined
     const id = source ? source.id : makeId()
     used.add(id)
     const words: Word[] = own.map((it) => ({ text: it.text, start_ms: it.start, end_ms: it.end, confidence: wordConfidence(it) }))
@@ -332,7 +440,6 @@ export function alignReference(lyrics: Lyrics, reference: string, makeId: () => 
       words,
     })
   })
-  stats.unplaced = unplaced.length
 
   const doc: Lyrics = { ...lyrics, lines }
   const errors = validateLyrics(doc)
