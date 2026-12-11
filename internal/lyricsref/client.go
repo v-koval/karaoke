@@ -180,7 +180,7 @@ func cleanLyrics(s string) string {
 		if r == '\n' || r == '\t' {
 			return r
 		}
-		if r == ' ' || r == ' ' {
+		if r == '\u2028' || r == '\u2029' {
 			return '\n'
 		}
 		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
@@ -194,7 +194,7 @@ func cleanLyrics(s string) string {
 // result is trimmed and cut to MaxFieldRunes.
 func cleanField(s string) string {
 	s = strings.TrimSpace(strings.Map(func(r rune) rune {
-		if r == ' ' || r == ' ' || unicode.IsControl(r) {
+		if r == '\u2028' || r == '\u2029' || unicode.IsControl(r) {
 			return ' '
 		}
 		if unicode.Is(unicode.Cf, r) {
