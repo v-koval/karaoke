@@ -40,6 +40,8 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("SCORE_TRANSCRIBER", "")
 	t.Setenv("SECURE_COOKIES", "")
 	t.Setenv("DELETION_JANITOR_INTERVAL", "")
+	t.Setenv("LYRICS_SEARCH_ENABLED", "")
+	t.Setenv("LYRICS_SEARCH_URL", "")
 	for _, k := range []string{
 		"TRUSTED_PROXIES", "REGISTRATION_POW_DIFFICULTY",
 		"RATE_LIMIT_LOGIN", "RATE_LIMIT_LOGIN_IP", "RATE_LIMIT_CHALLENGE",
@@ -355,6 +357,35 @@ func TestLoadSecureCookies(t *testing.T) {
 	t.Setenv("SECURE_COOKIES", "sometimes")
 	if _, err := Load(); err == nil {
 		t.Fatal("invalid SECURE_COOKIES accepted")
+	}
+}
+
+func TestLoadLyricsSearch(t *testing.T) {
+	setValidEnv(t)
+	cfg, err := Load()
+	if err != nil || cfg.LyricsSearchEnabled || cfg.LyricsSearchURL != "https://lrclib.net" {
+		t.Fatalf("default enabled=%v url=%q err=%v", cfg.LyricsSearchEnabled, cfg.LyricsSearchURL, err)
+	}
+	t.Setenv("LYRICS_SEARCH_ENABLED", "true")
+	if cfg, err := Load(); err != nil || !cfg.LyricsSearchEnabled {
+		t.Fatalf("true: %v %v", cfg.LyricsSearchEnabled, err)
+	}
+	t.Setenv("LYRICS_SEARCH_ENABLED", "yes")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid LYRICS_SEARCH_ENABLED accepted")
+	}
+	t.Setenv("LYRICS_SEARCH_ENABLED", "false")
+	for _, ok := range []string{"https://lrclib.net", "https://lyrics.example/base", "http://127.0.0.1:9999", "http://localhost:8080", "http://[::1]:1"} {
+		t.Setenv("LYRICS_SEARCH_URL", ok)
+		if cfg, err := Load(); err != nil || cfg.LyricsSearchURL != ok {
+			t.Fatalf("%q rejected: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"http://lrclib.net", "ftp://lrclib.net", "lrclib.net", "https://user:pw@lrclib.net", "https://lrclib.net/?q=1", "https://lrclib.net/#x", "https://"} {
+		t.Setenv("LYRICS_SEARCH_URL", bad)
+		if _, err := Load(); err == nil {
+			t.Fatalf("%q accepted", bad)
+		}
 	}
 }
 
