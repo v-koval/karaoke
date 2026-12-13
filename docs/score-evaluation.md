@@ -316,6 +316,12 @@ reported only; the default is not changed):
   the ensemble predicted 17 wrong ones (F1 0), which the gate treats as a
   failed defined comparison.
 
+The family comparison is not like-for-like: the classic baseline plays the
+Demucs "other" stem on program 0, so its Keyboard row is the other stem,
+while the ensemble's Keyboard row is the `htdemucs_6s` piano stem; the
+baseline never has an Other track at all. The Other failure follows from
+that layout difference, not from a regression of a stem both models share.
+
 ### Spec targets
 
 | Target | Result | Status |
