@@ -29,7 +29,9 @@ var (
 	ErrRefused = errors.New("address refused")
 
 	// refusedPrefixes lists non-public ranges beyond what netip classifies,
-	// including IPv6 forms that embed an IPv4 address.
+	// including IPv6 forms that embed an IPv4 address. NAT64 (64:ff9b::/96) is
+	// refused wholesale, so an IPv6-only network that reaches IPv4 through DNS64
+	// cannot use this fetcher (known limitation).
 	refusedPrefixes = parsePrefixes(
 		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4",
 		"::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "100::/64", "2001:db8::/32",
@@ -149,6 +151,9 @@ func (f *Fetcher) Get(ctx context.Context, rawURL string, limit int64) ([]byte, 
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
 		return nil, "", errors.New("read failed")
 	}
 	if int64(len(body)) > limit {

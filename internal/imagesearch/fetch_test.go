@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func init() { allowAnyPort = true }
@@ -242,5 +243,26 @@ func TestFetchContextAndLimit(t *testing.T) {
 	}
 	if _, _, err := f.Get(context.Background(), srv.URL, 10); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("want ErrTooLarge, got %v", err)
+	}
+}
+
+func TestFetchBodyReadReturnsContextError(t *testing.T) {
+	flushed := make(chan struct{})
+	release := make(chan struct{})
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("partial"))
+		w.(http.Flusher).Flush()
+		close(flushed)
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	}))
+	defer srv.Close()
+	defer close(release)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { <-flushed; time.Sleep(100 * time.Millisecond); cancel() }()
+	if _, _, err := testFetcher(srv).Get(ctx, srv.URL, 1000); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled from the body read, got %v", err)
 	}
 }
