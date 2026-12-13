@@ -306,11 +306,35 @@ func canonical(raw json.RawMessage) (any, error) {
 	return v, nil
 }
 
+// pipelineParamKeys are the job parameters that change what a later pipeline
+// stage produces. They join the next stage's input hash, so different model
+// choices never share deterministic working keys (and never overwrite the
+// stems an older revision's separation snapshot is bound to). keep_lyrics and
+// reprocess are deliberately absent: they only steer revision attachment.
+var pipelineParamKeys = []string{"demucs_model", "language", "score_transcriber", "whisper_model"}
+
+// paramFingerprint returns the pipelineParamKeys present (non-empty) in raw.
+func paramFingerprint(raw json.RawMessage) (map[string]any, error) {
+	params := map[string]any{}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if err := json.Unmarshal(raw, &params); err != nil {
+			return nil, err
+		}
+	}
+	out := map[string]any{}
+	for _, k := range pipelineParamKeys {
+		if v, ok := params[k]; ok && v != nil && v != "" {
+			out[k] = v
+		}
+	}
+	return out, nil
+}
+
 // nextJob composes the next stage's input: the completed stage's input with
 // its output added under the completed kind, e.g. separate receives
 // {"source_key": ..., "ingest": <ingest output>}. Its input hash is the
-// SHA-256 of the canonical JSON {"input": ..., "kind": ...}, so identical
-// inputs collide on the active-job index.
+// SHA-256 of the canonical JSON {"input": ..., "kind": ..., "parameters":
+// <model fingerprint>}, so identical inputs collide on the active-job index.
 func nextJob(l leased, output json.RawMessage) (*next, error) {
 	kind, ok := nextStage[l.Kind]
 	if !ok {
@@ -333,7 +357,11 @@ func nextJob(l leased, output json.RawMessage) (*next, error) {
 	if err != nil {
 		return nil, err
 	}
-	hashed, err := json.Marshal(map[string]any{"kind": kind, "input": in})
+	fp, err := paramFingerprint(l.Parameters)
+	if err != nil {
+		return nil, err
+	}
+	hashed, err := json.Marshal(map[string]any{"kind": kind, "input": in, "parameters": fp})
 	if err != nil {
 		return nil, err
 	}
