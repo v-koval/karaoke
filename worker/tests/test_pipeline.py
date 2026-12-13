@@ -1092,6 +1092,7 @@ def fake_ensemble(monkeypatch):
     monkeypatch.setattr(basic_pitch, "transcribe", transcribe)
     monkeypatch.setattr(basic_pitch, "read_notes", read_notes)
     monkeypatch.setattr(basic_pitch, "version", lambda: "0.4.0")
+    monkeypatch.setattr(basic_pitch, "executable", lambda: "/usr/bin/basic-pitch")
     monkeypatch.setattr(beat_this, "track", track)
     monkeypatch.setattr(beat_this, "version", lambda: "1.1.0")
     monkeypatch.setattr(drum_bands, "drum_notes", drums)
@@ -1124,8 +1125,22 @@ def test_stem_ensemble_builds_six_tracks_on_the_beat_grid(client, storage, setti
                       "download_timeout": settings.beat_this_download_timeout, "cancel_event": ctx.lease_lost}
     assert isinstance(out["resources"]["elapsed_ms"], int) and out["resources"]["peak_rss_bytes"] is None
     assert storage.checkpoints[-1]["progress"] == 90
+    raw_assets = [a for a in result.assets if a["kind"] == "transcriber_midi"]
+    registered = [a for cp in storage.checkpoints for a in cp["assets"] if a["kind"] == "transcriber_midi"]
+    assert registered == raw_assets  # each raw MIDI registered once, at its own stem checkpoint
+    assert [cp["progress"] for cp in storage.checkpoints if any(a in raw_assets for a in cp["assets"])] == [25, 35, 45, 55, 65]
     assert list(settings.workspace_root.iterdir()) == []
     contract_json_dumps(out)
+
+
+def test_stem_ensemble_model_has_flat_scalar_provenance_for_packages(client, settings, separated6, fake_ensemble):
+    _, result = run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    model = result.output["model"]
+    flat = {"beat_this_version": "1.1.0", "beat_this_checkpoint_sha256": beat_this.CHECKPOINT_SHA256,
+            "stem_presets_version": stem_presets.STEM_PRESETS_VERSION, "drum_bands_version": drum_bands.VERSION,
+            "beatgrid_version": beatgrid.VERSION}
+    assert {k: model[k] for k in flat} == flat
+    assert all(isinstance(model[k], (str, int)) and not isinstance(model[k], bool) for k in flat)
 
 
 def test_stem_ensemble_requires_six_stem_demucs(client, settings, separated, fake_ensemble):
@@ -1148,8 +1163,8 @@ def test_stem_ensemble_without_beats_uses_one_tempo_and_warns(client, storage, s
     assert fake_rhythm.tempo_calls == [b"RIFF normalized"] and result.output["quantized_notes"] == 0
 
 
-@pytest.mark.parametrize("name", ["piano", "guitar"])
-def test_stem_ensemble_missing_six_stem_artifact_is_stem_missing(client, settings, separated6, fake_ensemble, name):
+@pytest.mark.parametrize("name", demucs.SIX_STEMS)
+def test_stem_ensemble_missing_stem_is_stem_missing(client, settings, separated6, fake_ensemble, name):
     job = score_job(separated6, parameters=ENSEMBLE_PARAMS)
     job.input["separate"] = {k: v for k, v in job.input["separate"].items() if k != name}
     with pytest.raises(StageError) as err:
@@ -1158,12 +1173,22 @@ def test_stem_ensemble_missing_six_stem_artifact_is_stem_missing(client, setting
     assert fake_ensemble["bp"] == [] and fake_ensemble["beats"] == []
 
 
-def test_stem_ensemble_missing_base_stem_stays_invalid_input(client, settings, separated6, fake_ensemble):
+def test_stem_ensemble_missing_working_audio_stays_invalid_input(client, settings, separated6, fake_ensemble):
     job = score_job(separated6, parameters=ENSEMBLE_PARAMS)
-    job.input["separate"] = {k: v for k, v in job.input["separate"].items() if k != "bass"}
+    job.input["ingest"] = {k: v for k, v in job.input["ingest"].items() if k != "working_wav"}
     with pytest.raises(StageError) as err:
         run("transcribe_score", client, settings, job)
     assert err.value.code == "invalid_input"
+
+
+@pytest.mark.parametrize("missing", ["version", "executable"])
+def test_stem_ensemble_without_basic_pitch_fails_before_beat_tracking(client, settings, separated6, fake_ensemble,
+                                                                     monkeypatch, missing):
+    monkeypatch.setattr(basic_pitch, missing, lambda: None)
+    with pytest.raises(StageError) as err:
+        run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    assert (err.value.code, err.value.retryable) == ("model_unavailable", False)
+    assert fake_ensemble["beats"] == [] and fake_ensemble["bp"] == []
 
 
 def test_classic_basic_pitch_ignores_six_stem_inputs(client, settings, separated6, fake_bp, fake_rhythm, fake_ensemble):

@@ -27,8 +27,9 @@ Each job runs in its own temporary workspace (removed even on failure):
   ``model_midi``; reuse requires the complete identity to match and is disabled
   when Basic Pitch (or selected MR-MT3) is unavailable.
 * ``score_transcriber=stem_ensemble`` (explicit only, never a fallback; needs
-  ``demucs_model=htdemucs_6s``, else ``invalid_parameter``, and a missing piano
-  or guitar stem fails with ``stem_missing``) tracks beats on ``working.wav``
+  ``demucs_model=htdemucs_6s``, else ``invalid_parameter``; any of the six
+  stems missing fails with ``stem_missing``, Basic Pitch missing with
+  ``model_unavailable`` before beat tracking) tracks beats on ``working.wav``
   with pinned Beat This!, derives a tempo map and a sixteenth grid
   (:mod:`karaoke_worker.score.beatgrid`), runs Basic Pitch with per-stem presets
   (:mod:`karaoke_worker.score.stem_presets`) on bass, guitar, piano, other and
@@ -38,9 +39,11 @@ Each job runs in its own temporary workspace (removed even on failure):
   and the drum onsets, are gently quantized; with fewer than two beats the
   librosa tempo is used, nothing is quantized and ``beats_insufficient`` is
   warned. It writes the six-track ``ensemble`` layout with the tempo map and
-  adds ``drum_onsets`` (raw classifier hits) and ``quantized_notes`` to the
-  output; its reuse identity also covers Beat This!, the presets, the drum
-  classifier and the grid.
+  adds ``drum_onsets`` (raw classifier hits) and ``quantized_notes`` (pitched
+  notes whose start or end snapped to the grid; drums excluded) to the output.
+  Each raw MIDI is registered at its stem's checkpoint. Its reuse identity also
+  covers Beat This!, the presets, the drum classifier and the grid, with flat
+  ``*_version`` / ``beat_this_checkpoint_sha256`` keys for package manifests.
 
 An artifact is ``{"kind", "storage_key", "mime", "size_bytes", "sha256"}``.
 Keys are deterministic: ``productions/{production}/working/{stage}/
@@ -473,9 +476,17 @@ def _score_transcriber(job: Any, settings: Settings) -> str:
 def _score_model(settings: Settings, transcriber: str) -> dict[str, Any]:
     """Everything besides the input that decides the score: tool versions, settings and layout."""
     if transcriber == "stem_ensemble":
+        # numpy/scipy versions are deliberately not part of the identity (librosa is).
+        beat = beat_this.provenance()
+        presets = stem_presets.describe()
         return {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "score_builder": SCORE_BUILDER_VERSION,
-                "layout": "ensemble", "beat_this": beat_this.provenance(), "stem_presets": stem_presets.describe(),
-                "drum_bands": drum_bands.describe(), "beatgrid": beatgrid.describe()}
+                "layout": "ensemble",
+                # Flat scalars: package manifests (internal/packages modelVersions) keep only top-level values.
+                "beat_this_version": beat["beat_this"], "beat_this_checkpoint_sha256": beat["checkpoint_sha256"],
+                "stem_presets_version": presets["version"], "drum_bands_version": drum_bands.VERSION,
+                "beatgrid_version": beatgrid.VERSION,
+                "beat_this": beat, "stem_presets": presets, "drum_bands": drum_bands.describe(),
+                "beatgrid": beatgrid.describe()}
     model = {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "other_program": settings.other_program,
              "score_builder": SCORE_BUILDER_VERSION}
     if transcriber == "mr_mt3":
@@ -505,7 +516,7 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     inputs = {"working": ingest_out.get("working_wav"), **{name: separate_out.get(name) for name in stem_names}}
     for name, artifact in inputs.items():
         if not (_is_artifact(artifact) and _safe_working_key(artifact["storage_key"], job.production_id)):
-            if name not in demucs.STEMS and name != "working":
+            if transcriber == "stem_ensemble" and name != "working":  # the ensemble needs all six stems
                 raise StageError("stem_missing", f"transcribe_score input has no valid {name} stem", False)
             raise StageError("invalid_input", f"transcribe_score input has no valid {name} artifact", False)
     model = _score_model(settings, transcriber)
@@ -517,6 +528,10 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     raw_assets: list[dict] = []
     extra_output: dict[str, Any] = {}
     if transcriber == "stem_ensemble":
+        # Fail fast: without Basic Pitch the beat tracking (up to its timeout) would be wasted.
+        if basic_pitch.version() is None or basic_pitch.executable() is None:
+            raise StageError("model_unavailable", "Basic Pitch is not installed (it runs in the Linux worker image only)",
+                             False)
         beats = beat_this.track(local["working"], stage.ws / "beat_this", settings.beat_this_cache_dir,
                                 duration_ms=duration_ms, timeout=settings.beat_this_timeout,
                                 download_timeout=settings.beat_this_download_timeout, cancel_event=stage.ctx.lease_lost)
@@ -552,7 +567,7 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
                 notes, moved = beatgrid.quantize_notes(notes, lines, beatgrid.SNAP_FRACTION, duration_ms=duration_ms)
                 quantized += moved
             stem_notes[name] = notes
-            stage.checkpoint(25 + 10 * i)
+            stage.checkpoint(25 + 10 * i, [raw_assets[-1]])
         stage.ctx.check()
         drums = drum_bands.drum_notes(local["drums"], duration_ms=duration_ms)
         stage.ctx.check()
@@ -624,8 +639,9 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
         warnings += score_warnings
 
     artifacts = [stage.upload(builder.EXPORT_NAMES[kind], paths[kind], SCORE_MIMES[kind], kind) for kind in ("score", "midi", "musicxml")]
+    # The ensemble registered each raw MIDI at its stem checkpoint; MR-MT3 keeps re-sending its one at 90.
+    stage.checkpoint(90, artifacts if transcriber == "stem_ensemble" else artifacts + raw_assets)  # warnings only with completion
     artifacts += raw_assets
-    stage.checkpoint(90, artifacts)  # warnings go only with completion, so they are recorded once
     if transcriber in ("basic_pitch", "stem_ensemble"):
         # Baseline timing covers the stage; MR-MT3 deliberately reports inference wall time only.
         resources = {"peak_rss_bytes": None, "elapsed_ms": round((time.monotonic() - started) * 1000)}
