@@ -86,8 +86,8 @@ describe('PianoRoll pointer editing', () => {
 describe('PianoRoll initial view', () => {
   it('starts scrolled to the active track notes', () => {
     const { onSelect, canvas } = setup({ initialViewport: undefined })
-    // Rows are 12 px; pitches 48–50 are centred in the 420 px canvas.
-    fireEvent.pointerDown(canvas, at(10, 228))
+    // Rows are 12 px; pitches 48–50 are centred in the 520 px canvas.
+    fireEvent.pointerDown(canvas, at(10, 278))
     expect(onSelect).toHaveBeenCalledWith([{ trackId: BASS, noteId: N1 }])
   })
 })
@@ -131,6 +131,27 @@ describe('PianoRoll keyboard', () => {
     setup()
     expect(screen.getByRole('button', { name: 'Увеличить масштаб' })).toBeEnabled()
     fireEvent.click(screen.getByRole('button', { name: 'Уменьшить масштаб' }))
-    expect(screen.getByText(/Масштаб:/)).toBeInTheDocument()
+    expect(screen.getByRole('group', { name: 'Масштаб' })).toHaveTextContent('80%')
+  })
+})
+
+describe('PianoRoll frame', () => {
+  it('draws a keyboard and a bar ruler beside the roll, hidden from assistive technology', () => {
+    setup()
+    expect(screen.getByTestId('roll-keys')).toHaveAttribute('aria-hidden', 'true')
+    expect(screen.getByTestId('roll-ruler')).toHaveAttribute('aria-hidden', 'true')
+  })
+
+  it('shows editing tools at the start of the toolbar', () => {
+    setup({ tools: <button type="button">Отменить</button> })
+    const buttons = screen.getAllByRole('button')
+    expect(buttons[0]).toHaveTextContent('Отменить')
+  })
+
+  it('keeps the keyboard help collapsed but describing the canvas', () => {
+    const { canvas } = setup()
+    const help = screen.getByText('Подсказки по управлению').closest('details')!
+    expect(help).not.toHaveAttribute('open')
+    expect(canvas).toHaveAccessibleDescription(/Двойной щелчок — новая нота/)
   })
 })

@@ -23,8 +23,8 @@ export function TrackPanel({ score, activeTrackId, onActivate, soloed, onToggleS
       <ul className="track-list">
         {score.tracks.map((t) => (
           <li key={t.id} className={t.id === activeTrackId ? 'active' : undefined}>
-            <button type="button" className="track-select" aria-pressed={t.id === activeTrackId} onClick={() => onActivate(t.id)}>
-              {t.name}
+            <button type="button" className="track-select" title={t.name} aria-pressed={t.id === activeTrackId} onClick={() => onActivate(t.id)}>
+              <span className="track-name">{t.name}</span>
             </button>
             <span className="muted track-kind">{t.kind === 'drums' ? 'ударные' : `кан. ${t.channel + 1}`}</span>
             <label className="check">

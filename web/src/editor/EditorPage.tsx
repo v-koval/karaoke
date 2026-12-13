@@ -346,31 +346,6 @@ function EditorBody({ productionId }: { productionId: string }) {
                     dispatch={rev.dispatch}
                   />
                   <div className="editor-main">
-                    <div className="editor-toolbar" role="toolbar" aria-label="Инструменты нот">
-                      <button type="button" onClick={undo} disabled={!rev.history?.past.length}>
-                        Отменить
-                      </button>
-                      <button type="button" onClick={redo} disabled={!rev.history?.future.length}>
-                        Повторить
-                      </button>
-                      <button type="button" onClick={addNote}>
-                        Добавить ноту
-                      </button>
-                      <button type="button" onClick={copy} disabled={selection.length === 0}>
-                        Копировать
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => rev.dispatch({ type: 'notes/quantized', notes: selection })}
-                        disabled={selection.length === 0}
-                        title="Сдвинуть начало выбранных нот к ближайшей доле, сохранив длительность"
-                      >
-                        Квантовать
-                      </button>
-                      <button type="button" onClick={remove} disabled={selection.length === 0}>
-                        Удалить
-                      </button>
-                    </div>
                     <PianoRoll
                       score={score}
                       activeTrackId={activeTrackId}
@@ -378,9 +353,41 @@ function EditorBody({ productionId }: { productionId: string }) {
                       onSelect={setSelection}
                       dispatch={rev.dispatch}
                       soloed={soloed}
+                      tools={
+                        <>
+                          <div className="editor-toolbar" role="toolbar" aria-label="Правка">
+                            <button type="button" onClick={undo} disabled={!rev.history?.past.length}>
+                              Отменить
+                            </button>
+                            <button type="button" onClick={redo} disabled={!rev.history?.future.length}>
+                              Повторить
+                            </button>
+                          </div>
+                          <span className="toolbar-sep" aria-hidden="true" />
+                          <div className="editor-toolbar" role="toolbar" aria-label="Инструменты нот">
+                            <button type="button" onClick={addNote}>
+                              Добавить ноту
+                            </button>
+                            <button type="button" onClick={copy} disabled={selection.length === 0}>
+                              Копировать
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => rev.dispatch({ type: 'notes/quantized', notes: selection })}
+                              disabled={selection.length === 0}
+                              title="Сдвинуть начало выбранных нот к ближайшей доле, сохранив длительность"
+                            >
+                              Квантовать
+                            </button>
+                            <button type="button" onClick={remove} disabled={selection.length === 0}>
+                              Удалить
+                            </button>
+                          </div>
+                        </>
+                      }
                     />
                   </div>
-                  <div className="editor-side">
+                  <div className="editor-bottom">
                     <NoteInspector score={score} selection={selection} dispatch={rev.dispatch} />
                     <TempoEditor score={score} dispatch={rev.dispatch} />
                   </div>

@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type KeyboardEvent } from 'react'
+import { formatTime, parseTime } from './timeFormat'
 
 // Draft-and-commit inputs: typing edits a local draft; Enter or leaving the
 // field commits it (one undo step), Escape reverts. An invalid draft is not
@@ -8,6 +9,8 @@ interface BaseProps {
   label: string
   disabled?: boolean
   className?: string
+  /** Keeps the label for assistive technology but hides it visually (e.g. inside a table cell). */
+  hideLabel?: boolean
 }
 
 export function integerError(value: number, min: number, max: number): string | null {
@@ -23,6 +26,7 @@ export function NumberField({
   integer = true,
   disabled,
   className,
+  hideLabel,
   onCommit,
 }: BaseProps & {
   value: number
@@ -38,6 +42,7 @@ export function NumberField({
       label={label}
       disabled={disabled}
       className={className}
+      hideLabel={hideLabel}
       inputProps={{ type: 'number', min, max, step, inputMode: integer ? 'numeric' : 'decimal' }}
       value={String(value)}
       onCommit={(raw) => {
@@ -80,11 +85,44 @@ export function TextField({
   )
 }
 
+export const TIME_FORMAT_ERROR = 'Введите время как м:сс.ммм или в миллисекундах'
+
+/** Time in milliseconds shown and typed as m:ss.mmm; plain integer milliseconds are accepted too. */
+export function TimeField({
+  label,
+  value,
+  disabled,
+  className,
+  hideLabel,
+  onCommit,
+}: BaseProps & {
+  value: number
+  /** Returns an error message to refuse the value. */
+  onCommit(ms: number): string | null | void
+}) {
+  return (
+    <DraftField
+      label={label}
+      disabled={disabled}
+      className={className}
+      hideLabel={hideLabel}
+      inputProps={{ type: 'text', inputMode: 'decimal', spellCheck: 'false', autoComplete: 'off' }}
+      value={formatTime(value)}
+      onCommit={(raw) => {
+        const ms = parseTime(raw)
+        if (ms === null) return TIME_FORMAT_ERROR
+        return onCommit(ms) ?? null
+      }}
+    />
+  )
+}
+
 function DraftField({
   label,
   value,
   disabled,
   className,
+  hideLabel,
   inputProps,
   commitEmpty,
   onCommit,
@@ -125,7 +163,9 @@ function DraftField({
 
   return (
     <div className={`field ${className ?? ''}`}>
-      <label htmlFor={id}>{label}</label>
+      <label htmlFor={id} className={hideLabel ? 'visually-hidden' : undefined}>
+        {label}
+      </label>
       <input
         id={id}
         {...inputProps}
