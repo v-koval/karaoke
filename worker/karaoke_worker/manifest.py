@@ -114,9 +114,10 @@ def build_manifest_v2(*, package_id: str, revision_id: str, title: str, artist: 
                       stems: Mapping[str, Mapping[str, Any]], renderer_versions: Mapping[str, str],
                       root: Path) -> dict:
     """Build a v2 manifest without exposing private stem storage descriptors."""
+    names = ("drums", "bass", "other", "piano", "guitar") if all(n in stems for n in ("piano", "guitar"))         else ("drums", "bass", "other")
     public_stems = {
         name: {"sha256": stems[name]["sha256"], "size_bytes": stems[name]["size_bytes"]}
-        for name in ("drums", "bass", "other")
+        for name in names
     }
     body = {
         "format_version": 2,

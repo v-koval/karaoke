@@ -624,3 +624,52 @@ def test_real_ffmpeg_repeat_mix_is_deterministic_pcm_with_fixed_local_tools(tmp_
     second = read_pcm16(mix(stems, tmp_path / "second", duration_ms=100))
     np.testing.assert_array_equal(first, second)
     assert hashlib.sha256(first.tobytes()).hexdigest() == hashlib.sha256(second.tobytes()).hexdigest()
+
+
+def five_stem_input():
+    job_input = valid_separated_input()
+    job_input["demucs_model"] = "htdemucs_6s"
+    for i, name in enumerate(("piano", "guitar")):
+        job_input["stems"][name] = {
+            "kind": f"stem_{name}",
+            "storage_key": f"productions/{PRODUCTION_ID}/working/separate/{INPUT_HASH}/{name}.wav",
+            "mime": "audio/wav",
+            "size_bytes": 200 + i,
+            "sha256": hashlib.sha256(name.encode()).hexdigest(),
+        }
+    return job_input
+
+
+def test_parser_accepts_five_stems_in_canonical_order():
+    spec = parse_separated_input(five_stem_input(), production_id=PRODUCTION_ID)
+    assert [s.name for s in spec.stems] == ["drums", "bass", "other", "piano", "guitar"]
+
+
+@pytest.mark.parametrize("name", ["piano", "guitar"])
+def test_parser_rejects_only_one_extra_stem(name):
+    job_input = five_stem_input()
+    del job_input["stems"][name]
+    assert_invalid_input(job_input)
+
+
+def test_mix_command_sums_five_stems(tmp_path, monkeypatch):
+    names = ("drums", "bass", "other", "piano", "guitar")
+    paths = {name: tmp_path / f"{name}.wav" for name in names}
+    for path in paths.values():
+        path.write_bytes(b"fixture")
+    calls = []
+
+    def fake_run(command, timeout, cancel_event, **kwargs):
+        calls.append(command)
+        Path(command[-1]).write_bytes(b"RIFF")
+        return subprocess.CompletedProcess(command, 0, b"", b"")
+
+    monkeypatch.setattr(separated, "run_bounded", fake_run)
+    monkeypatch.setattr(separated.ffmpeg, "probe", lambda *args, **kwargs: pcm_probe(frames_for(1000)))
+    mix_no_vocals(paths, tmp_path / "mix", start_ms=0, duration_ms=1000, timeout=1, cancel_event=None)
+    command = calls[0]
+    inputs = [command[i + 1] for i, arg in enumerate(command) if arg == "-i"]
+    assert inputs == [str(paths[name]) for name in names]
+    graph = command[command.index("-filter_complex") + 1]
+    assert "[drums][bass][other][piano][guitar]amix=inputs=5:" in graph
+    assert "weights=1 1 1 1 1," in graph

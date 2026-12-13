@@ -5,7 +5,7 @@ lease-authorized ``POST /internal/v1/jobs/{id}/revision`` (never the
 production's newer current revision) and the SoundFont from its immutable key,
 verified against the SHA-256 in the job input. Separated previews are the
 exception: they validate that the input revision matches the job locally, then
-download only the immutable drums, bass and other descriptors. They never fetch
+download only the immutable drums, bass and other (or five, with piano and guitar) descriptors. They never fetch
 the revision, SoundFont or full source and never invoke FluidSynth or Demucs.
 
 ``render_preview`` synth input: ``{"revision_id", "soundfont": {"id", "version",
@@ -18,7 +18,7 @@ encoded as ``preview.m4a`` (AAC 192k) under
 "soundfont", "renderer_versions"}``.
 
 With ``accompaniment_mode="demucs_no_vocals"``, the same absolute range is cut
-from the three verified stems and mixed without vocals before AAC encoding.
+from the three or five verified stems and mixed without vocals before AAC encoding.
 Separated output replaces ``soundfont`` with ``accompaniment_mode`` and
 ``mix_version``; its ``renderer_versions`` contain worker format 2, FFmpeg,
 worker and mix provenance without FluidSynth. The preview duration remains
@@ -30,7 +30,7 @@ exactly ``end_ms - start_ms`` and its browser clock starts at zero.
 "production": {"title", "artist", "language", "duration_ms"}, "cover":
 null | <artifact>, "allow_empty_score", "model_versions"}``. Separated package
 input replaces ``soundfont`` with ``accompaniment_mode="demucs_no_vocals"``,
-``source_sha256``, ``demucs_model``, ``mix_version`` and the exact three stem
+``source_sha256``, ``demucs_model``, ``mix_version`` and the exact three or five stem
 descriptors. It validates the job revision locally, then fetches and validates
 that exact revision for score, lyrics and visualizer exports; an empty score is
 allowed. Only the verified drums, bass and other stems are mixed, from 0 ms for

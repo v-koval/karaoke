@@ -334,3 +334,14 @@ def test_manifest_v2_shared_verification_detects_hash_size_and_missing_files(tmp
     (tmp_path / "video" / "final.mp4").unlink()
     with pytest.raises(StageError, match="video/final.mp4"):
         mf.verify_files(m, tmp_path)
+
+
+def test_manifest_v2_lists_piano_and_guitar_when_present(tmp_path):
+    sample_files(tmp_path)
+    stems = {
+        name: {"sha256": hashlib.sha256(name.encode()).hexdigest(), "size_bytes": 10}
+        for name in ("drums", "bass", "other", "piano", "guitar")
+    }
+    m = build_v2(tmp_path, demucs_model="htdemucs_6s", stems=stems)
+    validate_contract("manifest_v2", m)
+    assert sorted(m["accompaniment"]["stems"]) == ["bass", "drums", "guitar", "other", "piano"]

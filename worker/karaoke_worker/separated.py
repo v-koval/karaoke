@@ -1,7 +1,8 @@
 """Strict separated-stem snapshots and the canonical no-vocals PCM mix.
 
-The input parser accepts only the server-produced snapshot for the exact three
-accompaniment stems. The mixer never opens a vocals or full-source input; its
+The input parser accepts only the server-produced snapshot for the exact
+accompaniment stems: drums, bass and other (plus piano and guitar from six-stem
+models). The mixer never opens a vocals or full-source input; its
 complete filter graph is versioned by :data:`MIX_VERSION`.
 """
 
@@ -17,12 +18,21 @@ from .adapters import ffmpeg
 from .adapters.base import StageError, run_bounded
 from .package import frames_for
 
-STEM_NAMES = ("drums", "bass", "other")
+BASE_STEMS = ("drums", "bass", "other")
+EXTRA_STEMS = ("piano", "guitar")
+STEM_NAMES = BASE_STEMS  # the stems every separation has
+STEM_SETS = (BASE_STEMS, BASE_STEMS + EXTRA_STEMS)
 MIX_VERSION = "demucs-no-vocals-f32sum-alimiter-1db-v1"
 LIMITER_CEILING = 0.8912509381337456
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _DESCRIPTOR_FIELDS = {"kind", "storage_key", "mime", "size_bytes", "sha256"}
+
+
+def stem_set(names) -> tuple[str, ...] | None:
+    """The canonical stem order for exactly these names, or None."""
+    wanted = set(names)
+    return next((s for s in STEM_SETS if set(s) == wanted), None)
 
 
 @dataclass(frozen=True)
@@ -38,7 +48,7 @@ class SeparatedSpec:
     source_sha256: str
     demucs_model: str
     mix_version: str
-    stems: tuple[StemDescriptor, StemDescriptor, StemDescriptor]
+    stems: tuple[StemDescriptor, ...]
 
 
 def _invalid(message: str) -> StageError:
@@ -75,12 +85,15 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
     if job_input.get("mix_version") != MIX_VERSION:
         raise _invalid("Separated accompaniment has an unsupported mix version")
     stems = job_input.get("stems")
-    if not isinstance(stems, Mapping) or len(stems) != len(STEM_NAMES) or set(stems) != set(STEM_NAMES):
-        raise _invalid("Separated accompaniment needs exactly drums, bass and other stems")
+    order = stem_set(stems) if isinstance(stems, Mapping) else None
+    if order is None or len(stems) != len(order):
+        raise _invalid(
+            "Separated accompaniment needs exactly drums, bass and other, optionally with both piano and guitar"
+        )
 
     descriptors = []
     separation_input_hash = None
-    for name in STEM_NAMES:
+    for name in order:
         value = stems[name]
         if not isinstance(value, Mapping) or len(value) != len(_DESCRIPTOR_FIELDS) or set(value) != _DESCRIPTOR_FIELDS:
             raise _invalid(f"The {name} stem descriptor has missing or unexpected fields")
@@ -118,7 +131,7 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
         source_sha256=source_sha256,
         demucs_model=demucs_model,
         mix_version=MIX_VERSION,
-        stems=(descriptors[0], descriptors[1], descriptors[2]),
+        stems=tuple(descriptors),
     )
 
 
@@ -131,22 +144,25 @@ def mix_no_vocals(
     timeout: float,
     cancel_event: threading.Event | None,
 ) -> Path:
-    """Mix only drums, bass and other to an exact-length 44.1 kHz stereo WAV."""
+    """Mix only drums, bass and other (plus piano and guitar from six-stem models) to an exact-length 44.1 kHz stereo WAV."""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     start_frames = frames_for(start_ms)
     frames = frames_for(duration_ms)
+    names = BASE_STEMS + EXTRA_STEMS if all(n in stems for n in EXTRA_STEMS) else BASE_STEMS
     command = ["ffmpeg", "-nostdin", "-y"]
-    for name in STEM_NAMES:
+    for name in names:
         command.extend(["-i", str(stems[name])])
 
     chains = [
         f"[{i}:a]aresample=44100,aformat=sample_fmts=flt:channel_layouts=stereo,"
         f"atrim=start_sample={start_frames},asetpts=PTS-STARTPTS[{name}]"
-        for i, name in enumerate(STEM_NAMES)
+        for i, name in enumerate(names)
     ]
+    labels = "".join(f"[{name}]" for name in names)
+    weights = " ".join("1" for _ in names)
     chains.append(
-        "[drums][bass][other]amix=inputs=3:duration=longest:dropout_transition=0:normalize=0:weights=1 1 1,"
+        f"{labels}amix=inputs={len(names)}:duration=longest:dropout_transition=0:normalize=0:weights={weights},"
         f"alimiter=limit={LIMITER_CEILING}:level=false:attack=5:release=50:latency=true,"
         "aresample=44100,aformat=sample_fmts=s16:channel_layouts=stereo,"
         f"apad=whole_len={frames},atrim=end_sample={frames}[accompaniment]"
