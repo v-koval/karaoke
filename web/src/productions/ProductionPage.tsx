@@ -2,8 +2,9 @@ import { useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { getProduction, type Production } from '../api/productions'
-import { useOptionalAuth } from '../auth/AuthProvider'
+import { STAFF_ROLES, useOptionalAuth } from '../auth/AuthProvider'
 import { JobProgress } from './JobProgress'
+import { ReprocessPanel } from './ReprocessPanel'
 import { formatDateTime, LANGUAGE_LABELS } from './labels'
 
 // Statuses whose production has a current revision that can be edited.
@@ -20,6 +21,9 @@ export function ProductionPage() {
   // initially loaded production; a slower initial response never overwrites
   // a newer polled status (see newestStatus).
   const [live, setLive] = useState<{ status: string; updatedAt?: string } | null>(null)
+  const [progressKey, setProgressKey] = useState(0)
+  const [reprocessFailed, setReprocessFailed] = useState(false)
+  const isStaff = auth?.state.status === 'authenticated' && STAFF_ROLES.includes(auth.state.user.role)
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -57,16 +61,23 @@ export function ProductionPage() {
           </p>
           {EDITABLE.has(status) && (
             <p className="card notice" role="note">
-              {status === 'needs_editing' ? 'Черновик готов к редактированию. ' : ''}
+              {status === 'needs_editing' ? (reprocessFailed ? 'Повторная обработка не удалась, текущая версия сохранена. ' : 'Черновик готов к редактированию. ') : ''}
               <Link to={`/productions/${encodeURIComponent(production.id)}/editor`}>Открыть редактор</Link>
             </p>
+          )}
+          {production.source_id && isStaff && (
+            <ReprocessPanel productionId={production.id} onStarted={() => setProgressKey((k) => k + 1)} />
           )}
         </>
       )}
       {!error && (
         <JobProgress
+          key={progressKey}
           productionId={id}
-          onStatus={(s, updatedAt) => setLive({ status: s, updatedAt })}
+          onStatus={(s, updatedAt, failed) => {
+            setLive({ status: s, updatedAt })
+            setReprocessFailed(!!failed)
+          }}
         />
       )}
     </div>

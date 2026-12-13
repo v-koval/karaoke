@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { ApiError, isAbort } from '../api/client'
-import { cancelJob, isActiveJob, loadProgress, retryJob, TRACKED_KINDS, type Job, type ProgressSnapshot } from '../api/jobs'
+import { cancelJob, isActiveJob, loadProgress, PIPELINE_KINDS, retryJob, TRACKED_KINDS, type Job, type ProgressSnapshot } from '../api/jobs'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import { formatElapsed, JOB_STATUS_LABELS, STAGE_LABELS, statusLabel } from './labels'
 
@@ -18,7 +18,7 @@ interface Props {
   /** Called on 401; defaults to the AuthProvider's session expiry. */
   onUnauthorized?: () => void
   /** Called with every polled production status (e.g. to offer the editor once processing ends). */
-  onStatus?: (status: string, updatedAt?: string) => void
+  onStatus?: (status: string, updatedAt?: string, reprocessFailed?: boolean) => void
 }
 
 type Problem = 'offline' | 'server' | 'forbidden' | 'not_found' | null
@@ -35,6 +35,11 @@ const defaultActions: JobActions = { cancel: cancelJob, retry: retryJob }
 /** Polls only while the production is being processed or rendered. */
 function isPolling(s: ProgressSnapshot): boolean {
   return s.status === 'processing' || s.status === 'rendering' || (!!s.job && isActiveJob(s.job))
+}
+
+/** A failed pipeline job on an editable production: a failed reprocess that left the current version in place. */
+export function isFailedReprocess(s: ProgressSnapshot): boolean {
+  return s.status === 'needs_editing' && s.job?.status === 'failed' && PIPELINE_KINDS.includes(s.job.kind)
 }
 
 function actionErrorText(err: unknown): string {
@@ -70,7 +75,7 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
         if (stopped) return
         setSnap(next)
         setProblem(null)
-        statusCallback.current?.(next.status, next.updatedAt)
+        statusCallback.current?.(next.status, next.updatedAt, isFailedReprocess(next))
         if (isPolling(next)) timer = setTimeout(poll, POLL_INTERVAL_MS)
       } catch (err) {
         if (stopped || isAbort(err)) return
@@ -118,6 +123,7 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
   const canCancel = snap ? (snap.canCancel ?? (!!job && isActiveJob(job))) : false
   const elapsed = job ? formatElapsed(job.created_at, job.completed_at ?? job.updated_at) : null
   const warnings = Array.isArray(job?.warnings) ? job!.warnings : []
+  const reprocessFailed = !!snap && isFailedReprocess(snap)
   const stages = (snap?.jobs ?? []).filter((j) => TRACKED_KINDS.has(j.kind))
 
   return (
@@ -128,17 +134,23 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
       {!snap && !problem && <p className="muted">Загрузка состояния…</p>}
       {snap && (
         <>
-          <p className={`job-status status-${snap.status}`}>{statusLabel(snap.status, snap.progress)}</p>
-          <div
-            className="progress"
-            role="progressbar"
-            aria-label="Прогресс этапа"
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={snap.progress}
-          >
-            <div className="progress-fill" style={{ width: `${Math.max(0, Math.min(100, snap.progress))}%` }} />
-          </div>
+          {reprocessFailed ? (
+            <p className="job-status status-failed">Повторная обработка не удалась, текущая версия сохранена</p>
+          ) : (
+            <>
+              <p className={`job-status status-${snap.status}`}>{statusLabel(snap.status, snap.progress)}</p>
+              <div
+                className="progress"
+                role="progressbar"
+                aria-label="Прогресс этапа"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={snap.progress}
+              >
+                <div className="progress-fill" style={{ width: `${Math.max(0, Math.min(100, snap.progress))}%` }} />
+              </div>
+            </>
+          )}
           {job && (
             <ul className="job-facts">
               <li>Этап: {STAGE_LABELS[job.kind] ?? job.kind}</li>

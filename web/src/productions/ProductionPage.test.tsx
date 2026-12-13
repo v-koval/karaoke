@@ -1,10 +1,11 @@
-import { render, screen } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
 import { routes } from '../App'
 import { stubCanvas } from '../editor/testCanvas'
 import { makeRevision, PRODUCTION } from '../editor/testFixtures'
-import { json, stubFetch } from '../test/fetchRoutes'
+import { callsTo, json, stubFetch } from '../test/fetchRoutes'
 
 const production = (status: string) => ({
   id: PRODUCTION, title: 'Калинка', artist: 'Народная', language: 'ru', status, created_by: 'u1', source_id: null,
@@ -103,5 +104,63 @@ describe('ProductionPage', () => {
     expect(await screen.findByText('Ревизия 1 · версия 1')).toBeInTheDocument()
     expect(screen.getByRole('navigation', { name: 'Основная навигация' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Редактор: Калинка' })).toBeInTheDocument()
+  })
+
+  describe('reprocess', () => {
+    const OPTIONS = { whisper_model: { default: 'medium', allowed: ['medium'] }, demucs_model: { default: 'htdemucs', allowed: ['htdemucs'] },
+      score_transcriber: { default: 'basic_pitch', allowed: ['basic_pitch'] } }
+    const job = (over: Record<string, unknown>) => ({
+      id: 'j1', production_id: PRODUCTION, revision_id: null, kind: 'transcribe_score', status: 'succeeded', progress: 100, attempts: 1, max_attempts: 3,
+      available_at: '2026-11-25T10:00:00Z', lease_owner: null, lease_expires_at: null, heartbeat_at: null, warnings: null, error: null, output: null,
+      created_at: '2026-11-25T10:00:00Z', updated_at: '2026-11-25T10:00:30Z', completed_at: '2026-11-25T10:00:30Z', ...over,
+    })
+    function renderAs(role: string, sourceId: string | null, jobs: unknown[] = []) {
+      const mock = stubFetch({
+        'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role } },
+        [`GET /v1/productions/${PRODUCTION}`]: { status: 200, body: { ...production('needs_editing'), source_id: sourceId } },
+        'GET /v1/jobs': { status: 200, body: { items: jobs } },
+        'GET /v1/pipeline/options': { status: 200, body: OPTIONS },
+        [`POST /v1/productions/${PRODUCTION}/reprocess`]: { status: 202, body: job({ status: 'queued' }) },
+      })
+      render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}`] })} />)
+      return mock
+    }
+
+    it('offers the panel to an editor when the production has a source', async () => {
+      renderAs('editor', 'src-1')
+      expect(await screen.findByRole('button', { name: 'Повторная обработка' })).toBeInTheDocument()
+    })
+
+    it('hides the panel without a source', async () => {
+      renderAs('editor', null)
+      await screen.findByRole('heading', { name: 'Калинка' })
+      expect(screen.queryByRole('button', { name: 'Повторная обработка' })).toBeNull()
+    })
+
+    it('hides the panel from a participant', async () => {
+      renderAs('participant', 'src-1')
+      expect(await screen.findByRole('alert')).toHaveTextContent('Нет доступа')
+      expect(screen.queryByRole('button', { name: 'Повторная обработка' })).toBeNull()
+    })
+
+    it('restarts progress polling after a start', async () => {
+      const mock = renderAs('editor', 'src-1')
+      await userEvent.click(await screen.findByRole('button', { name: 'Повторная обработка' }))
+      const start = await screen.findByRole('button', { name: 'Запустить' })
+      await waitFor(() => expect(callsTo(mock, 'GET', '/v1/jobs')).toHaveLength(1))
+      await userEvent.click(start)
+      await screen.findByText(/Повторная обработка запущена/)
+      await waitFor(() => expect(callsTo(mock, 'GET', '/v1/jobs')).toHaveLength(2))
+    })
+
+    it('shows a failed reprocess of an editable production without a full progress bar', async () => {
+      renderAs('editor', 'src-1', [job({ status: 'failed', error: { code: 'worker_error', message: 'Сбой модели' } })])
+      expect(await screen.findByText('Повторная обработка не удалась, текущая версия сохранена')).toBeInTheDocument()
+      expect(screen.getByText('Сбой модели')).toBeInTheDocument()
+      expect(screen.queryByRole('progressbar')).toBeNull()
+      expect(screen.queryByText(/Черновик готов к редактированию/)).toBeNull()
+      expect(screen.getByRole('link', { name: 'Открыть редактор' })).toBeInTheDocument()
+      expect(screen.queryByRole('button', { name: 'Повторить' })).toBeNull()
+    })
   })
 })
