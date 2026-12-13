@@ -140,9 +140,88 @@ title and artist in DejaVu Sans. Nothing is sent to external services.
   from system folders).
 - DejaVu Sans covers Latin and Cyrillic. Characters it lacks (CJK, emoji) are
   drawn as empty boxes on the generated cover; upload a cover for such titles.
-- The API's `RENDERER_VERSION` default is `karaoke-render-2` (generated covers).
-  Rendering an unchanged revision again builds a new package; published
-  packages keep their covers.
+- The API's `RENDERER_VERSION` default is `karaoke-render-3` (generated and
+  overlay covers, frame background). Rendering an unchanged revision again
+  builds a new package; published packages keep their covers.
+- `cover_style` of the visualizer document (`image`, the default, or `overlay`)
+  decides how a chosen cover is drawn. `image` letterboxes the picture onto the
+  theme background, as before. `overlay` (only with a `cover_asset`; ignored
+  without one) fills the 720x720 `cover.jpg` with the picture (centre crop),
+  darkens it with a theme-colour scrim, and draws the same wave and
+  title/artist block as the generated cover on top, over a soft theme-colour
+  shadow that keeps them legible on bright pictures. For an audio source the
+  video frame background is the same picture, blurred and tinted; it is a
+  working file of the render job and is not part of the package. Source
+  videos keep their own picture.
+- The worker decodes a cover for `overlay` only as JPEG or PNG, with a 40 MP
+  pixel limit; transparency is flattened onto the theme background. An
+  unreadable image fails the render with `encode_failed`.
+- A found Openverse picture carries a credit line («author · CC BY 2.0») drawn
+  at the bottom-right of `cover.jpg` and of the video frame. When it is too
+  long only the author part is shortened; the licence is always kept. Album
+  covers and uploads have no credit line.
+
+## Background image search
+
+An editor can look for a picture that fits the song and use it as the cover
+and, for audio sources, as the video background. It is off by default.
+
+**Setting.** `IMAGE_SEARCH_ENABLED` (API; `true` or `false`, default `false`;
+Compose variable `KARAOKE_IMAGE_SEARCH_ENABLED`). Disabled: `GET
+/v1/image-search/status` answers `{"enabled": false}`, search and pick answer
+`404 image_search_disabled`, and the editor hides the «Найти фон» button.
+Restart the API after changing it.
+
+**Privacy.** Nothing is looked up automatically. Only when an editor presses
+«Найти фон» does the API server send the production's title and artist to
+MusicBrainz (and Cover Art Archive) and Deezer, and the title alone to
+Openverse, with the generic `User-Agent: karaoke-editor/1 (+local)`. Audio,
+lyrics and user data never leave. The browser never contacts these hosts: the
+API fetches the thumbnails and inlines them as `data:` URLs in the response,
+and downloads the chosen full image itself.
+
+**Endpoints** (editor of the production, or admin; 401 `unauthenticated`
+otherwise):
+
+- `GET /v1/image-search/status` returns `{"enabled": bool}`.
+- `POST /v1/productions/{id}/background-search` (body `{}`) returns
+  `{"album": [...], "by_title": [...]}`, up to four candidates per group
+  (`token`, `source`, `thumbnail`, `width`, `height`, `title`, `credit`,
+  `license`, `landing_url`). Sources run one after another within a 20 s
+  budget: MusicBrainz with Cover Art Archive, Deezer (album covers), then
+  Openverse (by title). A failing source is skipped; when all fail the answer
+  is `502 image_search_unavailable`.
+- `POST /v1/productions/{id}/background-pick` (`{"token": "..."}`) downloads
+  the full image, checks it like an uploaded cover (JPEG/PNG, same size
+  limits), stores it as a cover asset of the production and records its source
+  (`GET /v1/productions/{id}/covers` then shows a `source` object). The editor
+  sets `cover_asset` and `cover_style: "overlay"`. 201 for a new asset, 200
+  when the same bytes were already stored; the Openverse attribution is kept
+  when the same bytes are picked again from another source.
+
+Error codes: `image_search_disabled` 404, `not_found` 404, `rate_limited` 429
+(with `Retry-After`), `image_search_unavailable` 502, `invalid_token` 400,
+`invalid_image` 422, `image_too_large` 422, `image_download_failed` 502.
+Tokens last 30 minutes and are signed with a key generated at API start, so a
+token is lost when the API restarts; the editor then searches again.
+
+**Fetcher security.** Every outgoing request of this feature (search APIs,
+thumbnails, full images) goes through one fetcher: `https` on port 443 only, no
+credentials in the URL, no proxy from the environment, no cookies. The dialled
+address must be a public unicast address (loopback, private, link-local,
+multicast, CGNAT and IPv4-mapped forms of these are refused, and NAT64
+addresses are refused too), which also defeats DNS rebinding. At most 5
+redirects, each checked again. Response bodies are bounded; oversize is an
+error, never truncated data.
+
+Openverse thumbnails are requested with `?compressed=true` and accepted only
+as JPEG/PNG/WebP up to 256 KiB. A thumbnail that takes more than 4 s is
+skipped, and a source stops fetching thumbnails after its first timeout, so a
+slow host cannot use up the 20 s budget. The overlay cover style and the frame
+background are described in [Generated covers](#generated-covers).
+
+Licences and terms of the services: see
+[docs/model-licenses.md](model-licenses.md#background-pictures-and-covers).
 
 ## Accompaniment modes
 
@@ -193,6 +272,10 @@ rerun Demucs. Cancellation, expiry and failed verification publish no package.
 | Pipeline models | Whisper `small`, Demucs `htdemucs`; score transcriber `basic_pitch` (default), `mr_mt3` (experimental), `stem_ensemble` (per-stem Basic Pitch on six Demucs stems, Beat This! beat grid and the in-house drum classifier; requires `KARAOKE_DEMUCS_MODEL=htdemucs_6s`, the API refuses to start otherwise) | `KARAOKE_ASR_WHISPER_MODEL`, `KARAOKE_DEMUCS_MODEL`, `KARAOKE_SCORE_TRANSCRIBER` (API: copied into each new pipeline's job parameters; the job outputs record the model used) |
 | Reprocess model choices | Just the defaults above | `KARAOKE_PIPELINE_WHISPER_MODELS`, `KARAOKE_PIPELINE_DEMUCS_MODELS`, `KARAOKE_PIPELINE_SCORE_TRANSCRIBERS` (API; comma-separated lists an editor may pick from when reprocessing a song; blank keeps only the default, each list always contains its default; `stem_ensemble` in the transcriber list requires `htdemucs_6s` in the Demucs list). List only models the worker image can run |
 | Beat This! checkpoint | `final0.ckpt`, pinned by SHA-256, downloaded once (300 s limit) from the official CPJKU URL into `/models/beat-this` (the `model-cache` volume) on the first `stem_ensemble` job | `KARAOKE_BEAT_THIS_CACHE_DIR` (worker, `/models/beat-this` in the image), `KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S`; to run offline, place the verified file at `<cache>/<sha256>/final0.ckpt` (see docs/model-licenses.md) |
+| Background image search | Off | `KARAOKE_IMAGE_SEARCH_ENABLED` (API). See [Background image search](#background-image-search) |
+| Image search rate | 1 search per user per 5 s; at most 2 concurrent picks (429 `rate_limited`, `Retry-After: 2`) | fixed |
+| Image search budget | 20 s per search; 4 s per thumbnail; thumbnail ≤ 256 KiB (JPEG/PNG/WebP); full image ≤ 10 MiB; JSON ≤ 2 MiB; MusicBrainz requests spaced ≥ 1.1 s | fixed |
+| Image search tokens | Valid 30 min; lost on API restart | fixed |
 | Reference lyrics search | Off; LRCLIB at `https://lrclib.net` | `KARAOKE_LYRICS_SEARCH_ENABLED`, `KARAOKE_LYRICS_SEARCH_URL` (API). When on, the editor's «Найти в LRCLIB» button makes the API send the production title and artist, and nothing else, to that URL (8 s timeout, 2 MB response cap, one search per user per 2 s). Without the button nothing is sent; pasting lyrics by hand always works |
 
 A timed-out stage is killed and fails with a structured error; nothing loops

@@ -20,7 +20,7 @@ private bucket. The ZIP has the same relative paths with `manifest.json` first.
 | Path | MIME | Content |
 | --- | --- | --- |
 | `manifest.json` | `application/json` | The versioned manifest. It is not listed in its own `files` array. |
-| `cover.jpg` | `image/jpeg` | Square 720×720 cover: the revision's cover asset letterboxed onto the theme background, or a generated cover — a gradient from the theme background, a ring of rays following the loudness of the accompaniment, and the title and artist (DejaVu Sans). |
+| `cover.jpg` | `image/jpeg` | Square 720×720 cover: the revision's cover asset letterboxed onto the theme background (`cover_style` `image`, the default) or, with `cover_style` `overlay`, filling the square under a theme-colour scrim with the wave, title and artist drawn on top (and an Openverse credit line at the bottom-right), or a generated cover — a gradient from the theme background, a ring of rays following the loudness of the accompaniment, and the title and artist (DejaVu Sans). |
 | `audio/accompaniment.flac` | `audio/flac` | Lossless 44.1 kHz stereo 16-bit accompaniment, exactly `round(duration_ms × 44.1)` frames. Format 1 is FluidSynth score audio; format 2 is the canonical drums/bass/other mix. |
 | `audio/accompaniment.m4a` | `audio/mp4` | The same accompaniment, AAC 192 kbit/s, `+faststart`. |
 | `video/final.mp4` | `video/mp4` | One H.264 video stream and one AAC 192 kbit/s 44.1 kHz stereo accompaniment stream, `+faststart`. Video sources keep only their picture; audio sources get a generated 1280×720 30 fps theme visualizer. Neither format maps the source's audio stream into the final video. |
