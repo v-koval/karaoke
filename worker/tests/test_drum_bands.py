@@ -159,6 +159,26 @@ def test_hats_on_every_eighth_survive_kicks_with_click():
     assert len(found[42]) == 16 and matched(found[42], [100 + 250 * j for j in range(16)])
 
 
+def test_low_tuned_snare_body_does_not_become_kicks():
+    # A snare with a 150-190 Hz body spills about -5 dB into the kick band: kick on 1 and 3,
+    # snare on 2 and 4 at 90 bpm must give no kicks on 2 and 4.
+    beat = 60 / 90
+    y = np.zeros(int(12 * beat * SR + SR))
+    body = (np.sin(2 * np.pi * 150 * T) + np.sin(2 * np.pi * 190 * T)) * 0.3 * np.exp(-T / 0.05)
+    kicks, snares = [], []
+    for q in range(12):
+        at = 0.2 + q * beat
+        if q % 2:
+            place(y, body + noise(200, 16000, 0.07, q), at, 0.7)
+            snares.append(int(at * 1000))
+        else:
+            place(y, real_kick(q, click_db=-18), at, 0.9)
+            kicks.append(int(at * 1000))
+    found = by_pitch(y)
+    assert len(found[38]) == 6 and matched(found[38], snares)
+    assert len(found[36]) == 6 and matched(found[36], kicks), found[36]
+
+
 def test_quiet_hats_under_a_loud_kick_are_detected():
     y = np.zeros(5 * SR)
     for i in range(8):
@@ -283,7 +303,7 @@ def test_describe_lists_the_tuning():
     d = drum_bands.describe()
     assert d["version"] == drum_bands.VERSION
     assert d["bands"] == {"36": [30.0, 150.0], "38": [1500.0, 5000.0], "42": [7000.0, 16000.0]}
-    assert d["version"] == 2 and d["hat_snare_window_ms"] == 30
+    assert d["version"] == 3 and d["hat_snare_window_ms"] == 30
     assert set(d["thresholds"]) == set(d["min_gap_ms"]) == {"36", "38", "42"}
     for key in ("sample_rate", "n_fft", "hop", "peak_radius", "compression", "scale_floor", "band_floor",
                 "onset_bias_ms", "spill_window_ms", "leak_quantile", "spill_margin", "spill_cap",

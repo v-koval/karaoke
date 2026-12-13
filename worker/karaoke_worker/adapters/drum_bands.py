@@ -14,13 +14,17 @@ Two per-song gates then remove spill from another drum (the "masker"):
 * Spill (every ordered pair of bands, e.g. a kick's beater click 12-25 dB below the body in
   the snare and hat bands). A pick within SPILL_WINDOW_MS of a masker pick is compared, by
   its band-to-masker-band energy ratio at that masker pick, with the masker's own spill: the
-  LEAK_QUANTILE percentile of that ratio over all masker picks, capped at SPILL_CAP so that
-  a song where every masker hit carries a real hit still has a spill estimate. The pick is
-  kept if the ratio is at least SPILL_MARGIN times the spill, or if its band energy looks
-  like the song's typical hit of its class away from that masker (TYPICAL_RANGE times the
-  median; this keeps hats played on every kick). A class with no hit of its own away from
-  the masker also needs a ratio of at least LONE_MIN_RATIO, since spill varies widely from
-  hit to hit. So a kick-only passage gives only kicks, and snares that always coincide with
+  LEAK_QUANTILE percentile of that ratio over all masker picks. The pick is kept if the
+  ratio is at least SPILL_MARGIN times the spill, or if its band energy looks like the
+  song's typical hit of its class away from that masker (TYPICAL_RANGE times the median;
+  this keeps hats played on every kick). For a class with no hit of its own away from the
+  masker the spill estimate is capped at SPILL_CAP (every masker hit may carry a real hit,
+  as in strict unison), and the ratio must also be at least LONE_MIN_RATIO, since spill
+  varies widely from hit to hit. A first pass caps every spill estimate, so that a real
+  snare is not lost to its own bleed picked in the hat band; a second pass gates the
+  survivors against the surviving maskers and caps only classes without hits of their own,
+  since a low-tuned snare spills about -5 dB into the kick band and a cap would let all of
+  that spill through. So a kick-only passage gives only kicks, and snares that always coincide with
   kicks are kept only if their energy is within about 14 dB of the kick's in their band.
 * Snare bleed: a hi-hat within HAT_SNARE_WINDOW_MS of a snare is dropped unless it is
   strong, judged against the song's typical hat (the median hat-band energy of hats away
@@ -30,7 +34,9 @@ Two per-song gates then remove spill from another drum (the "masker"):
   percentile over the song's snares) and its energy, bleed subtracted, is at least
   HAT_STRONG typical hats (an accent). A broadband snare bleeds about 10 dB louder into the
   hat band than normal hats and its bleed ratio varies by under 2 dB, so its bleed fails
-  both tests; normal hats played on such a snare are dropped with it.
+  both tests; normal hats played on such a snare are dropped with it. Hats that only ever
+  land on snares have no typical hat to compare with, and the bleed estimate then includes
+  them, so they are all dropped.
 
 No model weights are involved.
 """
@@ -44,7 +50,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from .base import StageError
 
-VERSION = 2
+VERSION = 3
 SAMPLE_RATE = 44100
 N_FFT = 2048
 HOP = 441  # 10 ms
@@ -177,16 +183,7 @@ def _typical(picks, energy, maskers, window) -> float | None:
     return float(np.median(away)) if away else None
 
 
-def suppress_spill(hits: dict[int, list[tuple[int, float]]], energies: dict[int, np.ndarray],
-                   frame_ms: float = FRAME_MS) -> dict[int, list[tuple[int, float]]]:
-    """Drop picks (frame, strength) that are only another drum's spill into their band.
-
-    For every ordered pair of bands, a target pick within SPILL_WINDOW_MS of a masker pick is
-    kept if the target-to-masker energy ratio at that masker pick is at least SPILL_MARGIN
-    times the masker's spill ratio, or if its energy looks like the song's typical target hit
-    away from that masker. Maskers are the picks before gating.
-    """
-    window = int(round(SPILL_WINDOW_MS / frame_ms))
+def _gate_spill(hits, energies, window: int, always_cap: bool):
     out = {}
     for target, picks in hits.items():
         kept = list(picks)
@@ -197,9 +194,10 @@ def suppress_spill(hits: dict[int, list[tuple[int, float]]], energies: dict[int,
             if not maskers:
                 continue
             typical = _typical(picks, energies[target], maskers, window)
-            threshold = SPILL_MARGIN * min(ref, SPILL_CAP)
             if typical is None:  # no hit of its own away from the masker: spill spreads widely
-                threshold = max(threshold, LONE_MIN_RATIO)
+                threshold = max(SPILL_MARGIN * min(ref, SPILL_CAP), LONE_MIN_RATIO)
+            else:
+                threshold = SPILL_MARGIN * (min(ref, SPILL_CAP) if always_cap else ref)
             survivors = []
             for i, s in kept:
                 m = _nearest(maskers, i, window)
@@ -209,6 +207,22 @@ def suppress_spill(hits: dict[int, list[tuple[int, float]]], energies: dict[int,
             kept = survivors
         out[target] = kept
     return out
+
+
+def suppress_spill(hits: dict[int, list[tuple[int, float]]], energies: dict[int, np.ndarray],
+                   frame_ms: float = FRAME_MS) -> dict[int, list[tuple[int, float]]]:
+    """Drop picks (frame, strength) that are only another drum's spill into their band.
+
+    For every ordered pair of bands, a target pick within SPILL_WINDOW_MS of a masker pick is
+    kept if the target-to-masker energy ratio at that masker pick is at least SPILL_MARGIN
+    times the masker's spill ratio, or if its energy looks like the song's typical target hit
+    away from that masker. Two passes: the first caps every spill estimate at SPILL_CAP, so
+    a real hit is not lost to its own spill picked in another band; the second gates the
+    survivors against the surviving maskers and caps only classes without hits of their own,
+    so a loud spill (a low-tuned snare in the kick band) is not let through by the cap.
+    """
+    window = int(round(SPILL_WINDOW_MS / frame_ms))
+    return _gate_spill(_gate_spill(hits, energies, window, True), energies, window, False)
 
 
 def suppress_hats(hits: dict[int, list[tuple[int, float]]], energies: dict[int, np.ndarray],
@@ -259,13 +273,11 @@ def _load(path: Path):
 def drum_notes(path: Path, *, duration_ms: int) -> list[dict]:
     """Velocity 40..120 by strength relative to the VELOCITY_QUANTILE pick of the same class."""
     y, sr = _load(path)
-    hits = detect(y, sr)
+    hits = [h for h in detect(y, sr) if 0 <= h[0] < duration_ms]
     top = {p: float(np.percentile([s for _, q, s in hits if q == p], VELOCITY_QUANTILE))
            for p in {p for _, p, _ in hits}}
     notes = []
     for t, pitch, strength in hits:
-        if t < 0 or t >= duration_ms:
-            continue
         rel = strength / top[pitch] if top[pitch] > 0 else 0.0
         velocity = int(round(40 + 80 * min(1.0, max(0.0, rel))))
         notes.append({"pitch": pitch, "start_ms": t, "duration_ms": min(DRUM_NOTE_MS, duration_ms - t),
