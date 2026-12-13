@@ -495,8 +495,10 @@ RETURNING `+coverCols, a.ProductionID, a.FinalKey, a.MIME, a.Size, a.SHA256), &c
 	if err != nil {
 		return CoverResult{}, err
 	}
-	// The row's key is the final key itself (never a browser upload target);
-	// a leftover row of a deleted asset under that key is re-pointed.
+	// The row's key is the final key itself (never a browser upload target).
+	// The ON CONFLICT branch is defensive: the NOT EXISTS guard already skips
+	// assets that have bounds, so it only re-points a leftover row under this
+	// key whose asset_id became NULL (its asset was deleted).
 	if _, err := tx.Exec(ctx, `
 INSERT INTO cover_uploads (id, production_id, storage_key, mime, declared_size, requested_by, expires_at,
                            consumed_at, sha256, asset_id, width, height)
@@ -507,12 +509,15 @@ ON CONFLICT (storage_key) DO UPDATE SET consumed_at = now(), sha256 = EXCLUDED.s
 		a.ProductionID, a.FinalKey, a.MIME, a.Size, a.RequestedBy, a.SHA256, c.ID, a.Width, a.Height); err != nil {
 		return CoverResult{}, err
 	}
+	// Identical bytes found on Openverse stay under that CC licence: a later
+	// pick from another source never replaces an Openverse attribution.
 	s := a.Source
 	if _, err := tx.Exec(ctx, `
 INSERT INTO cover_sources (asset_id, source, title, credit, license, landing_url)
 VALUES ($1::uuid, $2, $3, $4, $5, $6)
 ON CONFLICT (asset_id) DO UPDATE SET source = EXCLUDED.source, title = EXCLUDED.title, credit = EXCLUDED.credit,
-  license = EXCLUDED.license, landing_url = EXCLUDED.landing_url`,
+  license = EXCLUDED.license, landing_url = EXCLUDED.landing_url
+WHERE cover_sources.source <> 'openverse' OR EXCLUDED.source = 'openverse'`,
 		c.ID, s.Source, s.Title, s.Credit, s.License, s.LandingURL); err != nil {
 		return CoverResult{}, err
 	}

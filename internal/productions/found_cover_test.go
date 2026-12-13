@@ -74,7 +74,8 @@ func TestAttachFoundCoverStoresAssetAndSource(t *testing.T) {
 		t.Fatalf("source %+v", src)
 	}
 
-	// The same bytes again reuse the asset (no second Put) and upsert the source.
+	// The same bytes again reuse the asset (no second Put); a non-Openverse
+	// pick never replaces an Openverse attribution (the bytes stay under it).
 	again := foundCover(body)
 	again.Source, again.Title, again.Credit, again.License, again.Landing = "deezer", "Album", "", "", "https://example.invalid/album/2"
 	res2, err := svc.AttachFoundCover(ctx, u, p.ID, again)
@@ -109,7 +110,7 @@ func TestAttachFoundCoverStoresAssetAndSource(t *testing.T) {
 	if len(list) != 2 || list[0].ID != c.ID || list[0].Width != 4 || list[0].Height != 3 || list[1].ID != upRes.Cover.ID {
 		t.Fatalf("list %+v", list)
 	}
-	if list[0].Source == nil || *list[0].Source != (CoverSource{Source: "deezer", Title: "Album", LandingURL: "https://example.invalid/album/2"}) {
+	if list[0].Source == nil || *list[0].Source != want {
 		t.Fatalf("found source %+v", list[0].Source)
 	}
 	if list[1].Source != nil {
@@ -121,6 +122,86 @@ func TestAttachFoundCoverStoresAssetAndSource(t *testing.T) {
 	dup, err := e.svc.CompleteCoverUpload(ctx, u, p.ID, tk2.Key)
 	if err != nil || dup.Created || dup.Cover.ID != c.ID {
 		t.Fatalf("upload of found bytes %+v %v", dup, err)
+	}
+}
+
+// A later Openverse pick of bytes first found elsewhere takes over the
+// attribution; a later non-Openverse pick of Openverse bytes does not.
+func TestAttachFoundCoverOpenverseAttributionWins(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u := e.user(t, "editor")
+	p := e.production(t, u)
+	readSource := func(assetID string) CoverSource {
+		t.Helper()
+		var s CoverSource
+		if err := e.pool.QueryRow(ctx, `SELECT source, title, credit, license, landing_url FROM cover_sources WHERE asset_id = $1::uuid`, assetID).
+			Scan(&s.Source, &s.Title, &s.Credit, &s.License, &s.LandingURL); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	deezer := func(b []byte) FoundCover {
+		return FoundCover{Bytes: b, Source: "deezer", Title: "Album", Landing: "https://example.invalid/album/2"}
+	}
+	openverse := CoverSource{Source: "openverse", Title: "Picture", Credit: "Author / CC BY 4.0", License: "by", LandingURL: "https://example.invalid/picture/1"}
+
+	// Openverse then Deezer: the Openverse row stays.
+	b1 := pngBytes(t, 7, 5)
+	r1, err := e.svc.AttachFoundCover(ctx, u, p.ID, foundCover(b1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.trackCover(r1.Cover)
+	if _, err := e.svc.AttachFoundCover(ctx, u, p.ID, deezer(b1)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSource(r1.Cover.ID); got != openverse {
+		t.Fatalf("openverse then deezer: %+v", got)
+	}
+
+	// Deezer then Openverse: becomes Openverse.
+	b2 := pngBytes(t, 9, 5)
+	r2, err := e.svc.AttachFoundCover(ctx, u, p.ID, deezer(b2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.trackCover(r2.Cover)
+	if got := readSource(r2.Cover.ID); got.Source != "deezer" {
+		t.Fatalf("deezer first: %+v", got)
+	}
+	if _, err := e.svc.AttachFoundCover(ctx, u, p.ID, foundCover(b2)); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSource(r2.Cover.ID); got != openverse {
+		t.Fatalf("deezer then openverse: %+v", got)
+	}
+}
+
+// failingPutStore refuses every Put.
+type failingPutStore struct{ *storage.S3 }
+
+func (failingPutStore) Put(context.Context, string, string, []byte) error {
+	return errors.New("s3 down (injected)")
+}
+
+func TestAttachFoundCoverPutFailureStoresNothing(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	u := e.user(t, "editor")
+	p := e.production(t, u)
+	svc := NewService(e.repo, failingPutStore{e.store}, Options{MaxSourceBytes: 10 << 20})
+	if _, err := svc.AttachFoundCover(ctx, u, p.ID, foundCover(pngBytes(t, 4, 4))); err == nil {
+		t.Fatal("a failed Put must fail the attachment")
+	}
+	for _, q := range []string{
+		`SELECT count(*) FROM assets WHERE production_id = $1::uuid`,
+		`SELECT count(*) FROM cover_uploads WHERE production_id = $1::uuid`,
+		`SELECT count(*) FROM cover_sources cs JOIN assets a ON a.id = cs.asset_id WHERE a.production_id = $1::uuid`,
+	} {
+		if n := e.count(t, q, p.ID); n != 0 {
+			t.Fatalf("%s: %d", q, n)
+		}
 	}
 }
 
