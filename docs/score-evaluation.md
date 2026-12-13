@@ -205,3 +205,130 @@ All commands ran against final production HEAD
 Local command logs are under ignored `.data/score-evaluation/` with the
 `task14-` prefix. Isolated Compose projects are stopped without `-v`; the
 original Karaoke, ProdFlow and unrelated services are not touched.
+
+## stem_ensemble (2026-12)
+
+Synthetic run of the `stem_ensemble` transcriber against the `basic_pitch`
+baseline on both fixtures (`pop_backbeat`, `overlapping_ranges`). No user
+songs (`user_song_count=0`), no external API, no deployment default change:
+`basic_pitch` stays the default and `stem_ensemble` stays an explicit choice.
+The runner calls the same `pipeline.ensemble_score` code path as the
+`transcribe_score` stage (Beat This! grid, per-stem Basic Pitch presets,
+quantization, in-house drum classifier, `ensemble` layout); the baseline
+shares one `htdemucs` separation, the ensemble gets its own `htdemucs_6s`
+separation.
+
+### Setup
+
+- Code: commit `565402f` (`feat(eval): stem_ensemble in the score evaluation
+  runner`), mounted read-only over the locked worker image built from
+  `eed4387` (`PYTHONPATH=/src/worker`; site-packages untouched).
+- SoundFont: the verified FluidR3_GM, SHA-256
+  `74594e8f4250680adf590507a306655a299935343583256f3b722c48a1bc1cb0`.
+- Models: Demucs `htdemucs` and `htdemucs_6s` in the Hugging Face cache of
+  the model-cache volume; Beat This! `final0` checkpoint, SHA-256
+  `8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331`, mounted
+  read-only; Basic Pitch model from its wheel. The run itself was offline
+  (`--network none`, `HF_HUB_OFFLINE=1`); `htdemucs` had been prefetched once
+  beforehand from its official Hugging Face repository.
+- Settings: worker defaults (`DEMUCS_MODEL=htdemucs` for the baseline,
+  `htdemucs_6s` for the ensemble, `other_program=0`, presets/grid/classifier
+  versions as pinned in the code).
+
+Command (Git Bash on Windows; `<repo>` is the checkout, `<out>` an empty
+local directory that becomes `.data/score-evaluation` inside the container,
+`<ckpt>` the verified Beat This! checkpoint, `<sf2>` the SoundFont):
+
+```sh
+MSYS_NO_PATHCONV=1 docker run --rm --network none \
+  -v '<repo>/scripts:/src/scripts:ro' -v '<repo>/worker:/src/worker:ro' \
+  -v '<out>:/src/.data/score-evaluation' \
+  -v '<sf2>:/sf/FluidR3_GM.sf2:ro' \
+  -v <model-cache-volume>:/models \
+  -v '<ckpt>:/models/beat-this/8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331/final0.ckpt:ro' \
+  -e PYTHONPATH=/src/worker -e HF_HUB_OFFLINE=1 -e PYTHONDONTWRITEBYTECODE=1 \
+  <worker-image> sh -c 'cd /src && python scripts/evaluate_score_models.py --soundfont /sf/FluidR3_GM.sf2 --out /src/.data/score-evaluation/t18 --models basic_pitch stem_ensemble'
+```
+
+The whole container run (rendering, both separations and both models for
+both fixtures) took 184 s on the CPU host.
+
+### Per fixture
+
+`Wall ms` is the transcription only: separation is excluded for both models
+(the ensemble's includes Beat This!, five Basic Pitch stems, the drum
+classifier, quantization, score build and exports).
+
+| Fixture | Model | Onset F1 | Onset+offset F1 | TP | FP | FN | Octave | Wall ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| pop_backbeat | basic_pitch | 0.516556 | 0.344371 | 39 | 49 | 24 | 3 | 28064 |
+| pop_backbeat | stem_ensemble | 0.748299 | 0.517007 | 55 | 29 | 8 | 2 | 30229 |
+| overlapping_ranges | basic_pitch | 0.473373 | 0.307692 | 40 | 60 | 29 | 4 | 18235 |
+| overlapping_ranges | stem_ensemble | 0.577320 | 0.412371 | 56 | 69 | 13 | 4 | 32738 |
+
+The ensemble's Beat This! tempo map was one tempo of 120.0 BPM on both
+fixtures (the reference tempo); 24 raw drum onsets per fixture; 55 and 90
+pitched notes snapped to the grid.
+
+### Global micro (both fixtures)
+
+| Model | Metric | TP | FP | FN | Octave | Precision | Recall | F1 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| basic_pitch | onset | 79 | 109 | 53 | 7 | 0.420213 | 0.598485 | 0.493750 |
+| basic_pitch | onset+offset | 52 | 136 | 80 | 0 | 0.276596 | 0.393939 | 0.325000 |
+| stem_ensemble | onset | 111 | 98 | 21 | 6 | 0.531100 | 0.840909 | 0.651026 |
+| stem_ensemble | onset+offset | 78 | 131 | 54 | 0 | 0.373206 | 0.590909 | 0.457478 |
+
+Macro onset F1: basic_pitch 0.494965, stem_ensemble 0.662809.
+
+### Families (micro, onset counts)
+
+| Family | basic_pitch TP/FP/FN | basic_pitch onset / onset+offset F1 | stem_ensemble TP/FP/FN | stem_ensemble onset / onset+offset F1 |
+|---|---:|---:|---:|---:|
+| Bass | 24/14/0 | 0.774194 / 0.677419 | 20/1/4 | 0.888889 / 0.711111 |
+| Drums | 14/30/34 | 0.304348 / 0.304348 | 48/0/0 | 1.000000 / 1.000000 |
+| Guitar | 0/0/30 | n/a / n/a | 1/18/29 | 0.040816 / 0.000000 |
+| Keyboard | 15/91/9 | 0.230769 / 0.076923 | 14/90/10 | 0.218750 / 0.062500 |
+| Other | 0/0/6 | n/a / n/a | 0/17/6 | 0.000000 / 0.000000 |
+
+### Drum classes (micro onset, both fixtures)
+
+Per GM pitch of the channel-9 tracks (`evaluation.drum_classes`; the
+references use exactly 36, 38 and 42, 16 hits each).
+
+| GM pitch | basic_pitch TP/FP/FN | basic_pitch F1 | stem_ensemble TP/FP/FN | stem_ensemble F1 |
+|---|---:|---:|---:|---:|
+| 36 kick | 14/30/2 | 0.466667 | 16/0/0 | 1.000000 |
+| 38 snare | 0/0/16 | n/a | 16/0/0 | 1.000000 |
+| 42 closed hi-hat | 0/0/16 | n/a | 16/0/0 | 1.000000 |
+
+### Gate: stem_ensemble vs basic_pitch
+
+The runner's `ensemble_gate` (the automatic metric part of the default gate,
+reported only; the default is not changed):
+
+- micro onset F1 gain **+15.727639 points** (passes the 5-point rule);
+- family onset F1 deltas: Bass +11.469534, Drums +69.565217, Keyboard
+  -1.201923 (within the 2-point allowance), Guitar n/a (new defined
+  coverage, not a failure), Other n/a;
+- `metrics_pass=false`, reason `other_onset_f1_loss_above_2_points`: Other
+  has six reference notes, the baseline predicted none (undefined F1) and
+  the ensemble predicted 17 wrong ones (F1 0), which the gate treats as a
+  failed defined comparison.
+
+### Spec targets
+
+| Target | Result | Status |
+|---|---|---|
+| Drums onset F1 above 0.30 | 1.000000 | **met** |
+| Keyboard false positives below true positives | FP 90, TP 14 | **not met** |
+| Bass onset F1 at least 0.75 | 0.888889 | **met** |
+
+The synthetic drums are clean SoundFont hits, so the perfect drum score is
+an upper bound, not a real-song expectation. The keyboard family remains
+dominated by false positives (the `htdemucs_6s` piano stem and Basic Pitch
+leakage), the guitar stem yields almost nothing on the synthetic acoustic
+guitar, and the Other stem produces wrong notes for the strings. The
+baseline numbers differ slightly from the Task 14 run above (for example
+Bass 0.774194 vs 0.750000) because this run used a newer image and
+dependency set; both models in this section ran in the same container.
