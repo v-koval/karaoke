@@ -64,6 +64,9 @@ def ensure(url: str, sha256: str, path: Path, *, what: str, timeout: float = 300
     partial = Path(name)
     try:
         with os.fdopen(fd, "wb") as handle:
+            # mkstemp creates 0600; the verified model is not secret and other
+            # local users (e.g. the evaluation runner) may read the shared cache.
+            os.chmod(partial, 0o644)
             with httpx.stream("GET", url, follow_redirects=True, timeout=min(30.0, check())) as response:
                 response.raise_for_status()
                 for chunk in response.iter_bytes(None):

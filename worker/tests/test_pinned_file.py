@@ -1,4 +1,5 @@
 import hashlib
+import os
 import threading
 
 import httpx
@@ -27,6 +28,8 @@ class FakeStream:
             raise httpx.HTTPStatusError("bad", request=httpx.Request("GET", URL), response=httpx.Response(self.status))
 
     def iter_bytes(self, size):
+        # A chunk size makes httpx buffer until it is full, which hides the deadline.
+        assert size is None, "iterate every network read so the deadline is checked"
         for chunk in self.body if isinstance(self.body, list) else [self.body]:
             self.on_chunk()
             yield chunk
@@ -161,3 +164,10 @@ def test_symlinked_cache_entry_is_removed_and_reported(tmp_path):
     with pytest.raises(StageError) as err:
         pinned_file.ensure(URL, SHA, link, what="Test model")
     assert err.value.code == "model_integrity" and not link.is_symlink() and real.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_verified_file_is_world_readable(tmp_path, monkeypatch):
+    monkeypatch.setattr(pinned_file.httpx, "stream", lambda *a, **k: FakeStream(BODY))
+    path = pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model")
+    assert path.stat().st_mode & 0o777 == 0o644
