@@ -148,6 +148,13 @@ describe('PianoRoll frame', () => {
     expect(buttons[0]).toHaveTextContent('Отменить')
   })
 
+  it('scrolls the roll with the wheel over the keyboard', () => {
+    setup()
+    const before = (screen.getByLabelText('Прокрутка по высоте') as HTMLInputElement).value
+    fireEvent.wheel(screen.getByTestId('roll-keys'), { deltaY: 120 })
+    expect((screen.getByLabelText('Прокрутка по высоте') as HTMLInputElement).value).not.toBe(before)
+  })
+
   it('keeps the keyboard help collapsed but describing the canvas', () => {
     const { canvas } = setup()
     const help = screen.getByText('Подсказки по управлению').closest('details')!

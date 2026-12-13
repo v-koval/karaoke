@@ -60,4 +60,20 @@ describe('TempoEditor table', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Добавить темп' }))
     expect(dispatch).toHaveBeenLastCalledWith({ type: 'tempo/added', timeMs: 120_000, bpm: 90 })
   })
+
+  it('ignores the same time typed in another format', () => {
+    const dispatch = setup()
+    commit('Время темпа 2', '73800')
+    expect(dispatch).not.toHaveBeenCalled()
+    expect(screen.getByLabelText('Время темпа 2')).toHaveValue('1:13.800')
+  })
+
+  it('clears the add form after adding', () => {
+    setup()
+    fireEvent.change(screen.getByLabelText('Время нового темпа'), { target: { value: '2:00' } })
+    fireEvent.change(screen.getByLabelText('BPM нового темпа'), { target: { value: '90' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Добавить темп' }))
+    expect(screen.getByLabelText('Время нового темпа')).toHaveValue('')
+    expect(screen.getByLabelText('BPM нового темпа')).toHaveValue(null)
+  })
 })

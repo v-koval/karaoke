@@ -45,6 +45,7 @@ export function NumberField({
       hideLabel={hideLabel}
       inputProps={{ type: 'number', min, max, step, inputMode: integer ? 'numeric' : 'decimal' }}
       value={String(value)}
+      normalize={(raw) => (raw.trim() === '' || Number.isNaN(Number(raw)) ? raw : String(Number(raw)))}
       onCommit={(raw) => {
         const n = raw.trim() === '' ? Number.NaN : Number(raw)
         if (integer) {
@@ -108,6 +109,10 @@ export function TimeField({
       hideLabel={hideLabel}
       inputProps={{ type: 'text', inputMode: 'decimal', spellCheck: 'false', autoComplete: 'off' }}
       value={formatTime(value)}
+      normalize={(raw) => {
+        const ms = parseTime(raw)
+        return ms === null ? raw : formatTime(ms)
+      }}
       onCommit={(raw) => {
         const ms = parseTime(raw)
         if (ms === null) return TIME_FORMAT_ERROR
@@ -125,11 +130,14 @@ function DraftField({
   hideLabel,
   inputProps,
   commitEmpty,
+  normalize,
   onCommit,
 }: BaseProps & {
   value: string
   inputProps: Record<string, string | number>
   commitEmpty?: boolean
+  /** Canonical text for a draft; a draft that normalizes to the current value is not committed. */
+  normalize?(raw: string): string
   onCommit(raw: string): string | null
 }) {
   const id = useId()
@@ -144,6 +152,12 @@ function DraftField({
 
   const commit = () => {
     if (draft === value && !(commitEmpty && value === '')) {
+      setError(null)
+      return
+    }
+    if (normalize && normalize(draft) === value) {
+      // The same value typed differently (e.g. 73800 for 1:13.800): show it canonically, no edit.
+      setDraft(value)
       setError(null)
       return
     }

@@ -87,6 +87,7 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
   const track = score.tracks.find((t) => t.id === activeTrackId)
   const notes = useMemo(() => track?.notes ?? [], [track])
   const ordered = useMemo(() => notes.slice().sort((a, b) => a.start_ms - b.start_ms || a.pitch - b.pitch), [notes])
+  const beats = useMemo(() => beatTimes(score), [score])
   const selectedIds = useMemo(
     () => new Set(selection.filter((r) => r.trackId === activeTrackId).map((r) => r.noteId)),
     [selection, activeTrackId],
@@ -103,9 +104,11 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
 
   // Wheel scrolls (Shift: horizontal) and Ctrl/Cmd+wheel zooms. Registered
   // natively because React wheel listeners are passive.
+  // Also over the keyboard and ruler, so the page does not scroll under the roll's edges.
   useEffect(() => {
     const canvas = canvasRef.current
     if (!canvas) return
+    const targets = [canvas, keysRef.current, rulerRef.current].filter((el): el is HTMLCanvasElement => el !== null)
     const onWheel = (ev: WheelEvent) => {
       ev.preventDefault()
       if (ev.ctrlKey || ev.metaKey) {
@@ -117,8 +120,10 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
         setViewport((v) => ({ ...v, scrollX: v.scrollX + ev.deltaX, scrollY: v.scrollY + ev.deltaY }))
       }
     }
-    canvas.addEventListener('wheel', onWheel, { passive: false })
-    return () => canvas.removeEventListener('wheel', onWheel)
+    for (const el of targets) el.addEventListener('wheel', onWheel, { passive: false })
+    return () => {
+      for (const el of targets) el.removeEventListener('wheel', onWheel)
+    }
   }, [])
 
   // Scrolls so a note chosen from the keyboard is visible.
@@ -155,7 +160,6 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
       ctx.fillStyle = p % 12 === 0 ? colors.octaveLine : colors.rowLine
       ctx.fillRect(0, y + vp.rowHeight - (p % 12 === 0 ? 1 : 0.5), width, p % 12 === 0 ? 1 : 0.5)
     }
-    const beats = beatTimes(score)
     beats.forEach((ms, i) => {
       const x = msToX(ms, vp)
       if (x < -1 || x > width + 1) return
@@ -195,7 +199,7 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
       }
     }
     ctx.globalAlpha = 1
-  }, [score, track, notes, vp, width, selectedIds, drag, activeTrackId, soloed, colors])
+  }, [score, beats, track, notes, vp, width, selectedIds, drag, activeTrackId, soloed, colors])
 
   // Pitch of the single selected note (following a drag), highlighted on the keyboard.
   const activePitch = useMemo(() => {
@@ -216,8 +220,8 @@ export function PianoRoll({ score, activeTrackId, selection, onSelect, dispatch,
   useEffect(() => {
     const canvas = rulerRef.current
     const ctx = canvas?.getContext('2d')
-    if (canvas && ctx) drawRuler(ctx, canvas, beatTimes(score), vp, width, score.duration_ms, colors)
-  }, [score, vp, width, colors])
+    if (canvas && ctx) drawRuler(ctx, canvas, beats, vp, width, score.duration_ms, colors)
+  }, [beats, score.duration_ms, vp, width, colors])
 
   const local = (ev: { clientX: number; clientY: number }) => {
     const rect = canvasRef.current!.getBoundingClientRect()

@@ -34,6 +34,8 @@ export function TempoEditor({ score, dispatch }: TempoEditorProps) {
     if (times.has(t)) return setError(TAKEN)
     if (!(b >= MIN_BPM && b <= MAX_BPM)) return setError(BPM_ERROR)
     setError(null)
+    setTime('')
+    setBpm('')
     dispatch({ type: 'tempo/added', timeMs: t, bpm: b })
   }
 

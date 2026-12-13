@@ -1,4 +1,4 @@
-import { useEffect, useState, type RefObject } from 'react'
+import { useLayoutEffect, useState, type RefObject } from 'react'
 
 /** Piano-roll palette; values come from the --roll-* CSS variables of the active theme. */
 export interface RollColors {
@@ -48,7 +48,7 @@ export const FALLBACK_COLORS: RollColors = {
   white: '#1f1d2c',
   black: '#191723',
   rowLine: '#2a2739',
-  octaveLine: '#3a3552',
+  octaveLine: '#4a4466',
   beat: '#3a3552',
   bar: '#5a5378',
   note: '#f2b84b',
@@ -62,7 +62,7 @@ export const FALLBACK_COLORS: RollColors = {
   keyText: '#1c1a28',
   keyActive: '#f2b84b',
   rulerBg: '#262338',
-  rulerText: '#a9a3c2',
+  rulerText: '#c9c3e0',
 }
 
 export function readRollColors(el: Element): RollColors {
@@ -78,7 +78,8 @@ export function readRollColors(el: Element): RollColors {
 /** The roll palette for ref's element, re-read when the theme choice or the OS colour scheme changes. */
 export function useRollColors(ref: RefObject<Element | null>): RollColors {
   const [colors, setColors] = useState<RollColors>(FALLBACK_COLORS)
-  useEffect(() => {
+  // Layout effect: read the theme palette before the first paint, so a light page never flashes dark.
+  useLayoutEffect(() => {
     const refresh = () => {
       if (ref.current) setColors(readRollColors(ref.current))
     }
