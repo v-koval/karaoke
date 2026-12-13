@@ -391,3 +391,33 @@ def test_real_basic_pitch_on_generated_scale(tmp_path):
     assert all(first[k].read_bytes() == again[k].read_bytes() for k in first)
     print(f"  tempo {bpm} bpm {[w['code'] for w in tempo_warnings]}; exports "
           f"{ {k: p.stat().st_size for k, p in first.items()} } bytes")
+
+
+def test_options_become_cli_flags(tmp_path, stem, monkeypatch):
+    calls = []
+    monkeypatch.setattr(basic_pitch, "run_bounded", fake_cli(("bass_basic_pitch.mid",), calls))
+    monkeypatch.setattr(basic_pitch, "executable", lambda: "basic-pitch")
+    opts = basic_pitch.Options(onset_threshold=0.6, frame_threshold=0.4, minimum_note_length_ms=80.0,
+                               minimum_frequency=30.0, maximum_frequency=400.0)
+    basic_pitch.transcribe(stem, tmp_path / "out", options=opts)
+    command = calls[0]["command"]
+    assert command[3:5] == ["--save-midi", "--save-note-events"]
+    assert command[-10:] == ["--onset-threshold", "0.6", "--frame-threshold", "0.4", "--minimum-note-length", "80.0",
+                             "--minimum-frequency", "30.0", "--maximum-frequency", "400.0"]
+    assert len(command) == 15
+
+
+def test_default_command_is_unchanged_without_options(tmp_path, stem, monkeypatch):
+    calls = []
+    monkeypatch.setattr(basic_pitch, "run_bounded", fake_cli(("bass_basic_pitch.mid",), calls))
+    monkeypatch.setattr(basic_pitch, "executable", lambda: "basic-pitch")
+    basic_pitch.transcribe(stem, tmp_path / "out")
+    assert calls[0]["command"][3:] == ["--save-midi", "--save-note-events"]
+    assert len(calls[0]["command"]) == 5
+
+
+def test_partial_options_only_emit_the_given_flags_and_describe():
+    opts = basic_pitch.Options(onset_threshold=0.5, maximum_frequency=1400)
+    assert opts.args() == ["--onset-threshold", "0.5", "--maximum-frequency", "1400.0"]
+    assert opts.describe() == {"onset_threshold": 0.5, "maximum_frequency": 1400}
+    assert basic_pitch.Options().args() == [] and basic_pitch.Options().describe() == {}

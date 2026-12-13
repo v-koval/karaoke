@@ -32,6 +32,7 @@ import os
 import shutil
 import sys
 import threading
+from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 from typing import Any, Iterable
@@ -68,7 +69,31 @@ def _inside(path: Path, root: Path) -> bool:
     return True
 
 
-def transcribe(stem: Path, out_dir: Path, *, timeout: float = 1800.0, cancel_event: threading.Event | None = None) -> Path:
+@dataclass(frozen=True)
+class Options:
+    """Basic Pitch CLI thresholds; None keeps the CLI default."""
+    onset_threshold: float | None = None
+    frame_threshold: float | None = None
+    minimum_note_length_ms: float | None = None
+    minimum_frequency: float | None = None
+    maximum_frequency: float | None = None
+
+    def args(self) -> list[str]:
+        flags = (("--onset-threshold", self.onset_threshold), ("--frame-threshold", self.frame_threshold),
+                 ("--minimum-note-length", self.minimum_note_length_ms),
+                 ("--minimum-frequency", self.minimum_frequency), ("--maximum-frequency", self.maximum_frequency))
+        out: list[str] = []
+        for flag, value in flags:
+            if value is not None:
+                out += [flag, str(float(value))]
+        return out
+
+    def describe(self) -> dict:
+        return {k: v for k, v in self.__dict__.items() if v is not None}
+
+
+def transcribe(stem: Path, out_dir: Path, *, timeout: float = 1800.0, cancel_event: threading.Event | None = None,
+               options: Options | None = None) -> Path:
     """Run Basic Pitch on one stem; return the single MIDI file it wrote."""
     stem, out_dir = Path(stem).resolve(), Path(out_dir)
     if out_dir.exists() and any(out_dir.iterdir()):
@@ -79,7 +104,8 @@ def transcribe(stem: Path, out_dir: Path, *, timeout: float = 1800.0, cancel_eve
     out_dir.mkdir(parents=True, exist_ok=True)
     out_dir = out_dir.resolve()
     env = dict(os.environ, CUDA_VISIBLE_DEVICES="-1", TF_CPP_MIN_LOG_LEVEL="2")
-    command = [exe, str(out_dir), str(stem), "--save-midi", "--save-note-events"]
+    command = [exe, str(out_dir), str(stem), "--save-midi", "--save-note-events",
+               *(options.args() if options else [])]
     try:
         run_bounded(command, timeout, cancel_event, env=env)
     except StageError as exc:
