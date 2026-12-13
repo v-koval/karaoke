@@ -410,6 +410,22 @@ def test_image_style_and_old_jobs_letterbox_the_cover_without_background(api, cl
     assert "color=c=0x101828" in " ".join(visualizer_cmd(media))
 
 
+def test_overlay_frame_is_written_outside_the_package_folder(api, client, settings, media):
+    run("render_package", cover_job(api, style="overlay"), client, settings)
+    frame_path = media.frames[0]["out"]
+    assert frame_path.name == "frame.png" and "package" not in frame_path.parts
+    assert not any(p.endswith("frame.png") for p in api.puts)
+
+
+@pytest.mark.parametrize("credit", [None, 7, ["Ann"]])
+def test_non_string_cover_credit_is_invalid_input(api, client, settings, media, credit):
+    job = cover_job(api, style="overlay")
+    job.input["cover"]["credit"] = credit
+    with pytest.raises(StageError) as err:
+        run("render_package", job, client, settings)
+    assert err.value.code == "invalid_input" and media.overlays == [] and api.puts == []
+
+
 def test_unknown_cover_style_is_invalid_input(api, client, settings, media):
     with pytest.raises(StageError) as err:
         run("render_package", cover_job(api, style="zzz"), client, settings)

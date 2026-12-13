@@ -1,7 +1,9 @@
 """Generated default cover (karaoke_worker.cover)."""
 from __future__ import annotations
 
+import hashlib
 import os
+import struct
 import wave
 from pathlib import Path
 
@@ -316,3 +318,181 @@ def test_frame_background_of_an_unreadable_image_fails(tmp_path):
     with pytest.raises(StageError) as err:
         frame(tmp_path, image=bad)
     assert err.value.code == "encode_failed" and not err.value.retryable
+
+
+# ---- review follow-ups: legibility, credit, safer decoding ----
+
+# The generated cover rendered before the overlay work (commit dead8c9) with
+# these exact DejaVu files; the overlay changes must not move a single byte.
+PINNED_FONTS = {
+    cover.FONT_REGULAR: "3fdf69cabf06049ea70a00b5919340e2ce1e6d02b0cc3c4b44fb6801bd1e0d22",
+    cover.FONT_BOLD: "b184b89e3c1075f22f6b71575b6fc20d4972b3cfd3b23322ca6fd596dcaef167",
+}
+PINNED_GENERATED_COVER = "673617214536b590b2509edb9fdbcf9418c6cd4f9a08f2635a7382261590ab52"
+
+
+def _font_digest(name: str) -> str | None:
+    path = FONT_DIR / name
+    return hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+
+
+@pytest.mark.skipif(any(_font_digest(n) != h for n, h in PINNED_FONTS.items()),
+                    reason="pinned hash is for the DejaVu files shipped with matplotlib (set COVER_FONT_DIR to them)")
+def test_generated_cover_bytes_are_unchanged(tmp_path):
+    out = cover.render_cover(ramp_wav(tmp_path / "h.wav"), tmp_path / "g.jpg",
+                             visualizer={"background": "#2b1055", "foreground": "#ffffff"},
+                             title="Звезда по имени Солнце", artist="Кино", font_dir=FONT_DIR)
+    assert hashlib.sha256(out.read_bytes()).hexdigest() == PINNED_GENERATED_COVER
+
+
+def _scrim_only(x: int, y: int, src=(255, 255, 255), bg=(0x2b, 0x10, 0x55)) -> np.ndarray:
+    t = ((cover.SIZE - 1 - x) + y) / (2 * (cover.SIZE - 1))
+    a = cover.SCRIM_TOP_RIGHT + (cover.SCRIM_BOTTOM_LEFT - cover.SCRIM_TOP_RIGHT) * t
+    return np.asarray(src, dtype=np.float64) * (1 - a) + np.asarray(bg, dtype=np.float64) * a
+
+
+@needs_font
+def test_overlay_cover_shadows_the_wave_over_a_bright_image(tmp_path):
+    out = overlay(tmp_path, image=write_image(tmp_path / "white.png", color=(255, 255, 255)))
+    img = Image.open(out).convert("RGB")
+    cx, cy = cover.WAVE_CENTER
+    gap = (cover.HUB_RADIUS + cover.INNER_RADIUS - cover.RAY_WIDTH // 2) // 2  # between hub and rays
+    x, y = cx + gap, cy
+    shadowed = np.asarray(img.getpixel((x, y)), dtype=np.float64)
+    assert shadowed.sum() < 0.92 * _scrim_only(x, y).sum()  # without the shadow it equals the scrim-only value
+    far = (700, 360)  # far from any shape: scrim only
+    assert np.abs(np.asarray(img.getpixel(far)) - _scrim_only(*far)).max() <= 6
+
+
+LONG_CREDIT = "Очень Длинное Имя Автора Фотографии Из Openverse · CC BY-SA 4.0"
+
+
+@needs_font
+def test_credit_truncation_keeps_the_licence():
+    font = cover._load(FONT_DIR / cover.FONT_REGULAR, cover.CREDIT_SIZE)
+    width = cover.SIZE * cover.SCALE / 2
+    text = cover._fit_credit(LONG_CREDIT, font, width)
+    assert text.endswith("… · CC BY-SA 4.0") and text.startswith("Очень")
+    assert font.getlength(text) <= width
+    assert cover._fit_credit("Ann · CC BY 2.0", font, width) == "Ann · CC BY 2.0"
+
+
+@needs_font
+def test_credit_without_room_for_the_licence_is_ellipsized_whole():
+    font = cover._load(FONT_DIR / cover.FONT_REGULAR, cover.FRAME_CREDIT_SIZE, scale=1)
+    narrow = font.getlength("CC BY-SA")
+    text = cover._fit_credit(LONG_CREDIT, font, narrow)
+    assert text.endswith("…") and font.getlength(text) <= narrow
+    no_licence = cover._fit_credit("Очень " * 40, font, 200)
+    assert no_licence.endswith("…") and font.getlength(no_licence) <= 200
+
+
+@needs_font
+def test_overlay_and_frame_credits_end_with_the_licence(tmp_path, monkeypatch):
+    seen = []
+    real = cover._fit_credit
+    monkeypatch.setattr(cover, "_fit_credit", lambda *a: seen.append(real(*a)) or seen[-1])
+    overlay(tmp_path, credit=LONG_CREDIT)
+    frame(tmp_path, credit=LONG_CREDIT)
+    assert len(seen) == 2 and all(s.endswith(" · CC BY-SA 4.0") for s in seen)
+
+
+def test_pillow_pixel_limit_matches_the_api():
+    assert cover.MAX_COVER_PIXELS == 40_000_000 and Image.MAX_IMAGE_PIXELS == cover.MAX_COVER_PIXELS
+
+
+def _gif(path):
+    Image.new("RGB", (40, 30), RED).save(path, "GIF")
+
+
+def _bmp(path):
+    Image.new("RGB", (40, 30), RED).save(path, "BMP")
+
+
+def _truncated_jpeg(path):
+    Image.new("RGB", (400, 300), RED).save(path, "JPEG")
+    path.write_bytes(path.read_bytes()[:200])
+
+
+@pytest.mark.parametrize("make", [_gif, _bmp, _truncated_jpeg])
+def test_only_whole_jpeg_or_png_images_are_decoded(tmp_path, make):
+    src = tmp_path / "src.img"
+    make(src)
+    with pytest.raises(StageError) as err:
+        frame(tmp_path, image=src)
+    assert err.value.code == "encode_failed"
+
+
+def test_images_over_the_pixel_limit_are_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(cover, "MAX_COVER_PIXELS", 100)
+    with pytest.raises(StageError) as err:
+        frame(tmp_path, image=write_image(tmp_path / "big.png", size=(20, 20)))
+    assert err.value.code == "encode_failed"
+
+
+@pytest.mark.parametrize("exc", [struct.error("bad"), MemoryError(), Image.DecompressionBombError("bomb")])
+def test_decoder_crashes_are_encode_failed(tmp_path, monkeypatch, exc):
+    src = write_image(tmp_path / "src.png")
+
+    def boom(*a, **k):
+        raise exc
+    monkeypatch.setattr(cover.Image, "open", boom)
+    with pytest.raises(StageError) as err:
+        frame(tmp_path, image=src)
+    assert err.value.code == "encode_failed"
+
+
+BG = np.asarray((0x2b, 0x10, 0x55), dtype=np.float64)
+
+
+def frame_centre(path: Path) -> np.ndarray:
+    return region(path, (540, 260, 740, 460)).mean(axis=(0, 1))
+
+
+def test_frame_dims_the_image_with_the_theme_background(tmp_path):
+    out = frame(tmp_path, image=write_image(tmp_path / "solid.png", color=(200, 180, 20)))
+    expected = 0.45 * np.asarray((200, 180, 20)) + 0.55 * BG
+    assert np.abs(frame_centre(out) - expected).max() <= 2
+
+
+def test_sixteen_bit_greyscale_is_scaled_to_eight_bit(tmp_path):
+    src = tmp_path / "grey16.png"
+    Image.fromarray(np.full((300, 400), 32896, dtype=np.uint16)).save(src)  # 32896 / 257 = 128
+    assert Image.open(src).mode.startswith("I")
+    out = frame(tmp_path, image=src)
+    expected = 0.45 * 128 + 0.55 * BG
+    assert np.abs(frame_centre(out) - expected).max() <= 2
+
+
+def _rgba(path):
+    Image.new("RGBA", (400, 300), (255, 255, 255, 0)).save(path)
+
+
+def _la(path):
+    Image.new("LA", (400, 300), (255, 0)).save(path)
+
+
+def _palette(path):
+    img = Image.new("P", (400, 300), 1)
+    img.putpalette([0, 0, 0, 255, 255, 255] + [0] * 762)
+    img.save(path, transparency=1)
+
+
+@pytest.mark.parametrize("make", [_rgba, _la, _palette])
+def test_transparency_is_flattened_onto_the_theme_background(tmp_path, make):
+    src = tmp_path / "clear.png"
+    make(src)
+    out = frame(tmp_path, image=src)
+    assert np.abs(frame_centre(out) - BG).max() <= 2
+
+
+def test_exif_orientation_is_applied(tmp_path):
+    img = Image.new("RGB", (600, 300), (0, 0, 255))
+    img.paste((255, 0, 0), (0, 0, 300, 300))  # left half red, right half blue
+    exif = Image.Exif()
+    exif[0x0112] = 6  # rotate 90 degrees clockwise to display: left becomes top
+    src = tmp_path / "rotated.jpg"
+    img.save(src, "JPEG", exif=exif.tobytes())
+    out = Image.open(frame(tmp_path, image=src)).convert("RGB")
+    top, bottom = out.getpixel((640, 30)), out.getpixel((640, 690))
+    assert top[0] > top[2] and bottom[2] > bottom[0]

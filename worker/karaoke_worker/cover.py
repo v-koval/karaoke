@@ -18,6 +18,7 @@ from __future__ import annotations
 import colorsys
 import math
 import re
+import struct
 import wave
 from pathlib import Path
 from typing import Any, Mapping
@@ -50,6 +51,13 @@ FRAME_MARGIN = 12
 SCRIM_TOP_RIGHT, SCRIM_BOTTOM_LEFT = 0.25, 0.80
 FRAME_BLUR_RADIUS, FRAME_DIM = 24, 0.55
 FRAME_SIZE = (1280, 720)
+SHADOW_ALPHA, SHADOW_BLUR_RADIUS = 0.60, 6  # overlay cover: blur radius in px at 1x
+CREDIT_SEPARATOR = " · "  # "<author> · <licence>": only the author part is ellipsized
+IMAGE_FORMATS = ("JPEG", "PNG")  # the formats the API stores for covers
+# Same bound as the API's MaxCoverPixels (internal/productions/cover.go): Pillow
+# refuses larger images, and _open_fitted checks it before decoding.
+MAX_COVER_PIXELS = 40_000_000
+Image.MAX_IMAGE_PIXELS = MAX_COVER_PIXELS
 _COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
@@ -209,11 +217,10 @@ def _checked_colours(visualizer: Mapping[str, Any]) -> None:
             raise StageError("invalid_input", f"Cover {key} colour must be #RRGGBB", False)
 
 
-def _checked_title(title: Any, visualizer: Mapping[str, Any]) -> str:
+def _checked_title(title: Any) -> str:
     title = title.strip() if isinstance(title, str) else ""
     if not title:
         raise StageError("invalid_input", "Cover title is empty", False)
-    _checked_colours(visualizer)
     return title
 
 
@@ -241,22 +248,61 @@ def _draw_wave_and_title(img: Image.Image, lengths: list[float], fg: tuple[int, 
     return img
 
 
+def _shadow(size: tuple[int, int], lengths: list[float], color: tuple[int, int, int], title: str,
+            artist: str | None, bold: Path, regular: Path) -> Image.Image:
+    """The wave and title block (the same shared layout) in `color` at SHADOW_ALPHA, blurred: an RGBA layer.
+
+    The colour is constant over the whole layer, so the blur only spreads the alpha.
+    """
+    shapes = _draw_wave_and_title(Image.new("RGBA", size, color + (0,)), lengths, color, title, artist, bold, regular)
+    alpha = shapes.getchannel("A").point(lambda v: round(v * SHADOW_ALPHA))
+    alpha = alpha.filter(ImageFilter.GaussianBlur(SHADOW_BLUR_RADIUS * SCALE))
+    layer = Image.new("RGBA", size, color + (0,))
+    layer.putalpha(alpha)
+    return layer
+
+
+def _fit_credit(credit: str, font: ImageFont.FreeTypeFont, width: float) -> str:
+    """The credit within width: only the author (before the last " · ") is ellipsized and
+    " · <licence>" stays whole; when even the licence does not fit, the whole text is ellipsized."""
+    if font.getlength(credit) <= width:
+        return credit
+    author, sep, licence = credit.rpartition(CREDIT_SEPARATOR)
+    suffix = ELLIPSIS + sep + licence
+    if sep and author and font.getlength(author[:1] + suffix) <= width:
+        return author[: _fit(author, font, width, suffix)].rstrip() + suffix
+    return _ellipsize(credit, font, width, force=True)
+
+
 def _draw_credit(img: Image.Image, credit: str, font: ImageFont.FreeTypeFont, fg: tuple[int, int, int],
                  right: float, baseline: float) -> Image.Image:
-    """The credit right-aligned on the baseline, ellipsized to half the image width, at 70 % opacity."""
+    """The credit right-aligned on the baseline, at most half the image width, at 70 % opacity."""
     layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
-    ImageDraw.Draw(layer).text((right, baseline), _ellipsize(credit, font, img.size[0] / 2),
+    ImageDraw.Draw(layer).text((right, baseline), _fit_credit(credit, font, img.size[0] / 2),
                                font=font, fill=fg + (CREDIT_ALPHA,), anchor="rs")
     return Image.alpha_composite(img, layer)
 
 
-def _open_fitted(image: Path, size: tuple[int, int]) -> Image.Image:
-    """The image upright, in RGB, scaled to cover size and centre-cropped (LANCZOS)."""
+def _flatten(img: Image.Image, background: tuple[int, int, int]) -> Image.Image:
+    """RGB: 16-bit greyscale scaled to 8 bit, transparency laid over the theme background."""
+    if img.mode == "I" or img.mode.startswith("I;16"):
+        wide = np.asarray(img).astype(np.float64)
+        img = Image.fromarray(np.rint(np.clip(wide, 0, 65535) / 257).astype(np.uint8), "L")
+    if img.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in img.info:
+        base = Image.new("RGBA", img.size, background + (255,))
+        return Image.alpha_composite(base, img.convert("RGBA")).convert("RGB")
+    return img.convert("RGB")
+
+
+def _open_fitted(image: Path, size: tuple[int, int], background: tuple[int, int, int]) -> Image.Image:
+    """The JPEG or PNG image upright, in RGB, scaled to cover size and centre-cropped (LANCZOS)."""
     try:
-        with Image.open(image) as src:
-            upright = ImageOps.exif_transpose(src).convert("RGB")
+        with Image.open(image, formats=IMAGE_FORMATS) as src:
+            if src.width * src.height > MAX_COVER_PIXELS:
+                raise ValueError("too many pixels")
+            upright = _flatten(ImageOps.exif_transpose(src), background)
         return ImageOps.fit(upright, size, Image.Resampling.LANCZOS, centering=(0.5, 0.5))
-    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+    except (OSError, ValueError, SyntaxError, struct.error, MemoryError, Image.DecompressionBombError):
         raise StageError("encode_failed", "Cover image cannot be read", False) from None
 
 
@@ -285,7 +331,8 @@ def _save_cover(img: Image.Image, out: Path) -> Path:
 def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: str, artist: str | None,
                  font_dir: Path) -> Path:
     """Draws the default cover for a package without an uploaded one."""
-    title = _checked_title(title, visualizer)
+    title = _checked_title(title)
+    _checked_colours(visualizer)
     bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
     lengths = ray_lengths(wav)
     fg = _rgb(visualizer["foreground"])
@@ -296,13 +343,15 @@ def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: 
 
 def render_overlay_cover(image: Path, wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: str,
                          artist: str | None, credit: str, font_dir: Path) -> Path:
-    """Draws the cover over a found image: scrim, wave, title block and credit."""
-    title = _checked_title(title, visualizer)
+    """Draws the cover over a found image: scrim, shadow, wave, title block and credit."""
+    title = _checked_title(title)
+    _checked_colours(visualizer)
     bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
-    fitted = _open_fitted(image, (SIZE * SCALE, SIZE * SCALE))
+    bg, fg = _rgb(visualizer["background"]), _rgb(visualizer["foreground"])
+    fitted = _open_fitted(image, (SIZE * SCALE, SIZE * SCALE), bg)
     lengths = ray_lengths(wav)
-    fg = _rgb(visualizer["foreground"])
-    img = _blend(fitted, _rgb(visualizer["background"]), _scrim_alpha(SIZE * SCALE))
+    img = _blend(fitted, bg, _scrim_alpha(SIZE * SCALE))
+    img = Image.alpha_composite(img, _shadow(img.size, lengths, bg, title, artist, bold, regular))
     img = _draw_wave_and_title(img, lengths, fg, title, artist, bold, regular)
     credit = credit.strip() if isinstance(credit, str) else ""
     if credit:
@@ -317,8 +366,9 @@ def frame_background(image: Path, out: Path, *, visualizer: Mapping[str, Any], c
     _checked_colours(visualizer)
     credit = credit.strip() if isinstance(credit, str) else ""
     font = _load(_font_path(font_dir, FONT_REGULAR), FRAME_CREDIT_SIZE, scale=1) if credit else None
-    fitted = _open_fitted(image, FRAME_SIZE).filter(ImageFilter.GaussianBlur(FRAME_BLUR_RADIUS))
-    img = _blend(fitted, _rgb(visualizer["background"]), FRAME_DIM)
+    bg = _rgb(visualizer["background"])
+    fitted = _open_fitted(image, FRAME_SIZE, bg).filter(ImageFilter.GaussianBlur(FRAME_BLUR_RADIUS))
+    img = _blend(fitted, bg, FRAME_DIM)
     if font is not None:
         img = _draw_credit(img, credit, font, _rgb(visualizer["foreground"]),
                            FRAME_SIZE[0] - FRAME_MARGIN, FRAME_SIZE[1] - FRAME_MARGIN)

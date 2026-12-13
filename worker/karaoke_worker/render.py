@@ -317,7 +317,8 @@ def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path, wav: Path,
             font_dir = r.settings.cover_font_dir
             cover_art.render_overlay_cover(image, wav, dest, visualizer=visualizer, title=production["title"],
                                            artist=production.get("artist"), credit=credit, font_dir=font_dir)
-            background = cover_art.frame_background(image, dest.with_name("frame.png"), visualizer=visualizer,
+            # In the job workspace, outside the package folder: the frame is not a package file.
+            background = cover_art.frame_background(image, r.ws / "frame.png", visualizer=visualizer,
                                                     credit=credit, font_dir=font_dir)
         else:
             run_bounded(video.cover_from_image_command(image, dest, visualizer), timeout, r.cancel,
