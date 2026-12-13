@@ -168,10 +168,20 @@ export interface Cover {
   created_at: string
 }
 
+/** Where a found (searched) cover came from; absent for uploaded covers. */
+export interface CoverSource {
+  source: string
+  title: string
+  credit: string
+  license: string
+  landing_url: string
+}
+
 export interface ListedCover extends Cover {
   /** Signed GET for previews; expires like other signed URLs. */
   url: string
   expires_at: string
+  source?: CoverSource
 }
 
 export async function listCovers(id: string, signal?: AbortSignal): Promise<ListedCover[]> {

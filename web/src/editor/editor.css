@@ -690,6 +690,152 @@
   text-overflow: ellipsis;
 }
 
+/* Found picture with the generated graphics over it (cover_style overlay,
+   karaoke_worker/cover.py render_overlay_cover): image, scrim, title, wave. */
+.overlay-cover {
+  position: relative;
+  width: 6rem;
+  height: 6rem;
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding: 0.35rem;
+  overflow: hidden;
+  border-radius: 4px;
+  font-size: 0.6rem;
+  line-height: 1.15;
+}
+
+.visualizer-preview .overlay-cover img {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+}
+
+.overlay-cover-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to top right,
+    color-mix(in srgb, var(--cover-bg, #000000) 80%, transparent),
+    color-mix(in srgb, var(--cover-bg, #000000) 25%, transparent)
+  );
+}
+
+.overlay-cover .generated-cover-wave {
+  z-index: 1;
+}
+
+.overlay-cover .generated-cover-title,
+.overlay-cover .generated-cover-artist {
+  position: relative;
+}
+
+.cover-entry {
+  display: grid;
+  gap: 0.15rem;
+}
+
+.cover-source {
+  margin: 0 0 0 1.6rem;
+  font-size: 0.85em;
+  overflow-wrap: anywhere;
+}
+
+.cover-source a {
+  color: var(--link);
+}
+
+.background-search {
+  display: grid;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+}
+
+.background-search-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.background-search-bar .hint,
+.background-status {
+  margin: 0;
+}
+
+.background-status:empty {
+  display: none;
+}
+
+.background-results {
+  display: grid;
+  gap: 0.75rem;
+}
+
+.background-group h4 {
+  margin: 0 0 0.35rem;
+  font-size: 0.95em;
+}
+
+.background-group p {
+  margin: 0;
+}
+
+.background-candidates {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+  grid-template-columns: repeat(auto-fill, minmax(7rem, 1fr));
+}
+
+.background-candidate {
+  display: grid;
+  gap: 0.25rem;
+  width: 100%;
+  padding: 0.25rem;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  text-align: left;
+  cursor: pointer;
+}
+
+.background-candidate:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.background-candidate:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+.background-candidate:disabled {
+  cursor: progress;
+  opacity: 0.6;
+}
+
+.background-candidate img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  max-width: 100%;
+  object-fit: cover;
+  border-radius: 4px;
+}
+
+.background-credit {
+  font-size: 0.75em;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
 .preview-title {
   flex: 1 1 auto;
   min-width: 0;

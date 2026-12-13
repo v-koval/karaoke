@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { useState } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { FakeXHR } from '../test/fakeXhr'
@@ -164,6 +164,67 @@ describe('VisualizerSettings', () => {
     await settle()
     expect(screen.getByRole('alert')).toHaveTextContent('Файл не является корректным изображением JPEG или PNG')
     expect(onChange).not.toHaveBeenCalled()
+  })
+})
+
+describe('found backgrounds and cover style', () => {
+  const SOURCE = { source: 'openverse', title: 'Берёзы', credit: 'Иван · CC BY 2.0', license: 'by', landing_url: 'https://openverse.org/image/1' }
+  const sourced = (id: string, n: number, source: Record<string, string> = SOURCE) => ({ ...cover(id, n), mime: 'image/jpeg', source })
+
+  it('picking a found picture reloads the covers and selects it with the overlay style', async () => {
+    const fetchMock = await open({
+      'GET /v1/image-search/status': { status: 200, body: { enabled: true } },
+      [`POST /v1/productions/${PRODUCTION}/background-search`]: {
+        status: 200,
+        body: { album: [], by_title: [{ token: 'tok1', source: 'openverse', thumbnail: 'data:image/jpeg;base64,AA', width: 800, height: 600, title: 'Берёзы', credit: 'Иван · CC BY 2.0', license: 'by', landing_url: '' }] },
+      },
+      [`POST /v1/productions/${PRODUCTION}/background-pick`]: { status: 201, body: { cover: sourced(COVER2, 2), created: true, source: SOURCE } },
+      [COVERS]: [{ status: 200, body: { items: [cover(COVER1, 1)] } }, { status: 200, body: { items: [cover(COVER1, 1), sourced(COVER2, 2)] } }],
+    })
+    fireEvent.click(screen.getByRole('button', { name: 'Найти фон' }))
+    await settle()
+    fireEvent.click(screen.getByAltText('Берёзы — Openverse'))
+    await settle()
+    expect(current()).toMatchObject({ cover_asset: COVER2, cover_style: 'overlay' })
+    expect(callsTo(fetchMock, 'GET', `/v1/productions/${PRODUCTION}/covers`)).toHaveLength(2)
+    expect(screen.getByRole('radio', { name: /Обложка 2/ })).toBeChecked()
+    expect(screen.getByRole('radio', { name: 'С графикой' })).toBeChecked()
+  })
+
+  it('offers the style only with a selected cover and toggles cover_style', async () => {
+    await open()
+    expect(screen.queryByRole('group', { name: 'Изображение' })).toBeNull()
+    fireEvent.click(screen.getByRole('radio', { name: /Обложка 1 · PNG/ }))
+    const style = screen.getByRole('group', { name: 'Изображение' })
+    expect(style).toBeInTheDocument()
+    expect(screen.getByRole('radio', { name: 'Как есть' })).toBeChecked()
+    fireEvent.click(screen.getByRole('radio', { name: 'С графикой' }))
+    expect(current().cover_style).toBe('overlay')
+    const preview = screen.getByRole('img', { name: /Предпросмотр оформления/ })
+    expect(preview.querySelector('.overlay-cover-scrim')).not.toBeNull()
+    expect(preview.querySelector('.overlay-cover')).toHaveTextContent('Калинка')
+    expect(preview.querySelector('img')?.getAttribute('src')).toBe('http://s3/cover1.png?sig=1')
+    fireEvent.click(screen.getByRole('radio', { name: 'Как есть' }))
+    expect(current().cover_style ?? 'image').toBe('image')
+    expect(preview.querySelector('.overlay-cover-scrim')).toBeNull()
+    fireEvent.click(screen.getByRole('radio', { name: /Сгенерированная обложка/ }))
+    expect(screen.queryByRole('group', { name: 'Изображение' })).toBeNull()
+  })
+
+  it('shows the source line and link for a found cover', async () => {
+    await open({ [COVERS]: { status: 200, body: { items: [cover(COVER1, 1), sourced(COVER2, 2)] } } })
+    const line = screen.getByText(/Openverse · Берёзы · Иван · CC BY 2\.0/)
+    const link = within(line).getByRole('link', { name: 'Источник' })
+    expect(link).toHaveAttribute('href', 'https://openverse.org/image/1')
+    expect(link).toHaveAttribute('rel', 'noreferrer noopener')
+    expect(link).toHaveAttribute('target', '_blank')
+    expect(screen.getAllByRole('link')).toHaveLength(1)
+  })
+
+  it('omits the link when the source has no landing page', async () => {
+    await open({ [COVERS]: { status: 200, body: { items: [sourced(COVER1, 1, { source: 'deezer', title: 'Сингл', credit: '', license: '', landing_url: '' })] } } })
+    expect(screen.getByText(/Deezer · Сингл/)).toBeInTheDocument()
+    expect(screen.queryByRole('link')).toBeNull()
   })
 })
 

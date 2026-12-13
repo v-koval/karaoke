@@ -9,7 +9,9 @@ import {
   requestCoverUpload,
   type ListedCover,
 } from '../api/productions'
+import { sourceLabel } from '../api/imageSearch'
 import { refreshDelay } from '../api/signedUrl'
+import { BackgroundSearch } from './BackgroundSearch'
 import { rotateHue } from './coverColors'
 import { TextField } from './fields'
 import { COLOR_RE, validateVisualizer } from './lyricsReducer'
@@ -49,7 +51,33 @@ const mimeName = (mime: string) => (mime === 'image/png' ? 'PNG' : 'JPEG')
 function withoutCover(v: Visualizer): Visualizer {
   const next = { ...v }
   delete next.cover_asset
+  delete next.cover_style
   return next
+}
+
+function withImageStyle(v: Visualizer): Visualizer {
+  const next = { ...v }
+  delete next.cover_style
+  return next
+}
+
+function SourceLine({ cover }: { cover: ListedCover }) {
+  const src = cover.source
+  if (!src) return null
+  const text = [sourceLabel(src.source), src.title, src.credit].filter((p) => p.trim() !== '').join(' · ')
+  return (
+    <p className="cover-source muted">
+      {text}
+      {src.landing_url && (
+        <>
+          {' · '}
+          <a href={src.landing_url} target="_blank" rel="noreferrer noopener">
+            Источник
+          </a>
+        </>
+      )}
+    </p>
+  )
 }
 
 /**
@@ -141,6 +169,7 @@ export function VisualizerSettings({ productionId, title, artist = '', visualize
   }
 
   const selected = visualizer.cover_asset
+  const overlay = visualizer.cover_style === 'overlay'
   const selectedCover = covers?.find((c) => c.id === selected)
   const selectedUrl = selectedCover?.url
   const selectedExpiry = selectedCover ? Date.parse(selectedCover.expires_at) : NaN
@@ -197,10 +226,13 @@ export function VisualizerSettings({ productionId, title, artist = '', visualize
           Сгенерированная обложка (по умолчанию)
         </label>
         {covers?.map((c, i) => (
-          <label key={c.id} className="inline-field">
-            <input type="radio" name={`cover-${fileId}`} checked={selected === c.id} onChange={() => set({ cover_asset: c.id })} />
-            Обложка {i + 1} · {mimeName(c.mime)} · {c.width}×{c.height}
-          </label>
+          <div key={c.id} className="cover-entry">
+            <label className="inline-field">
+              <input type="radio" name={`cover-${fileId}`} checked={selected === c.id} onChange={() => set({ cover_asset: c.id })} />
+              Обложка {i + 1} · {mimeName(c.mime)} · {c.width}×{c.height}
+            </label>
+            <SourceLine cover={c} />
+          </div>
         ))}
         {selected && covers && !selectedCover && (
           <p className="muted">Выбрана обложка {selected}, недоступная для предпросмотра.</p>
@@ -223,7 +255,28 @@ export function VisualizerSettings({ productionId, title, artist = '', visualize
             {upload.error}
           </p>
         )}
+        <BackgroundSearch
+          productionId={productionId}
+          onPicked={(id) => {
+            void loadCovers()
+            onChange({ ...latest.current, cover_asset: id, cover_style: 'overlay' })
+          }}
+        />
       </fieldset>
+
+      {selected && (
+        <fieldset className="cover-style-choice">
+          <legend>Изображение</legend>
+          <label className="inline-field">
+            <input type="radio" name={`cover-style-${fileId}`} checked={!overlay} onChange={() => onChange(withImageStyle(latest.current))} />
+            Как есть
+          </label>
+          <label className="inline-field">
+            <input type="radio" name={`cover-style-${fileId}`} checked={overlay} onChange={() => set({ cover_style: 'overlay' })} />
+            С графикой
+          </label>
+        </fieldset>
+      )}
 
       <div
         className={`visualizer-preview theme-${visualizer.theme}`}
@@ -231,7 +284,19 @@ export function VisualizerSettings({ productionId, title, artist = '', visualize
         aria-label={`Предпросмотр оформления: ${title}`}
         style={COLOR_RE.test(visualizer.background) && COLOR_RE.test(visualizer.foreground) ? { background: visualizer.background, color: visualizer.foreground } : undefined}
       >
-        {selectedCover ? (
+        {selectedCover && overlay ? (
+          <span
+            className="overlay-cover"
+            aria-hidden="true"
+            style={COLOR_RE.test(visualizer.background) ? ({ '--cover-bg': visualizer.background } as CSSProperties) : undefined}
+          >
+            <img src={selectedCover.url} alt="" onError={onImageError} onLoad={onImageLoad} />
+            <span className="overlay-cover-scrim" />
+            <span className="generated-cover-wave" />
+            <span className="generated-cover-title">{title}</span>
+            {artist.trim() && <span className="generated-cover-artist">{artist}</span>}
+          </span>
+        ) : selectedCover ? (
           <img src={selectedCover.url} alt="" onError={onImageError} onLoad={onImageLoad} />
         ) : (
           <span
@@ -251,7 +316,7 @@ export function VisualizerSettings({ productionId, title, artist = '', visualize
         <span className="preview-title">{title}</span>
         {visualizer.show_wave && <span className="preview-wave" aria-hidden="true" />}
       </div>
-      {!selectedCover && <p className="muted field-hint">Волна строится по звуку песни при сборке</p>}
+      {(!selectedCover || overlay) && <p className="muted field-hint">Волна строится по звуку песни при сборке</p>}
       {errors.length > 0 && (
         <ul className="field-error">
           {errors.map((e) => (
