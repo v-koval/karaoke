@@ -30,7 +30,7 @@ const (
 	DefaultMaxSoundFontBytes = 2 << 30
 	// DefaultRendererVersion names the render pipeline in every render
 	// configuration hash (RENDERER_VERSION); change it to re-render.
-	DefaultRendererVersion = "karaoke-render-2"
+	DefaultRendererVersion = "karaoke-render-3"
 	// MaxPreviewMS is the longest preview range.
 	MaxPreviewMS = 30_000
 
