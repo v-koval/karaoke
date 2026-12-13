@@ -60,6 +60,9 @@ func (f *fakeAPI) Reprocess(_ context.Context, u auth.User, id string, in Reproc
 	f.lastReprocess = in
 	return Job{ID: "j-re", ProductionID: id, Kind: "ingest", Status: "queued"}, f.err
 }
+func (f *fakeAPI) RecognizedLyrics(_ context.Context, u auth.User, id string) (RecognizedLyrics, error) {
+	return RecognizedLyrics{Text: "a\nb"}, f.err
+}
 func (f *fakeAPI) Create(_ context.Context, u auth.User, in CreateInput) (Production, error) {
 	f.lastUser = u
 	return Production{ID: "p1", Title: in.Title, Status: "uploaded"}, f.err

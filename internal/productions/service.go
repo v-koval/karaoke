@@ -3,6 +3,9 @@ package productions
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -495,4 +498,64 @@ func (s *Service) Reprocess(ctx context.Context, actor auth.User, id string, in 
 		return Job{}, ErrNotFound
 	}
 	return job, err
+}
+
+const maxRecognizedLyricsBytes = 16 << 20
+
+var errNoRecognizedLyrics = &Error{Kind: KindNotFound, Code: "recognized_lyrics_not_found", Message: "No reprocess has kept edited lyrics yet"}
+
+// recognizedLyricsKeyRe is the worker's layout of a lyrics artifact:
+// productions/<id>/working/transcribe_lyrics/<sha256>/lyrics.json.
+var recognizedLyricsKeyRe = regexp.MustCompile(`^productions/([0-9a-f-]{36})/working/transcribe_lyrics/[0-9a-f]{64}/lyrics\.json$`)
+
+// RecognizedLyrics returns what speech recognition heard in the newest
+// reprocess that kept the edited lyrics. The artifact is read locally from
+// storage, bounded and verified against its recorded size and SHA-256.
+func (s *Service) RecognizedLyrics(ctx context.Context, actor auth.User, id string) (RecognizedLyrics, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return RecognizedLyrics{}, err
+	}
+	key, sum, size, err := s.repo.recognizedLyricsAsset(ctx, p.ID)
+	if errors.Is(err, errNoRows) {
+		return RecognizedLyrics{}, errNoRecognizedLyrics
+	}
+	if err != nil {
+		return RecognizedLyrics{}, err
+	}
+	if m := recognizedLyricsKeyRe.FindStringSubmatch(key); m == nil || m[1] != p.ID || size <= 0 || size > maxRecognizedLyricsBytes {
+		log.Printf("productions: recognized lyrics of %s: artifact description rejected", p.ID)
+		return RecognizedLyrics{}, errNoRecognizedLyrics
+	}
+	rc, err := s.store.Open(ctx, key, "")
+	if errors.Is(err, storage.ErrNotFound) {
+		return RecognizedLyrics{}, errNoRecognizedLyrics
+	}
+	if err != nil {
+		return RecognizedLyrics{}, err
+	}
+	defer rc.Close()
+	body, err := io.ReadAll(io.LimitReader(rc, maxRecognizedLyricsBytes+1))
+	if err != nil {
+		return RecognizedLyrics{}, err
+	}
+	digest := sha256.Sum256(body)
+	if int64(len(body)) != size || hex.EncodeToString(digest[:]) != sum {
+		log.Printf("productions: recognized lyrics of %s: integrity mismatch", p.ID)
+		return RecognizedLyrics{}, errNoRecognizedLyrics
+	}
+	var doc struct {
+		Lines []struct {
+			Text string `json:"text"`
+		} `json:"lines"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		log.Printf("productions: recognized lyrics of %s: invalid document", p.ID)
+		return RecognizedLyrics{}, errNoRecognizedLyrics
+	}
+	lines := make([]string, 0, len(doc.Lines))
+	for _, l := range doc.Lines {
+		lines = append(lines, l.Text)
+	}
+	return RecognizedLyrics{Text: strings.Join(lines, "\n")}, nil
 }

@@ -112,10 +112,17 @@ type ReprocessInput struct {
 	KeepLyrics       *bool  `json:"keep_lyrics"`
 }
 
+// RecognizedLyrics is the plain text of the newest reprocess run that kept
+// the edited lyrics: what speech recognition heard, one line per lyrics line.
+type RecognizedLyrics struct {
+	Text string `json:"text"`
+}
+
 // API is the behaviour the HTTP handler needs; *Service implements it.
 type API interface {
 	PipelineOptions(ctx context.Context, actor auth.User) (PipelineOptions, error)
 	Reprocess(ctx context.Context, actor auth.User, id string, in ReprocessInput) (Job, error)
+	RecognizedLyrics(ctx context.Context, actor auth.User, id string) (RecognizedLyrics, error)
 	Create(ctx context.Context, actor auth.User, in CreateInput) (Production, error)
 	List(ctx context.Context, actor auth.User) ([]Production, error)
 	Get(ctx context.Context, actor auth.User, id string) (Production, error)

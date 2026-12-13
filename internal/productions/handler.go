@@ -33,6 +33,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /v1/productions/{id}/cover-complete", staff(h.coverComplete))
 	mux.Handle("GET /v1/productions/{id}/covers", staff(h.listCovers))
 	mux.Handle("POST /v1/productions/{id}/reprocess", staff(h.reprocess))
+	mux.Handle("GET /v1/productions/{id}/recognized-lyrics", staff(h.recognizedLyrics))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -255,4 +256,14 @@ func (h *Handler) reprocess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (h *Handler) recognizedLyrics(w http.ResponseWriter, r *http.Request) {
+	rl, err := h.api.RecognizedLyrics(r.Context(), actor(r), r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, rl)
 }

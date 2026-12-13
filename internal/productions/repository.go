@@ -614,3 +614,26 @@ RETURNING `+jobCols, productionID, src.SHA256, map[string]string{"source_key": s
 	}
 	return job, nil
 }
+
+// recognizedLyricsAsset returns the lyrics artifact of the newest succeeded
+// transcribe_lyrics job of a keep_lyrics reprocess of the live source. Jobs
+// whose output lacks a usable artifact description are skipped.
+func (r *Repository) recognizedLyricsAsset(ctx context.Context, productionID string) (key, sha string, size int64, err error) {
+	err = r.pool.QueryRow(ctx, `
+SELECT j.output->'lyrics'->>'storage_key', j.output->'lyrics'->>'sha256', (j.output->'lyrics'->>'size_bytes')::bigint
+FROM jobs j
+JOIN productions p ON p.id = j.production_id
+JOIN sources s ON s.id = p.source_id AND s.deleted_at IS NULL
+WHERE j.production_id = $1::uuid AND j.kind = 'transcribe_lyrics' AND j.status = 'succeeded'
+  AND j.parameters->>'reprocess' = 'true' AND j.parameters->>'keep_lyrics' = 'true'
+  AND j.input->>'source_key' = s.storage_key
+  AND j.output->'lyrics'->>'storage_key' IS NOT NULL
+  AND j.output->'lyrics'->>'sha256' IS NOT NULL
+  AND j.output->'lyrics'->>'size_bytes' ~ '^[0-9]{1,15}$'
+ORDER BY j.completed_at DESC NULLS LAST, j.created_at DESC
+LIMIT 1`, productionID).Scan(&key, &sha, &size)
+	if errors.Is(err, pgx.ErrNoRows) {
+		err = errNoRows
+	}
+	return key, sha, size, err
+}
