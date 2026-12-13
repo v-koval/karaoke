@@ -7,6 +7,7 @@ import (
 	"karaoke/internal/auth"
 	"karaoke/internal/catalog"
 	"karaoke/internal/identity"
+	"karaoke/internal/imagesearch"
 	"karaoke/internal/jobs"
 	"karaoke/internal/library"
 	"karaoke/internal/lyricsref"
@@ -49,6 +50,10 @@ type Dependencies struct {
 	// LyricsSearch mounts the editor's reference lyrics routes
 	// (/v1/lyrics-search/status and /v1/productions/{id}/lyrics-search).
 	LyricsSearch *lyricsref.Handler
+	// ImageSearch mounts the editor's background image search routes
+	// (/v1/image-search/status, /v1/productions/{id}/background-search and
+	// /v1/productions/{id}/background-pick).
+	ImageSearch *imagesearch.Handler
 	// WebDist, when set, serves the built SPA from that directory for every
 	// non-API GET/HEAD request (see SPAHandler). API paths (/v1, /internal,
 	// /healthz) are never answered with the SPA.
@@ -90,6 +95,9 @@ func NewRouter(deps Dependencies) http.Handler {
 	}
 	if deps.LyricsSearch != nil {
 		deps.LyricsSearch.Register(mux)
+	}
+	if deps.ImageSearch != nil {
+		deps.ImageSearch.Register(mux)
 	}
 	// Future routes: wrap with auth.RequireEditor, or auth.RequireRole("admin")
 	// for admin-only routes.

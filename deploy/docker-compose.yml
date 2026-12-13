@@ -111,6 +111,10 @@ services:
       # artist (nothing else) to LYRICS_SEARCH_URL.
       LYRICS_SEARCH_ENABLED: ${KARAOKE_LYRICS_SEARCH_ENABLED:-false}
       LYRICS_SEARCH_URL: ${KARAOKE_LYRICS_SEARCH_URL:-https://lrclib.net}
+      # Background image search in the editor. Off by default: when true, the
+      # editor's «Найти фон» button makes the API send the production title and
+      # artist to MusicBrainz/Cover Art Archive, Deezer and Openverse.
+      IMAGE_SEARCH_ENABLED: ${KARAOKE_IMAGE_SEARCH_ENABLED:-false}
       # true when TLS ends at a reverse proxy: session and CSRF cookies are then
       # always Secure (the API never trusts X-Forwarded-Proto).
       SECURE_COOKIES: ${KARAOKE_SECURE_COOKIES:-false}

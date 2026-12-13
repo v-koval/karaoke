@@ -112,6 +112,11 @@ type Config struct {
 	// LyricsSearchURL is the LRCLIB-compatible base URL (LYRICS_SEARCH_URL,
 	// default https://lrclib.net; http is accepted only on loopback, for tests).
 	LyricsSearchURL string
+	// ImageSearchEnabled turns on the editor's background image search
+	// (IMAGE_SEARCH_ENABLED, default false). When on, the API sends the
+	// production title and artist to MusicBrainz, Deezer and Openverse, and
+	// only when an editor presses the search button.
+	ImageSearchEnabled bool
 }
 
 func required(name string) (string, error) {
@@ -364,6 +369,13 @@ func Load() (Config, error) {
 		c.LyricsSearchEnabled = true
 	default:
 		return Config{}, fmt.Errorf("LYRICS_SEARCH_ENABLED must be true or false")
+	}
+	switch os.Getenv("IMAGE_SEARCH_ENABLED") {
+	case "", "false":
+	case "true":
+		c.ImageSearchEnabled = true
+	default:
+		return Config{}, fmt.Errorf("IMAGE_SEARCH_ENABLED must be true or false")
 	}
 	c.LyricsSearchURL = withDefault("LYRICS_SEARCH_URL", "https://lrclib.net")
 	if err := checkLyricsSearchURL(c.LyricsSearchURL); err != nil {

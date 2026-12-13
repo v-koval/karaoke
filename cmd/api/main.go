@@ -23,6 +23,7 @@ import (
 	"karaoke/internal/database"
 	"karaoke/internal/httpapi"
 	"karaoke/internal/identity"
+	"karaoke/internal/imagesearch"
 	"karaoke/internal/jobs"
 	"karaoke/internal/library"
 	"karaoke/internal/lyricsref"
@@ -146,6 +147,20 @@ func run() error {
 	lyricsSearch := lyricsref.NewHandler(lyricsref.Options{
 		Enabled: cfg.LyricsSearchEnabled, Searcher: lyricsSearcher, Productions: productionSvc,
 	})
+	imageFetcher := imagesearch.NewFetcher()
+	imageSigner := imagesearch.NewSigner(imagesearch.RandomKey(), nil)
+	var imageFinder imagesearch.Finder
+	if cfg.ImageSearchEnabled {
+		// Exactly one Searcher per process: its MusicBrainz gate (one request
+		// per second, as MusicBrainz requires) is per Searcher, so a second one
+		// would double the request rate.
+		imageFinder = imagesearch.NewSearcher(imageFetcher, imageSigner, imagesearch.DefaultEndpoints)
+		log.Printf("api: background image search enabled")
+	}
+	imageSearch := imagesearch.NewHandler(imagesearch.Options{
+		Enabled: cfg.ImageSearchEnabled, Finder: imageFinder, Signer: imageSigner, Fetcher: imageFetcher,
+		Productions: productionSvc, Covers: productionSvc,
+	})
 	srv := &http.Server{Addr: cfg.ListenAddress, Handler: httpapi.NewRouter(httpapi.Dependencies{
 		Auth: authSvc, SecureCookies: cfg.SecureCookies, ClientIP: resolver, Identity: identitySvc,
 		Productions:   productionSvc,
@@ -157,6 +172,7 @@ func run() error {
 		CatalogPlayer: catalogSvc,
 		Library:       librarySvc,
 		LyricsSearch:  lyricsSearch,
+		ImageSearch:   imageSearch,
 		WebDist:       webDist,
 	}), ReadHeaderTimeout: 10 * time.Second}
 

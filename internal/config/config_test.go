@@ -46,6 +46,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("DELETION_JANITOR_INTERVAL", "")
 	t.Setenv("LYRICS_SEARCH_ENABLED", "")
 	t.Setenv("LYRICS_SEARCH_URL", "")
+	t.Setenv("IMAGE_SEARCH_ENABLED", "")
 	for _, k := range []string{
 		"TRUSTED_PROXIES", "REGISTRATION_POW_DIFFICULTY",
 		"RATE_LIMIT_LOGIN", "RATE_LIMIT_LOGIN_IP", "RATE_LIMIT_CHALLENGE",
@@ -394,6 +395,25 @@ func TestLoadLyricsSearch(t *testing.T) {
 		if strings.Contains(err.Error(), "pw") {
 			t.Fatalf("error for %q leaks the password: %v", bad, err)
 		}
+	}
+}
+
+func TestLoadImageSearch(t *testing.T) {
+	setValidEnv(t)
+	if cfg, err := Load(); err != nil || cfg.ImageSearchEnabled {
+		t.Fatalf("default enabled=%v err=%v", cfg.ImageSearchEnabled, err)
+	}
+	t.Setenv("IMAGE_SEARCH_ENABLED", "true")
+	if cfg, err := Load(); err != nil || !cfg.ImageSearchEnabled {
+		t.Fatalf("true: %v %v", cfg.ImageSearchEnabled, err)
+	}
+	t.Setenv("IMAGE_SEARCH_ENABLED", "false")
+	if cfg, err := Load(); err != nil || cfg.ImageSearchEnabled {
+		t.Fatalf("false: %v %v", cfg.ImageSearchEnabled, err)
+	}
+	t.Setenv("IMAGE_SEARCH_ENABLED", "yes")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid IMAGE_SEARCH_ENABLED accepted")
 	}
 }
 
