@@ -147,4 +147,18 @@ describe('ReprocessPanel', () => {
     view.rerender(<ReprocessPanel productionId={P} onStarted={() => {}} published />)
     expect(screen.getByText(/Опубликованная версия останется доступной/)).toBeInTheDocument()
   })
+
+  it('is unavailable while a job is active', async () => {
+    stubFetch({ 'GET /v1/pipeline/options': { status: 200, body: OPTIONS } })
+    const view = render(<ReprocessPanel productionId={P} onStarted={() => {}} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Повторная обработка' }))
+    await screen.findByLabelText('Разделение (Demucs)')
+    view.rerender(<ReprocessPanel productionId={P} onStarted={() => {}} active />)
+    expect(screen.getByRole('button', { name: 'Повторная обработка' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Запустить' })).toBeDisabled()
+    expect(screen.getByText('Идёт обработка — повторный запуск станет доступен после её окончания.')).toBeInTheDocument()
+    view.rerender(<ReprocessPanel productionId={P} onStarted={() => {}} />)
+    expect(screen.getByRole('button', { name: 'Запустить' })).toBeEnabled()
+    expect(screen.queryByText(/Идёт обработка/)).toBeNull()
+  })
 })

@@ -20,7 +20,7 @@ export function ProductionPage() {
   // The newest state reported by progress polling. It is kept apart from the
   // initially loaded production; a slower initial response never overwrites
   // a newer polled status (see newestStatus).
-  const [live, setLive] = useState<{ status: string; updatedAt?: string; reprocessFailed?: boolean } | null>(null)
+  const [live, setLive] = useState<{ status: string; updatedAt?: string; reprocessFailed?: boolean; active?: boolean } | null>(null)
   const [progressKey, setProgressKey] = useState(0)
   const isStaff = auth?.state.status === 'authenticated' && STAFF_ROLES.includes(auth.state.user.role)
 
@@ -70,7 +70,7 @@ export function ProductionPage() {
             </p>
           )}
           {production.source_id && isStaff && (
-            <ReprocessPanel key={production.id} published={status === 'published'} productionId={production.id} onStarted={() => setProgressKey((k) => k + 1)} />
+            <ReprocessPanel key={production.id} active={!!live?.active} published={status === 'published'} productionId={production.id} onStarted={() => setProgressKey((k) => k + 1)} />
           )}
         </>
       )}
@@ -78,8 +78,8 @@ export function ProductionPage() {
         <JobProgress
           key={progressKey}
           productionId={id}
-          onStatus={(s, updatedAt, failed) => {
-            setLive({ status: s, updatedAt, reprocessFailed: !!failed })
+          onStatus={(s, updatedAt, failed, active) => {
+            setLive({ status: s, updatedAt, reprocessFailed: !!failed, active: !!active })
           }}
         />
       )}

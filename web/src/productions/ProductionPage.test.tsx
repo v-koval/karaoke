@@ -201,5 +201,19 @@ describe('ProductionPage', () => {
       expect(screen.queryByText(/Повторная обработка запущена/)).toBeNull()
       expect(screen.getByRole('note')).toHaveTextContent('Черновик готов к редактированию')
     })
+
+    it('disables the panel while a job is active and enables it once the job finishes', async () => {
+      const active = job({ kind: 'separate', status: 'leased', progress: 40, completed_at: null })
+      const done = job({ kind: 'separate', status: 'succeeded' })
+      stubFetch({
+        'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+        [`GET /v1/productions/${PRODUCTION}`]: { status: 200, body: { ...production('needs_editing'), source_id: 'src-1' } },
+        'GET /v1/jobs': [{ status: 200, body: { items: [active] } }, { status: 200, body: { items: [done] } }],
+      })
+      render(<RouterProvider router={createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}`] })} />)
+      const toggle = await screen.findByRole('button', { name: 'Повторная обработка' })
+      await waitFor(() => expect(toggle).toBeDisabled())
+      await waitFor(() => expect(toggle).toBeEnabled(), { timeout: 6000 })
+    }, 10000)
   })
 })

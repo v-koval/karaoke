@@ -19,7 +19,7 @@ function errorText(err: unknown): string {
 }
 
 /** Manual full reprocess from the source with chosen models (editors and admins). */
-export function ReprocessPanel({ productionId, onStarted, published = false }: { productionId: string; onStarted(): void; published?: boolean }) {
+export function ReprocessPanel({ productionId, onStarted, published = false, active = false }: { productionId: string; onStarted(): void; published?: boolean; active?: boolean }) {
   const ids = useId()
   const bodyId = `${ids}-body`
   const [open, setOpen] = useState(false)
@@ -86,7 +86,7 @@ export function ReprocessPanel({ productionId, onStarted, published = false }: {
 
   return (
     <section className="card reprocess-panel">
-      <button type="button" aria-expanded={open} aria-controls={open && options ? bodyId : undefined} onClick={toggle}>
+      <button type="button" aria-expanded={open} disabled={active} aria-controls={open && options ? bodyId : undefined} onClick={toggle}>
         Повторная обработка
       </button>
       {open && !options && !error && <p className="muted">Загрузка…</p>}
@@ -112,8 +112,9 @@ export function ReprocessPanel({ productionId, onStarted, published = false }: {
             <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> Сохранить текущий текст
           </label>
           {keep && <p className="hint">Распознанный текст будет доступен в панели «Эталонный текст».</p>}
+          {active && <p className="hint">Идёт обработка — повторный запуск станет доступен после её окончания.</p>}
           <div className="actions">
-            <button type="button" className="primary" onClick={() => void start()} disabled={busy}>Запустить</button>
+            <button type="button" className="primary" onClick={() => void start()} disabled={busy || active}>Запустить</button>
           </div>
         </div>
       )}
