@@ -73,6 +73,9 @@ func TestAttachFoundCoverStoresAssetAndSource(t *testing.T) {
 	if src != want {
 		t.Fatalf("source %+v", src)
 	}
+	if res.Source == nil || *res.Source != want {
+		t.Fatalf("returned source %+v", res.Source)
+	}
 
 	// The same bytes again reuse the asset (no second Put); a non-Openverse
 	// pick never replaces an Openverse attribution (the bytes stay under it).
@@ -84,6 +87,9 @@ func TestAttachFoundCoverStoresAssetAndSource(t *testing.T) {
 	}
 	if st.puts.Load() != 1 {
 		t.Fatalf("second put: %d", st.puts.Load())
+	}
+	if res2.Source == nil || *res2.Source != want {
+		t.Fatalf("repeat returned source %+v, want the stored openverse one", res2.Source)
 	}
 	if n := e.count(t, `SELECT count(*) FROM assets WHERE production_id = $1::uuid AND kind = 'cover'`, p.ID); n != 1 {
 		t.Fatalf("assets %d", n)
@@ -123,6 +129,9 @@ func TestAttachFoundCoverStoresAssetAndSource(t *testing.T) {
 	if err != nil || dup.Created || dup.Cover.ID != c.ID {
 		t.Fatalf("upload of found bytes %+v %v", dup, err)
 	}
+	if upRes.Source != nil || dup.Source != nil {
+		t.Fatalf("upload results carry a source: %+v %+v", upRes.Source, dup.Source)
+	}
 }
 
 // A later Openverse pick of bytes first found elsewhere takes over the
@@ -153,11 +162,15 @@ func TestAttachFoundCoverOpenverseAttributionWins(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.trackCover(r1.Cover)
-	if _, err := e.svc.AttachFoundCover(ctx, u, p.ID, deezer(b1)); err != nil {
+	r1b, err := e.svc.AttachFoundCover(ctx, u, p.ID, deezer(b1))
+	if err != nil {
 		t.Fatal(err)
 	}
 	if got := readSource(r1.Cover.ID); got != openverse {
 		t.Fatalf("openverse then deezer: %+v", got)
+	}
+	if r1b.Source == nil || *r1b.Source != openverse {
+		t.Fatalf("openverse then deezer returned %+v", r1b.Source)
 	}
 
 	// Deezer then Openverse: becomes Openverse.
@@ -170,8 +183,15 @@ func TestAttachFoundCoverOpenverseAttributionWins(t *testing.T) {
 	if got := readSource(r2.Cover.ID); got.Source != "deezer" {
 		t.Fatalf("deezer first: %+v", got)
 	}
-	if _, err := e.svc.AttachFoundCover(ctx, u, p.ID, foundCover(b2)); err != nil {
+	if r2.Source == nil || r2.Source.Source != "deezer" {
+		t.Fatalf("deezer first returned %+v", r2.Source)
+	}
+	r2b, err := e.svc.AttachFoundCover(ctx, u, p.ID, foundCover(b2))
+	if err != nil {
 		t.Fatal(err)
+	}
+	if r2b.Source == nil || *r2b.Source != openverse {
+		t.Fatalf("deezer then openverse returned %+v", r2b.Source)
 	}
 	if got := readSource(r2.Cover.ID); got != openverse {
 		t.Fatalf("deezer then openverse: %+v", got)

@@ -17,8 +17,14 @@ import (
 	"karaoke/internal/productions"
 )
 
-// maxPickBody bounds the background-pick request body.
-const maxPickBody = 8 << 10
+const (
+	// maxPickBody bounds the background-pick request body.
+	maxPickBody = 8 << 10
+	// MaxConcurrentPicks bounds picks downloading or attaching at once: each
+	// holds up to MaxCoverBytes in memory and decodes the image header.
+	MaxConcurrentPicks = 2
+	pickRetryAfter     = "2"
+)
 
 // ProductionReader loads a production the actor may edit; productions.Service
 // implements it.
@@ -59,7 +65,10 @@ type Handler struct {
 	productions ProductionReader
 	covers      CoverAttacher
 	limiter     *limiter
-	actor       func(*http.Request) (auth.User, bool)
+	// picks holds one token per pick in progress. The API creates one Handler
+	// per process, so the bound is process-wide.
+	picks chan struct{}
+	actor func(*http.Request) (auth.User, bool)
 }
 
 func NewHandler(o Options) *Handler {
@@ -70,13 +79,15 @@ func NewHandler(o Options) *Handler {
 		o.Now = time.Now
 	}
 	return &Handler{
-		enabled:     o.Enabled && o.Finder != nil,
+		enabled: o.Enabled && o.Finder != nil && o.Signer != nil && o.Fetcher != nil &&
+			o.Productions != nil && o.Covers != nil,
 		finder:      o.Finder,
 		signer:      o.Signer,
 		fetcher:     o.Fetcher,
 		productions: o.Productions,
 		covers:      o.Covers,
 		limiter:     &limiter{interval: o.MinInterval, now: o.Now, last: map[string]time.Time{}},
+		picks:       make(chan struct{}, MaxConcurrentPicks),
 		actor:       func(r *http.Request) (auth.User, bool) { return auth.UserFrom(r.Context()) },
 	}
 }
@@ -216,6 +227,14 @@ func (h *Handler) pick(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	select {
+	case h.picks <- struct{}{}:
+		defer func() { <-h.picks }()
+	default:
+		w.Header().Set("Retry-After", pickRetryAfter)
+		writeProblem(w, http.StatusTooManyRequests, "rate_limited", "Too many pictures are being added, try again shortly")
+		return
+	}
 	body, _, err := h.fetcher.Get(r.Context(), pk.URL, productions.MaxCoverBytes)
 	if r.Context().Err() != nil {
 		log.Printf("imagesearch: pick production=%s source=%s outcome=cancelled", p.ID, pk.Source)
@@ -247,10 +266,13 @@ func (h *Handler) pick(w http.ResponseWriter, r *http.Request) {
 	if res.Created {
 		status = http.StatusCreated
 	}
-	log.Printf("imagesearch: pick production=%s source=%s outcome=ok created=%t", p.ID, pk.Source, res.Created)
-	writeJSON(w, status, pickResponse{Cover: res.Cover, Created: res.Created, Source: productions.CoverSource{
-		Source: pk.Source, Title: pk.Title, Credit: pk.Credit, License: pk.License, LandingURL: pk.Landing,
-	}})
+	// The stored source, which may be an earlier attribution of the same bytes.
+	source := productions.CoverSource{Source: pk.Source, Title: pk.Title, Credit: pk.Credit, License: pk.License, LandingURL: pk.Landing}
+	if res.Source != nil {
+		source = *res.Source
+	}
+	log.Printf("imagesearch: pick production=%s source=%s outcome=ok created=%t stored_source=%s", p.ID, pk.Source, res.Created, source.Source)
+	writeJSON(w, status, pickResponse{Cover: res.Cover, Created: res.Created, Source: source})
 }
 
 // attachError maps AttachFoundCover failures. The productions handler's own

@@ -100,6 +100,9 @@ var coverSourceNames = map[string]bool{"coverartarchive": true, "deezer": true, 
 type CoverResult struct {
 	Cover   Cover `json:"cover"`
 	Created bool  `json:"created"`
+	// Source is the stored origin of a found cover (AttachFoundCover only;
+	// nil for uploads). A repeat pick may return an earlier attribution.
+	Source *CoverSource `json:"source,omitempty"`
 }
 
 var (
@@ -521,11 +524,17 @@ WHERE cover_sources.source <> 'openverse' OR EXCLUDED.source = 'openverse'`,
 		c.ID, s.Source, s.Title, s.Credit, s.License, s.LandingURL); err != nil {
 		return CoverResult{}, err
 	}
+	// Answer what is stored, which may be an earlier Openverse attribution.
+	var stored CoverSource
+	if err := tx.QueryRow(ctx, `SELECT source, title, credit, license, landing_url FROM cover_sources WHERE asset_id = $1::uuid`, c.ID).
+		Scan(&stored.Source, &stored.Title, &stored.Credit, &stored.License, &stored.LandingURL); err != nil {
+		return CoverResult{}, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return CoverResult{}, err
 	}
 	c.Width, c.Height = a.Width, a.Height
-	return CoverResult{Cover: c, Created: created}, nil
+	return CoverResult{Cover: c, Created: created, Source: &stored}, nil
 }
 
 // listedCover is a cover row with its background search origin, if any.

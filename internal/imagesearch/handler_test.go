@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -62,15 +63,40 @@ type attachCall struct {
 	in productions.FoundCover
 }
 
+// fakeCovers keeps one source per byte content like the repository: a later
+// pick never replaces an Openverse attribution.
 type fakeCovers struct {
+	mu     sync.Mutex
 	calls  []attachCall
 	result productions.CoverResult
 	err    error
+	stored map[string]productions.CoverSource
 }
 
 func (f *fakeCovers) AttachFoundCover(_ context.Context, _ auth.User, id string, in productions.FoundCover) (productions.CoverResult, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.calls = append(f.calls, attachCall{id, in})
-	return f.result, f.err
+	if f.err != nil {
+		return productions.CoverResult{}, f.err
+	}
+	if f.stored == nil {
+		f.stored = map[string]productions.CoverSource{}
+	}
+	key := string(in.Bytes)
+	if old, ok := f.stored[key]; !ok || old.Source != SourceOpenverse || in.Source == SourceOpenverse {
+		f.stored[key] = productions.CoverSource{Source: in.Source, Title: in.Title, Credit: in.Credit, License: in.License, LandingURL: in.Landing}
+	}
+	res := f.result
+	src := f.stored[key]
+	res.Source = &src
+	return res, nil
+}
+
+func (f *fakeCovers) count() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
 }
 
 var pngBytes = []byte("\x89PNG\r\n\x1a\nfake-png-body")
@@ -173,9 +199,69 @@ func TestHandlerStatus(t *testing.T) {
 	}
 }
 
-func TestHandlerEnabledNeedsAFinder(t *testing.T) {
-	if NewHandler(Options{Enabled: true}).enabled {
-		t.Fatal("enabled without a finder")
+func TestHandlerEnabledNeedsEveryCollaborator(t *testing.T) {
+	r := newHRig(t, true)
+	full := Options{Enabled: true, Finder: r.finder, Signer: r.signer, Fetcher: testFetcher(r.img), Productions: r.prods, Covers: r.covers}
+	if !NewHandler(full).enabled {
+		t.Fatal("not enabled with every collaborator")
+	}
+	for name, drop := range map[string]func(*Options){
+		"finder":      func(o *Options) { o.Finder = nil },
+		"signer":      func(o *Options) { o.Signer = nil },
+		"fetcher":     func(o *Options) { o.Fetcher = nil },
+		"productions": func(o *Options) { o.Productions = nil },
+		"covers":      func(o *Options) { o.Covers = nil },
+	} {
+		o := full
+		drop(&o)
+		if NewHandler(o).enabled {
+			t.Fatalf("enabled without %s", name)
+		}
+	}
+}
+
+type sessionStore struct{ rec auth.SessionRecord }
+
+func (sessionStore) UserByEmail(context.Context, string) (auth.UserRecord, error) {
+	return auth.UserRecord{}, auth.ErrNotFound
+}
+func (sessionStore) CreateSession(context.Context, string, []byte, []byte, time.Time) error {
+	return nil
+}
+func (s sessionStore) SessionByTokenHash(context.Context, []byte) (auth.SessionRecord, error) {
+	return s.rec, nil
+}
+func (sessionStore) DeleteSession(context.Context, []byte) error { return nil }
+func (sessionStore) CreateAdminIfNone(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+
+func TestHandlerRoutesForbidParticipants(t *testing.T) {
+	r := newHRig(t, true)
+	svc := auth.NewService(sessionStore{rec: auth.SessionRecord{
+		User:   auth.User{ID: "p1", Email: "p@example.com", Role: auth.RoleParticipant},
+		Active: true, CSRFHash: auth.HashToken("csrf"), ExpiresAt: time.Now().Add(time.Hour),
+	}}, auth.Options{})
+	mux := http.NewServeMux()
+	r.h.Register(mux)
+	h := svc.Middleware(mux)
+	for _, c := range []struct{ method, path string }{
+		{http.MethodGet, "/v1/image-search/status"},
+		{http.MethodPost, "/v1/productions/" + hProdID + "/background-search"},
+		{http.MethodPost, "/v1/productions/" + hProdID + "/background-pick"},
+	} {
+		req := httptest.NewRequest(c.method, c.path, strings.NewReader(`{"token":"`+r.token(hProdID, "/img")+`"}`))
+		req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: "session"})
+		req.AddCookie(&http.Cookie{Name: auth.CSRFCookie, Value: "csrf"})
+		req.Header.Set(auth.CSRFHeader, "csrf")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || hdecode(t, rec)["code"] != "forbidden" {
+			t.Fatalf("%s %s: %d %s", c.method, c.path, rec.Code, rec.Body)
+		}
+	}
+	if len(r.finder.calls) != 0 || r.covers.count() != 0 {
+		t.Fatal("a participant reached the search or the attacher")
 	}
 }
 
@@ -458,5 +544,118 @@ func TestPickLogsNoTokenOrURL(t *testing.T) {
 	if !strings.Contains(l, hProdID) || strings.Contains(l, tok[:20]) || strings.Contains(l, "https://") ||
 		strings.Contains(l, "Осень") || strings.Contains(l, "Иван") {
 		t.Fatalf("log %q", l)
+	}
+}
+
+func TestPickResponseCarriesTheStoredSource(t *testing.T) {
+	r := newHRig(t, true)
+	if rec := r.pick(hProdID, r.token(hProdID, "/img")); rec.Code != 201 {
+		t.Fatalf("openverse pick %d %s", rec.Code, rec.Body)
+	}
+	r.covers.result.Created = false
+	deezer := r.signer.Sign(Pick{Production: hProdID, Source: SourceDeezer, URL: r.img.URL + "/img",
+		Title: "Альбом", Landing: "https://example.org/album/2"})
+	rec := r.pick(hProdID, deezer)
+	if rec.Code != 200 {
+		t.Fatalf("deezer pick %d %s", rec.Code, rec.Body)
+	}
+	src, _ := hdecode(t, rec)["source"].(map[string]any)
+	if src["source"] != SourceOpenverse || src["credit"] != "Иван · CC BY 2.0" || src["title"] != "Осень" ||
+		src["license"] != "by" || src["landing_url"] != "https://example.org/p/1" {
+		t.Fatalf("second pick source %s", rec.Body)
+	}
+}
+
+func TestPickRefusesUnsafeURLs(t *testing.T) {
+	r := newHRig(t, true)
+	for _, u := range []string{"http://" + strings.TrimPrefix(r.img.URL, "https://") + "/img", "https://10.0.0.1/img", "https://192.168.1.10/img"} {
+		tok := r.signer.Sign(Pick{Production: hProdID, Source: SourceOpenverse, URL: u})
+		wantProblem(t, r.pick(hProdID, tok), 502, "image_download_failed")
+	}
+	if r.covers.count() != 0 {
+		t.Fatal("attached an unsafe download")
+	}
+}
+
+func TestPicksAreNotCountedBySearchLimiter(t *testing.T) {
+	r := newHRig(t, true)
+	if rec := r.search(hProdID); rec.Code != 200 {
+		t.Fatalf("search %d", rec.Code)
+	}
+	if rec := r.pick(hProdID, r.token(hProdID, "/img")); rec.Code != 201 {
+		t.Fatalf("pick after search %d %s", rec.Code, rec.Body)
+	}
+	r.clock = r.clock.Add(4 * time.Second)
+	wantProblem(t, r.search(hProdID), 429, "rate_limited")
+	r.clock = r.clock.Add(time.Second) // 5 s after the first search, whatever the pick did
+	if rec := r.search(hProdID); rec.Code != 200 {
+		t.Fatalf("search after the interval %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestPickConcurrencyIsBounded(t *testing.T) {
+	r := newHRig(t, true)
+	arrived := make(chan struct{}, 8)
+	release := make(chan struct{})
+	r.onImg = func(w http.ResponseWriter, req *http.Request) {
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-req.Context().Done():
+			return
+		}
+		w.Write(pngBytes)
+	}
+	tok := r.token(hProdID, "/img")
+	codes := make(chan int, 2)
+	for i := 0; i < 2; i++ {
+		go func() { codes <- r.pick(hProdID, tok).Code }()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			t.Fatal("downloads did not start")
+		}
+	}
+	rec := r.pick(hProdID, tok)
+	wantProblem(t, rec, 429, "rate_limited")
+	if rec.Header().Get("Retry-After") != "2" {
+		t.Fatalf("Retry-After %q", rec.Header().Get("Retry-After"))
+	}
+	close(release)
+	for i := 0; i < 2; i++ {
+		if c := <-codes; c != 201 {
+			t.Fatalf("held pick %d", c)
+		}
+	}
+	if rec := r.pick(hProdID, tok); rec.Code != 201 {
+		t.Fatalf("after release %d %s", rec.Code, rec.Body)
+	}
+}
+
+func TestPickSlotsAreReleasedOnFailureAndCancel(t *testing.T) {
+	r := newHRig(t, true)
+	for i := 0; i < 3; i++ {
+		// download failures
+		wantProblem(t, r.pick(hProdID, r.token(hProdID, "/missing")), 502, "image_download_failed")
+		wantProblem(t, r.pick(hProdID, r.token(hProdID, "/big")), 422, "image_too_large")
+		// attach failure
+		r.covers.err = errors.New("db down")
+		wantProblem(t, r.pick(hProdID, r.token(hProdID, "/img")), 500, "internal_error")
+		r.covers.err = nil
+		// client gone during the download
+		ctx, cancel := context.WithCancel(context.Background())
+		r.onImg = func(w http.ResponseWriter, req *http.Request) {
+			cancel()
+			<-req.Context().Done()
+		}
+		b, _ := json.Marshal(map[string]string{"token": r.token(hProdID, "/img")})
+		r.do(ctx, http.MethodPost, "/v1/productions/"+hProdID+"/background-pick", string(b))
+		cancel()
+		r.onImg = nil
+	}
+	if rec := r.pick(hProdID, r.token(hProdID, "/img")); rec.Code != 201 {
+		t.Fatalf("slots leaked: %d %s", rec.Code, rec.Body)
 	}
 }
