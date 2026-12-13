@@ -29,7 +29,7 @@ const pickOk = {
 }
 const enabled = { [STATUS]: { status: 200, body: { enabled: true } } }
 
-const onPicked = vi.fn<(id: string) => void>()
+const onPicked = vi.fn<(id: string) => void | Promise<void>>()
 
 async function setup(routes: Record<string, RouteReply | RouteReply[]>) {
   const fetchMock = stubFetch(routes)
@@ -53,8 +53,12 @@ describe('BackgroundSearch', () => {
   it('renders nothing when the search is disabled on the server', async () => {
     const { fetchMock, view } = await setup({ [STATUS]: { status: 200, body: { enabled: false } } })
     await waitFor(() => expect(callsTo(fetchMock, 'GET', '/v1/image-search/status')).toHaveLength(1))
-    await Promise.resolve()
-    expect(view.container).toBeEmptyDOMElement()
+    await waitFor(() => expect(view.container).toBeEmptyDOMElement())
+  })
+
+  it('shows the panel after an enabled status (control for the hidden cases)', async () => {
+    await setup(enabled)
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Найти фон' })).toBeInTheDocument())
   })
 
   it('renders nothing when the status request fails', async () => {
@@ -147,7 +151,71 @@ describe('BackgroundSearch', () => {
     expect(onPicked).not.toHaveBeenCalled()
   })
 
-  it('drops stale results after an invalid token', async () => {
+  it('keeps «Сохранение…» until onPicked has finished and then focuses «Найти фон»', async () => {
+    let finish: () => void = () => {}
+    onPicked.mockImplementation(() => new Promise<void>((r) => (finish = r)))
+    const { user } = await searchWith({ status: 200, body: { album: [ALBUM], by_title: [] } }, { [PICK]: pickOk })
+    await user.click(await screen.findByAltText('Альбом — Cover Art Archive'))
+    await waitFor(() => expect(onPicked).toHaveBeenCalledWith(NEW_COVER))
+    expect(screen.getByText('Сохранение…')).toBeInTheDocument()
+    finish()
+    await waitFor(() => expect(screen.queryByText('Сохранение…')).toBeNull())
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Найти фон' }))
+  })
+
+  it('shows only candidates with inlined image thumbnails', async () => {
+    await searchWith({
+      status: 200,
+      body: {
+        album: [{ ...ALBUM, thumbnail: 'https://coverartarchive.org/x.jpg' }, DEEZER],
+        by_title: [{ ...OPEN, thumbnail: 'data:text/html;base64,AA' }],
+      },
+    })
+    expect(await screen.findByAltText('Сингл — Deezer')).toBeInTheDocument()
+    expect(screen.queryByAltText('Альбом — Cover Art Archive')).toBeNull()
+    expect(within(screen.getByRole('group', { name: 'По названию' })).getByText('Ничего не найдено')).toBeInTheDocument()
+  })
+
+  it('aborts the search on unmount and never reports anything', async () => {
+    let signal: AbortSignal | undefined
+    const { fetchMock, user, view } = await setup(enabled)
+    const routed = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(input) === SEARCH_PATH) {
+        signal = init.signal ?? undefined
+        return new Promise<Response>(() => {})
+      }
+      return routed(input, init)
+    })
+    await user.click(await screen.findByRole('button', { name: 'Найти фон' }))
+    await waitFor(() => expect(signal).toBeDefined())
+    view.unmount()
+    expect(signal!.aborted).toBe(true)
+    expect(onPicked).not.toHaveBeenCalled()
+  })
+
+  it('aborts the pick on unmount and never reports it', async () => {
+    let signal: AbortSignal | undefined
+    let release: (r: Response) => void = () => {}
+    const { fetchMock, user, view } = await searchWith({ status: 200, body: { album: [ALBUM], by_title: [] } })
+    const routed = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (input: RequestInfo | URL, init: RequestInit = {}) => {
+      if (String(input) === PICK_PATH) {
+        signal = init.signal ?? undefined
+        return new Promise<Response>((r) => (release = r))
+      }
+      return routed(input, init)
+    })
+    await user.click(await screen.findByAltText('Альбом — Cover Art Archive'))
+    await waitFor(() => expect(signal).toBeDefined())
+    view.unmount()
+    expect(signal!.aborted).toBe(true)
+    release(json(pickOk.status, pickOk.body))
+    await new Promise((r) => setTimeout(r, 20))
+    expect(onPicked).not.toHaveBeenCalled()
+  })
+
+  it('drops stale results after an invalid token and focuses «Найти фон»', async () => {
     const { user } = await searchWith(
       { status: 200, body: { album: [ALBUM], by_title: [] } },
       { [PICK]: { status: 400, body: { code: 'invalid_token', message: 'x' } } },
@@ -155,6 +223,7 @@ describe('BackgroundSearch', () => {
     await user.click(await screen.findByAltText('Альбом — Cover Art Archive'))
     await screen.findByRole('alert')
     expect(screen.queryByAltText('Альбом — Cover Art Archive')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Найти фон' }))
   })
 
   it('hides the panel when a pick says the search is disabled', async () => {

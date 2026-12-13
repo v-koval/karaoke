@@ -8,7 +8,8 @@ import { imageSearchEnabled, pickBackground, searchBackgrounds, sourceLabel, typ
 
 export interface BackgroundSearchProps {
   productionId: string
-  onPicked(coverId: string): void
+  /** Awaited: «Сохранение…» stays until it settles (e.g. the cover list is refreshed). */
+  onPicked(coverId: string): void | Promise<void>
 }
 
 function errorText(err: unknown): string {
@@ -35,6 +36,10 @@ export function BackgroundSearch({ productionId, onPicked }: BackgroundSearchPro
   const ctrl = useRef<AbortController | null>(null)
   const picked = useRef(onPicked)
   picked.current = onPicked
+  const findButton = useRef<HTMLButtonElement>(null)
+  // Set when results go away (stale token, successful pick): focus returns to
+  // «Найти фон» once it is enabled again.
+  const focusFind = useRef(false)
 
   useEffect(() => {
     const c = new AbortController()
@@ -57,12 +62,24 @@ export function BackgroundSearch({ productionId, onPicked }: BackgroundSearchPro
     return c
   }
 
+  const busy = searching || picking !== null
+  useEffect(() => {
+    if (!focusFind.current || busy || !enabled) return
+    focusFind.current = false
+    findButton.current?.focus()
+  })
+
+  const live = (c: AbortController) => ctrl.current === c && !c.signal.aborted
+
   const fail = (err: unknown) => {
     if (err instanceof ApiError && err.code === 'image_search_disabled') {
       setEnabled(false)
       return
     }
-    if (err instanceof ApiError && err.code === 'invalid_token') setResults(null)
+    if (err instanceof ApiError && err.code === 'invalid_token') {
+      setResults(null)
+      focusFind.current = true
+    }
     setError(errorText(err))
   }
 
@@ -73,11 +90,11 @@ export function BackgroundSearch({ productionId, onPicked }: BackgroundSearchPro
     setResults(null)
     try {
       const found = await searchBackgrounds(productionId, c.signal)
-      if (ctrl.current === c) setResults(found)
+      if (live(c)) setResults(found)
     } catch (err) {
-      if (!isAbort(err) && ctrl.current === c) fail(err)
+      if (!isAbort(err) && live(c)) fail(err)
     } finally {
-      if (ctrl.current === c) setSearching(false)
+      if (live(c)) setSearching(false)
     }
   }
 
@@ -86,19 +103,21 @@ export function BackgroundSearch({ productionId, onPicked }: BackgroundSearchPro
     setPicking(token)
     try {
       const res = await pickBackground(productionId, token, c.signal)
-      if (ctrl.current === c) picked.current(res.cover.id)
+      if (!live(c)) return
+      await picked.current(res.cover.id)
+      if (live(c)) focusFind.current = true
     } catch (err) {
-      if (!isAbort(err) && ctrl.current === c) fail(err)
+      if (!isAbort(err) && live(c)) fail(err)
     } finally {
-      if (ctrl.current === c) setPicking(null)
+      if (live(c)) setPicking(null)
     }
   }
 
   if (!enabled) return null
-  const busy = searching || picking !== null
 
   const group = (key: 'album' | 'by_title', heading: string) => {
-    const items = results?.[key] ?? []
+    // Privacy guard: only server-inlined thumbnails, never a remote URL.
+    const items = (results?.[key] ?? []).filter((c) => typeof c.thumbnail === 'string' && c.thumbnail.startsWith('data:image/'))
     const headingId = `${ids}-${key}`
     return (
       <div role="group" aria-labelledby={headingId} className="background-group">
@@ -121,7 +140,7 @@ export function BackgroundSearch({ productionId, onPicked }: BackgroundSearchPro
   return (
     <div className="background-search">
       <div className="background-search-bar">
-        <button type="button" onClick={() => void search()} disabled={busy}>
+        <button type="button" ref={findButton} onClick={() => void search()} disabled={busy}>
           {searching ? 'Поиск…' : 'Найти фон'}
         </button>
         <p className="hint">Название и исполнитель будут отправлены в MusicBrainz, Deezer и Openverse.</p>

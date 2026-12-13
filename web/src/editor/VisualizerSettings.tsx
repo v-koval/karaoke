@@ -61,6 +61,8 @@ function withImageStyle(v: Visualizer): Visualizer {
   return next
 }
 
+const HTTPS_RE = /^https:\/\//i
+
 function SourceLine({ cover }: { cover: ListedCover }) {
   const src = cover.source
   if (!src) return null
@@ -68,7 +70,7 @@ function SourceLine({ cover }: { cover: ListedCover }) {
   return (
     <p className="cover-source muted">
       {text}
-      {src.landing_url && (
+      {HTTPS_RE.test(src.landing_url) && (
         <>
           {' · '}
           <a href={src.landing_url} target="_blank" rel="noreferrer noopener">
@@ -257,8 +259,11 @@ export function VisualizerSettings({ productionId, title, artist = '', visualize
         )}
         <BackgroundSearch
           productionId={productionId}
-          onPicked={(id) => {
-            void loadCovers()
+          onPicked={async (id) => {
+            // Select only once the list holds the new cover (no "unavailable" flash);
+            // read the latest document after the wait so edits made meanwhile stay.
+            await loadCovers()
+            if (disposed.current) return
             onChange({ ...latest.current, cover_asset: id, cover_style: 'overlay' })
           }}
         />

@@ -191,6 +191,50 @@ describe('found backgrounds and cover style', () => {
     expect(screen.getByRole('radio', { name: 'С графикой' })).toBeChecked()
   })
 
+  const pickRoutes = (secondList: RouteReply) => ({
+    'GET /v1/image-search/status': { status: 200, body: { enabled: true } },
+    [`POST /v1/productions/${PRODUCTION}/background-search`]: {
+      status: 200,
+      body: { album: [], by_title: [{ token: 'tok1', source: 'openverse', thumbnail: 'data:image/jpeg;base64,AA', width: 800, height: 600, title: 'Берёзы', credit: '', license: 'by', landing_url: '' }] },
+    },
+    [`POST /v1/productions/${PRODUCTION}/background-pick`]: { status: 201, body: { cover: sourced(COVER2, 2), created: true, source: SOURCE } },
+    [COVERS]: [{ status: 200, body: { items: [cover(COVER1, 1)] } }, secondList],
+  })
+  const reply = (items: unknown[]) => new Response(JSON.stringify({ items }), { status: 200, headers: { 'Content-Type': 'application/json' } })
+
+  it('selects the picked cover only after the cover list is refreshed', async () => {
+    let release: (r: Response) => void = () => {}
+    const slow = new Promise<Response>((r) => (release = r))
+    await open(pickRoutes(() => slow))
+    fireEvent.click(screen.getByRole('button', { name: 'Найти фон' }))
+    await settle()
+    fireEvent.click(screen.getByAltText('Берёзы — Openverse'))
+    await settle()
+    expect(current()).not.toHaveProperty('cover_asset')
+    expect(screen.queryByText(/недоступная для предпросмотра/)).toBeNull()
+    expect(screen.getByText('Сохранение…')).toBeInTheDocument()
+    release(reply([cover(COVER1, 1), sourced(COVER2, 2)]))
+    await settle()
+    expect(current()).toMatchObject({ cover_asset: COVER2, cover_style: 'overlay' })
+    expect(screen.queryByText(/недоступная для предпросмотра/)).toBeNull()
+    expect(screen.queryByText('Сохранение…')).toBeNull()
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Найти фон' }))
+  })
+
+  it('keeps an unrelated edit made while the pick was in flight', async () => {
+    let release: (r: Response) => void = () => {}
+    const slow = new Promise<Response>((r) => (release = r))
+    await open(pickRoutes(() => slow))
+    fireEvent.click(screen.getByRole('button', { name: 'Найти фон' }))
+    await settle()
+    fireEvent.click(screen.getByAltText('Берёзы — Openverse'))
+    await settle()
+    fireEvent.click(screen.getByRole('radio', { name: 'Светлая' }))
+    release(reply([cover(COVER1, 1), sourced(COVER2, 2)]))
+    await settle()
+    expect(current()).toMatchObject({ theme: 'light', cover_asset: COVER2, cover_style: 'overlay' })
+  })
+
   it('offers the style only with a selected cover and toggles cover_style', async () => {
     await open()
     expect(screen.queryByRole('group', { name: 'Изображение' })).toBeNull()
@@ -219,6 +263,28 @@ describe('found backgrounds and cover style', () => {
     expect(link).toHaveAttribute('rel', 'noreferrer noopener')
     expect(link).toHaveAttribute('target', '_blank')
     expect(screen.getAllByRole('link')).toHaveLength(1)
+  })
+
+  it('omits the link unless the landing page is https', async () => {
+    await open({
+      [COVERS]: {
+        status: 200,
+        body: {
+          items: [
+            sourced(COVER1, 1, { ...SOURCE, title: 'Опасная', landing_url: 'javascript:alert(1)' }),
+            sourced(COVER2, 2, { ...SOURCE, title: 'Простая', landing_url: 'http://example.org/x' }),
+          ],
+        },
+      },
+    })
+    expect(screen.getByText(/Openverse · Опасная/)).toBeInTheDocument()
+    expect(screen.getByText(/Openverse · Простая/)).toBeInTheDocument()
+    expect(screen.queryByRole('link')).toBeNull()
+  })
+
+  it('accepts an upper-case HTTPS landing page', async () => {
+    await open({ [COVERS]: { status: 200, body: { items: [sourced(COVER1, 1, { ...SOURCE, landing_url: 'HTTPS://openverse.org/image/2' })] } } })
+    expect(screen.getByRole('link', { name: 'Источник' })).toHaveAttribute('href', 'HTTPS://openverse.org/image/2')
   })
 
   it('omits the link when the source has no landing page', async () => {

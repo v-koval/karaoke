@@ -720,8 +720,8 @@
   inset: 0;
   background: linear-gradient(
     to top right,
-    color-mix(in srgb, var(--cover-bg, #000000) 80%, transparent),
-    color-mix(in srgb, var(--cover-bg, #000000) 25%, transparent)
+    color-mix(in srgb, var(--cover-bg, var(--surface-2)) 80%, transparent),
+    color-mix(in srgb, var(--cover-bg, var(--surface-2)) 25%, transparent)
   );
 }
 
