@@ -53,7 +53,7 @@ Response 200:
 ```
 
 `Candidate`: `token`, `source` (`coverartarchive` | `deezer` | `openverse`),
-`thumbnail` (a `data:image/jpeg|png;base64,…` URL, at most 64 KiB decoded),
+`thumbnail` (a `data:image/jpeg|png|webp;base64,…` URL, at most 256 KiB decoded),
 `width`, `height` (of the full image when known, else 0), `title` (album or
 picture title, cleaned, ≤ 200 runes), `credit` (Openverse only: «<creator> ·
 <LICENCE> <version>», else empty), `license` (Openverse licence code or empty),
@@ -78,13 +78,18 @@ skipped and logged without the title:
    thumbnail `album.cover_medium` (250 px), full `album.cover_xl` (1000 px).
 3. **Openverse** (by title, up to 4). `GET
    https://api.openverse.org/v1/images/?q=<title>&license=cc0,pdm,by,by-sa,by-nc,by-nc-sa&size=medium,large&mature=false&page_size=10`.
-   Thumbnail = the result's `thumbnail` URL (the API's own proxy), full image
-   = `url`; results whose thumbnail fails (e.g. HTTP 424) are dropped.
+   Thumbnail = the result's `thumbnail` URL (the API's own proxy) with
+   `?compressed=true` (JPEG, typically 100-150 KB; without it the proxy often
+   serves WebP), full image = `url`; results whose `filetype` is present and
+   not `jpg`/`jpeg`/`png` are dropped, as are results whose thumbnail fails
+   (e.g. HTTP 424).
    `credit` = `creator` (or «неизвестный автор») + licence label (`CC0`,
    `Public Domain`, `CC BY 2.0`, …).
 
 The thumbnails are fetched by the server through the public fetcher (below)
-and inlined, so the browser never contacts these hosts.
+and inlined, so the browser never contacts these hosts. Each thumbnail fetch
+has its own 4 s deadline and at most 8 thumbnail attempts are made per source,
+so one slow host cannot starve the later sources.
 
 ## Candidate tokens
 
@@ -138,7 +143,7 @@ Used for every request of this package (search APIs, thumbnails, full images):
 - No proxy from the environment (a proxy would bypass the dial check), no
   cookie jar, no forwarded headers; `User-Agent: karaoke-editor/1 (+local)`.
 - At most 5 redirects, each re-checked (scheme https).
-- Response bodies limited (JSON 2 MiB, thumbnail 64 KiB, image 10 MiB);
+- Response bodies limited (JSON 2 MiB, thumbnail 256 KiB, image 10 MiB);
   oversize is an error, never truncated data.
 - Base URLs of the three APIs are configurable for tests only through the
   constructor; production code uses the constants. Tests use `httptest` TLS
