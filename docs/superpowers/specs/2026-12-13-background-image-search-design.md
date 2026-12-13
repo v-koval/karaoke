@@ -88,8 +88,10 @@ skipped and logged without the title:
 
 The thumbnails are fetched by the server through the public fetcher (below)
 and inlined, so the browser never contacts these hosts. Each thumbnail fetch
-has its own 4 s deadline and at most 8 thumbnail attempts are made per source,
-so one slow host cannot starve the later sources.
+has its own 4 s deadline and at most 8 thumbnail attempts are made per source;
+a source stops fetching thumbnails after its first thumbnail timeout, so a
+stalled host costs at most one 4 s timeout per source (at most 12 s of the
+20 s budget for three sources) and cannot starve the later sources.
 
 ## Candidate tokens
 

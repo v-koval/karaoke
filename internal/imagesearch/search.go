@@ -42,6 +42,13 @@ const (
 
 var ErrUnavailable = errors.New("image search unavailable")
 
+var (
+	// errThumbTimeout means a thumbnail's own deadline fired while the search
+	// was still alive: its host is stalled.
+	errThumbTimeout = errors.New("thumbnail timed out")
+	errNotImage     = errors.New("thumbnail is not a jpeg, png or webp image")
+)
+
 // gate spaces calls by at least interval; callers queue on the mutex.
 type gate struct {
 	mu       sync.Mutex
@@ -131,8 +138,11 @@ func (s *Searcher) Search(parent context.Context, production, title, artist stri
 }
 
 // take turns found results into candidates until into holds limit entries,
-// trying at most MaxThumbAttempts thumbnails. dedupeTitles skips results whose
-// non-empty title equals (case-insensitively) one already in into.
+// trying at most MaxThumbAttempts thumbnails. After the first thumbnail
+// timeout the source's host is treated as stalled and take stops, keeping what
+// it already took, so a stalled host costs at most one ThumbTimeout per source.
+// dedupeTitles (used for Deezer) skips results whose non-empty title equals,
+// case-insensitively, any album already chosen, including earlier Deezer picks.
 func (s *Searcher) take(ctx context.Context, production string, list []found, into *[]Candidate, limit int, dedupeTitles bool) {
 	seen := map[string]bool{}
 	attempts := 0
@@ -143,12 +153,16 @@ func (s *Searcher) take(ctx context.Context, production string, list []found, in
 		f.title = clean(f.title, MaxTitleRunes)
 		f.credit = clean(f.credit, MaxTitleRunes)
 		f.landing = httpsOnly(clean(f.landing, 2048))
-		if seen[f.dedupeKey] || (dedupeTitles && hasTitle(*into, f.title)) || httpsOnly(f.fullURL) == "" {
+		if seen[f.dedupeKey] || (dedupeTitles && hasTitle(*into, f.title)) ||
+			httpsOnly(f.fullURL) == "" || httpsOnly(f.thumbURL) == "" {
 			continue
 		}
 		attempts++
-		thumb, ok := s.thumbnail(ctx, f.thumbURL)
-		if !ok {
+		thumb, err := s.thumbnail(ctx, f.thumbURL)
+		if errors.Is(err, errThumbTimeout) {
+			return
+		}
+		if err != nil {
 			continue
 		}
 		seen[f.dedupeKey] = true
@@ -175,16 +189,20 @@ func hasTitle(cs []Candidate, title string) bool {
 
 // thumbnail fetches a small JPEG, PNG or WebP within its own deadline and
 // returns it as a data: URL.
-func (s *Searcher) thumbnail(ctx context.Context, u string) (string, bool) {
-	ctx, cancel := context.WithTimeout(ctx, s.thumbTimeout)
+// It returns errThumbTimeout when its own deadline fired and ctx is still alive.
+func (s *Searcher) thumbnail(ctx context.Context, u string) (string, error) {
+	tctx, cancel := context.WithTimeout(ctx, s.thumbTimeout)
 	defer cancel()
-	body, _, err := s.fetch.Get(ctx, u, MaxThumbBytes)
+	body, _, err := s.fetch.Get(tctx, u, MaxThumbBytes)
 	if err != nil {
-		return "", false
+		if ctx.Err() == nil && errors.Is(tctx.Err(), context.DeadlineExceeded) {
+			return "", errThumbTimeout
+		}
+		return "", err
 	}
 	mime := http.DetectContentType(body)
 	if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" {
-		return "", false
+		return "", errNotImage
 	}
-	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(body), true
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(body), nil
 }

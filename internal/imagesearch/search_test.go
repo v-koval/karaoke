@@ -561,3 +561,35 @@ func TestSearchSpecialCharactersEndToEnd(t *testing.T) {
 	sameStrings(t, "deezer", f.dzQueries, []string{`artist:"AC/DC" track:"AC/DC & x + y"`})
 	sameStrings(t, "openverse", f.ovQuery, []string{title})
 }
+
+func TestSearchHangingThumbnailHostCostsOneTimeout(t *testing.T) {
+	f := newFakeAPI(t)
+	f.caaHang = true
+	f.mbBody = mbGroups("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
+	s := f.searcher()
+	s.thumbTimeout = 100 * time.Millisecond
+	start := time.Now()
+	res, err := s.Search(context.Background(), testProduction, "Город", "Аквариум")
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	f.mu.Lock()
+	for p, c := range f.hits {
+		if strings.HasPrefix(p, "/release-group/") {
+			n += c
+		}
+	}
+	f.mu.Unlock()
+	if n != 1 {
+		t.Errorf("CAA thumbnail requests = %d, want 1", n)
+	}
+	if limit := 2*s.thumbTimeout + 250*time.Millisecond; elapsed > limit {
+		t.Errorf("search took %s, want < %s", elapsed, limit)
+	}
+	sameStrings(t, "album", titles(res.Album), []string{"ALBUM B", "Deezer One", "Deezer Two", "Deezer Three"})
+	if len(res.ByTitle) != 4 {
+		t.Fatalf("by_title: %q", titles(res.ByTitle))
+	}
+}
