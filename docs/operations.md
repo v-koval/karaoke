@@ -180,8 +180,9 @@ lyrics and user data never leave. The browser never contacts these hosts: the
 API fetches the thumbnails and inlines them as `data:` URLs in the response,
 and downloads the chosen full image itself.
 
-**Endpoints** (editor of the production, or admin; 401 `unauthenticated`
-otherwise):
+**Endpoints** (editor of the production, or admin; otherwise 401
+`unauthenticated` without a session, 403 `forbidden` for non-staff, and 404
+`not_found` for an editor without access to the production):
 
 - `GET /v1/image-search/status` returns `{"enabled": bool}`.
 - `POST /v1/productions/{id}/background-search` (body `{}`) returns

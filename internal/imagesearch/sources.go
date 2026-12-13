@@ -1,6 +1,7 @@
 package imagesearch
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -166,7 +167,9 @@ func (s *Searcher) deezer(ctx context.Context, title, artist string) ([]found, e
 		q = "artist:" + deezerQuote(artist) + " " + q
 	}
 	var resp struct {
-		Data []struct {
+		// Deezer reports quota and other errors as HTTP 200 with an error object.
+		Error json.RawMessage `json:"error"`
+		Data  []struct {
 			Album struct {
 				ID          int64  `json:"id"`
 				Title       string `json:"title"`
@@ -178,6 +181,9 @@ func (s *Searcher) deezer(ctx context.Context, title, artist string) ([]found, e
 	}
 	if err := s.getJSON(ctx, s.ep.Deezer+"/search?q="+url.QueryEscape(q)+"&limit=10", &resp); err != nil {
 		return nil, err
+	}
+	if e := bytes.TrimSpace(resp.Error); len(e) > 0 && string(e) != "null" {
+		return nil, errBadJSON
 	}
 	var out []found
 	seen := map[string]bool{}

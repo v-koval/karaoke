@@ -54,7 +54,7 @@ Response 200:
 
 `Candidate`: `token`, `source` (`coverartarchive` | `deezer` | `openverse`),
 `thumbnail` (a `data:image/jpeg|png|webp;base64,…` URL, at most 256 KiB decoded),
-`width`, `height` (of the full image when known, else 0), `title` (album or
+`width`, `height` (nominal requested sizes for Cover Art Archive (1200) and Deezer (1000); the reported size for Openverse, else 0), `title` (album or
 picture title, cleaned, ≤ 200 runes), `credit` (Openverse only: «<creator> ·
 <LICENCE> <version>», else empty), `license` (Openverse licence code or empty),
 `landing_url` (https page of the picture or album, or empty).
@@ -235,7 +235,7 @@ videos are unaffected (their own picture is used).
   (`cover_style`). The preview approximates overlay (the image with a CSS
   scrim and the generated title/wave elements over it).
 - The cover list shows the source line for found covers (title, credit,
-  licence link).
+  source link (the picture's page)).
 
 ## Errors (codes)
 

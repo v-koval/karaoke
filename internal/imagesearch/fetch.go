@@ -35,6 +35,7 @@ var (
 	refusedPrefixes = parsePrefixes(
 		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4",
 		"::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "100::/64", "2001:db8::/32",
+		"fec0::/10", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24",
 	)
 
 	// allowAnyPort lets tests reach httptest servers on random ports. It is set

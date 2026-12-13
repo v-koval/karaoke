@@ -21,7 +21,8 @@ const (
 	// maxPickBody bounds the background-pick request body.
 	maxPickBody = 8 << 10
 	// MaxConcurrentPicks bounds picks downloading or attaching at once: each
-	// holds up to MaxCoverBytes in memory and decodes the image header.
+	// holds up to MaxCoverBytes in memory and productions.checkImage fully
+	// decodes the image, so memory stays bounded by this limit.
 	MaxConcurrentPicks = 2
 	pickRetryAfter     = "2"
 )

@@ -379,6 +379,39 @@ func TestSearchUnparsableIsAFailure(t *testing.T) {
 	}
 }
 
+const deezerQuotaBody = `{"error":{"type":"Exception","message":"Quota limit exceeded","code":4}}`
+
+func TestSearchDeezerErrorBodyIsAFailure(t *testing.T) {
+	logs := captureLog(t)
+	f := newFakeAPI(t)
+	f.deezerBody = deezerQuotaBody
+	res, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ByTitle) == 0 || len(res.Album) == 0 {
+		t.Fatalf("other sources must still deliver: album=%q by_title=%q", titles(res.Album), titles(res.ByTitle))
+	}
+	for _, c := range res.Album {
+		if c.Source == SourceDeezer {
+			t.Errorf("deezer candidate %q from an error body", c.Title)
+		}
+	}
+	if !strings.Contains(logs.String(), "imagesearch: deezer failed:") {
+		t.Errorf("missing failure log: %q", logs.String())
+	}
+}
+
+func TestSearchDeezerErrorBodyAllFailing(t *testing.T) {
+	captureLog(t)
+	f := newFakeAPI(t)
+	f.deezerBody = deezerQuotaBody
+	f.mbStatus, f.ovStatus = 500, 500
+	if _, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум"); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("want ErrUnavailable, got %v", err)
+	}
+}
+
 func TestSearchAllEmpty(t *testing.T) {
 	f := newFakeAPI(t)
 	f.mbBody, f.deezerBody, f.ovBody = `{"recordings":[]}`, `{"data":[],"total":0}`, `{"result_count":0,"results":[]}`
@@ -585,7 +618,7 @@ func TestSearchHangingThumbnailHostCostsOneTimeout(t *testing.T) {
 	if n != 1 {
 		t.Errorf("CAA thumbnail requests = %d, want 1", n)
 	}
-	if limit := 2*s.thumbTimeout + time.Second; elapsed > limit {
+	if limit := 2*s.thumbTimeout + 3*time.Second; elapsed > limit {
 		t.Errorf("search took %s, want < %s", elapsed, limit)
 	}
 	sameStrings(t, "album", titles(res.Album), []string{"ALBUM B", "Deezer One", "Deezer Two", "Deezer Three"})

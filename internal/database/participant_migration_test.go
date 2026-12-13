@@ -170,3 +170,36 @@ func TestParticipantMigrationPreservesStaffAndGuardsLibraryData(t *testing.T) {
 		t.Fatalf("participant enum must remain: exists=%v err=%v", roleExists, err)
 	}
 }
+
+func TestCoverSourcesMigrationUpDownUp(t *testing.T) {
+	db, _ := migrationDB(t, 10)
+	ctx := context.Background()
+	exists := func() bool {
+		var ok bool
+		if err := db.QueryRowContext(ctx, `SELECT to_regclass('cover_sources') IS NOT NULL`).Scan(&ok); err != nil {
+			t.Fatal(err)
+		}
+		return ok
+	}
+	if exists() {
+		t.Fatal("cover_sources must not exist before the migration")
+	}
+	if err := goose.UpContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	if !exists() {
+		t.Fatal("cover_sources missing after up to latest")
+	}
+	if err := goose.DownContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	if exists() {
+		t.Fatal("cover_sources still exists after down")
+	}
+	if err := goose.UpContext(ctx, db, "."); err != nil {
+		t.Fatal(err)
+	}
+	if !exists() {
+		t.Fatal("cover_sources missing after second up")
+	}
+}
