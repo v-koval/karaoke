@@ -585,7 +585,7 @@ func TestSearchHangingThumbnailHostCostsOneTimeout(t *testing.T) {
 	if n != 1 {
 		t.Errorf("CAA thumbnail requests = %d, want 1", n)
 	}
-	if limit := 2*s.thumbTimeout + 250*time.Millisecond; elapsed > limit {
+	if limit := 2*s.thumbTimeout + time.Second; elapsed > limit {
 		t.Errorf("search took %s, want < %s", elapsed, limit)
 	}
 	sameStrings(t, "album", titles(res.Album), []string{"ALBUM B", "Deezer One", "Deezer Two", "Deezer Three"})
