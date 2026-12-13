@@ -33,7 +33,8 @@ input replaces ``soundfont`` with ``accompaniment_mode="demucs_no_vocals"``,
 ``source_sha256``, ``demucs_model``, ``mix_version`` and the exact three or five stem
 descriptors. It validates the job revision locally, then fetches and validates
 that exact revision for score, lyrics and visualizer exports; an empty score is
-allowed. Only the verified drums, bass and other stems are mixed, from 0 ms for
+allowed. Only the verified drums, bass and other stems (plus piano and guitar
+for six-stem separations) are mixed, from 0 ms for
 the production duration. SoundFont download, FluidSynth, MIDI-for-audio and the
 audible-note requirement are skipped. Its v2 manifest exposes stem hashes and
 sizes, never their storage descriptors.

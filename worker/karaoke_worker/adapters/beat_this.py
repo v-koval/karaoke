@@ -71,6 +71,9 @@ def track(working: Path, out_dir: Path, cache_dir: Path, *, duration_ms: int, ti
         output.unlink(missing_ok=True)  # a stale result from an earlier attempt must never pass as fresh
     except OSError:
         raise StageError("invalid_input", "The Beat This! output directory is not writable", False) from None
+    # -P keeps the working directory off sys.path. Not -I: the package and its
+    # dependencies live in the worker venv and -I would also drop the PYTHON*
+    # environment the image sets. The checkpoint itself is SHA-256 pinned.
     command = [sys.executable, "-P", "-m", "karaoke_worker.adapters.beat_this_inference", str(Path(checkpoint).resolve()),
                str(Path(working).resolve()), str(output)]
     run_bounded(command, timeout, cancel_event, env=dict(os.environ, CUDA_VISIBLE_DEVICES="-1"),

@@ -221,6 +221,42 @@ Cancelling never deletes revisions; a cancelled render publishes nothing
 Python worker, MinIO and FFprobe in `worker/tests/test_recovery_real.py`). A pipeline that was
 cancelled restarts by uploading the source again.
 
+## Reprocessing a song
+
+Staff can rerun the whole pipeline from the live source with chosen models
+(**Повторная обработка** on the production page, `POST
+/v1/productions/{id}/reprocess`; the choices come from `GET
+/v1/pipeline/options` and the `KARAOKE_PIPELINE_*` lists). The result becomes
+a new draft revision; older revisions stay. With **Сохранить текущий текст**
+the draft keeps the current revision's lyrics (only when that revision was
+made from the same source), and what recognition heard is offered in the
+editor's reference panel as «Распознано при повторной обработке».
+
+- A reprocess with exactly the same models as the last run reuses every stage
+  and attaches no new revision.
+- A production that is already being processed answers `409 job_active`;
+  previews never block.
+- A reprocess that fails or is cancelled on a production that already has a
+  revision leaves it editable (`needs_editing`, or `published` stays
+  `published`); the job keeps the error. **Повторить** is not offered for it:
+  start a new reprocess instead.
+- A reprocess that finishes on a published production leaves a new draft and
+  moves the production to `needs_editing`; the published package is unchanged
+  until the next publication.
+
+Known limitations (follow-ups):
+
+- Separated-accompaniment renders take the newest succeeded separation of the
+  source, whatever its Demucs model (`separationQuery` in
+  `internal/packages/separation.go`). After a reprocess with another model, a
+  new render of an older revision uses the newer stems. Published packages are
+  immutable and unaffected.
+- Package `model_versions` likewise come from the newest succeeded
+  `transcribe_score` of the source (`internal/packages/repository.go`), not
+  from the run that produced the rendered revision.
+- A reprocess of a production without any revision gets the initial-draft
+  summary rather than the reprocess summary.
+
 ## Backup and restore
 
 Back up PostgreSQL and the bucket together (packages reference objects by
