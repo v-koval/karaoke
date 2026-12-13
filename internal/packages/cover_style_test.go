@@ -137,3 +137,37 @@ func TestRenderJobCarriesCoverStyleAndCredit(t *testing.T) {
 		})
 	}
 }
+
+// TestRenderRejectsForeignOrNonImageCover guards the cover query (with its
+// cover_sources join): only image assets of this production are covers.
+func TestRenderRejectsForeignOrNonImageCover(t *testing.T) {
+	e := newEnv(t)
+	admin, owner := e.user(t, "admin"), e.user(t, "editor")
+	sf := e.soundfont(t, admin, sf2("bad-cover-"+randHex(8)))
+	other := e.production(t, owner, 3)
+	foreign, _ := e.insertCover(t, other, "openverse", "A · CC BY 2.0")
+	base := `{"schema_version":1,"theme":"dark","background":"#000000","foreground":"#FFFFFF","show_wave":true,"cover_style":"overlay"`
+	for _, tc := range []struct {
+		name  string
+		asset func(p prod) string
+	}{
+		{"asset of another production with a cover source", func(prod) string { return foreign }},
+		{"random uuid", func(prod) string {
+			b := randHex(16)
+			return b[:8] + "-" + b[8:12] + "-4" + b[13:16] + "-8" + b[17:20] + "-" + b[20:32]
+		}},
+		{"non-image asset of this production", func(p prod) string {
+			return e.scalar(t, `INSERT INTO assets (production_id, kind, storage_key, mime, size_bytes, sha256)
+VALUES ($1::uuid, 'cover', $2, 'audio/mpeg', 10, $3) RETURNING id::text`, p.ID, "productions/"+p.ID+"/covers/"+randHex(8)+".mp3", randHex(32))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := e.production(t, owner, 3)
+			e.exec(t, `UPDATE revisions SET visualizer = $2::jsonb WHERE id = $1::uuid`, p.Revision, base+`,"cover_asset":"`+tc.asset(p)+`"}`)
+			rec, _ := e.requestRender(t, owner, p.Revision, renderBody(sf))
+			if rec.Code != http.StatusUnprocessableEntity || code(t, rec) != "invalid_cover" {
+				t.Fatalf("render %d %s, want 422 invalid_cover", rec.Code, rec.Body)
+			}
+		})
+	}
+}
