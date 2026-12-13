@@ -114,6 +114,10 @@ def test_output_root_never_overwrites_existing_evidence(runner, tmp_path):
     assert sentinel.read_text(encoding="utf-8") == "keep"
 
 
+def test_stem_ensemble_is_an_evaluated_model(runner):
+    assert "stem_ensemble" in runner.MODEL_NAMES
+
+
 def test_case_id_is_one_based_and_zero_padded(runner):
     assert runner.case_id("song", 0) == "song-01"
     assert runner.case_id("song", 1) == "song-02"
@@ -631,3 +635,128 @@ def test_cli_user_songs_are_anonymized_and_gate_requires_both_models(
         str(candidate_out), json.dumps(candidate_report["aggregate"], allow_nan=False, sort_keys=True),
         str(both_out), json.dumps(both_report["aggregate"], allow_nan=False, sort_keys=True),
     ]
+
+
+def test_transcribe_ensemble_runs_the_pipeline_ensemble_code_path(runner, tmp_path, monkeypatch):
+    working = tmp_path / "working.wav"
+    stems6 = {name: tmp_path / "stems6" / f"{name}.wav"
+              for name in ("vocals", "drums", "bass", "other", "guitar", "piano")}
+    calls = []
+
+    def fake_ensemble(local, ws, **kwargs):
+        calls.append((local, ws, kwargs))
+        return {"tracks": []}, {"score": ws / "exports" / "score.json"}, [{"code": "w", "message": "m"}], {
+            "tempos": [{"time_ms": 0, "bpm": 120.0}], "tempo_bpm": 120.0, "drum_onsets": 7,
+            "quantized_notes": 3, "raw_assets": [],
+        }
+
+    monkeypatch.setattr(runner.pipeline, "ensemble_score", fake_ensemble)
+    configured = settings()
+
+    score, paths, metadata = runner.transcribe_ensemble(
+        working, stems6, 2000, tmp_path / "ensemble", "seed", configured
+    )
+
+    local, ws, kwargs = calls[0]
+    assert local == {"working": working, **stems6}
+    assert ws == tmp_path / "ensemble"
+    assert kwargs == {"seed": "seed", "duration_ms": 2000, "settings": configured, "cancel_event": None}
+    assert score == {"tracks": []} and paths == {"score": tmp_path / "ensemble" / "exports" / "score.json"}
+    assert metadata["warnings"] == [{"code": "w", "message": "m"}]
+    assert metadata["peak_rss_bytes"] is None and isinstance(metadata["wall_ms"], int)
+    assert metadata["tempos"] == [{"time_ms": 0, "bpm": 120.0}]
+    assert (metadata["drum_onsets"], metadata["quantized_notes"]) == (7, 3)
+    assert_no_paths(metadata)
+
+
+def test_run_case_separates_six_stems_for_stem_ensemble(runner, tmp_path, monkeypatch):
+    working, stems, calls = install_run_case_fakes(runner, monkeypatch, tmp_path)
+    stems6 = {name: tmp_path / "stems6" / f"{name}.wav"
+              for name in ("vocals", "drums", "bass", "other", "guitar", "piano")}
+
+    def separate(source, out_dir, **kwargs):
+        calls["demucs"].append((source, out_dir, kwargs))
+        return stems6 if kwargs["model"] == "htdemucs_6s" else stems
+
+    monkeypatch.setattr(runner.demucs, "separate", separate)
+    ensemble_calls = []
+
+    def ensemble(**kwargs):
+        ensemble_calls.append(kwargs)
+        return {"tracks": []}, {}, {"warnings": [], "wall_ms": 30, "peak_rss_bytes": None,
+                                    "tempos": [{"time_ms": 0, "bpm": 120.0}], "drum_onsets": 2,
+                                    "quantized_notes": 1}
+
+    monkeypatch.setattr(runner, "transcribe_ensemble", ensemble)
+
+    case = runner.run_case(
+        "pop_backbeat", working, 2000, tmp_path / "case", "seed", settings(),
+        ["basic_pitch", "stem_ensemble"], reference={"tracks": []},
+    )
+
+    assert [(out_dir, kwargs["model"]) for _, out_dir, kwargs in calls["demucs"]] == [
+        (tmp_path / "case" / "stems", "htdemucs"), (tmp_path / "case" / "stems6", "htdemucs_6s"),
+    ]
+    assert calls["demucs"][1][2] == {"model": "htdemucs_6s", "timeout": 20.0, "cancel_event": None}
+    assert ensemble_calls[0]["working"] == working and ensemble_calls[0]["stems6"] == stems6
+    assert ensemble_calls[0]["out_dir"] == tmp_path / "case" / "stem_ensemble"
+    assert (ensemble_calls[0]["duration_ms"], ensemble_calls[0]["seed"]) == (2000, "seed")
+    assert set(case["models"]) == {"basic_pitch", "stem_ensemble"}
+    assert "evaluation" in case["models"]["stem_ensemble"]
+    assert calls["candidate"] == []
+    assert_no_paths(case)
+
+
+def test_run_case_ensemble_only_skips_four_stem_work(runner, tmp_path, monkeypatch):
+    working, stems, calls = install_run_case_fakes(
+        runner, monkeypatch, tmp_path, baseline_available=False
+    )
+    monkeypatch.setattr(runner.rhythm, "estimate_tempo",
+                        lambda path: (_ for _ in ()).throw(AssertionError("no shared tempo needed")))
+    monkeypatch.setattr(runner.basic_pitch, "transcribe_notes",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("no shared vocals needed")))
+    monkeypatch.setattr(runner, "transcribe_ensemble", lambda **kwargs: (
+        {"tracks": []}, {}, {"warnings": [], "wall_ms": 1, "peak_rss_bytes": None, "tempos": [],
+                             "drum_onsets": 0, "quantized_notes": 0}))
+
+    case = runner.run_case("song-01", working, 1000, tmp_path / "case", "seed", settings(), ["stem_ensemble"])
+
+    assert [kwargs["model"] for _, _, kwargs in calls["demucs"]] == ["htdemucs_6s"]
+    assert set(case["models"]) == {"stem_ensemble"} and "evaluation" not in case["models"]["stem_ensemble"]
+
+
+def test_cli_reports_ensemble_gate_without_changing_default_gate(runner, tmp_path, monkeypatch):
+    soundfont = tmp_path / "soundfont.sf2"
+    soundfont.write_bytes(b"soundfont")
+    monkeypatch.setattr(runner.evaluation_fixtures, "FIXTURE_NAMES", ("synthetic",))
+    monkeypatch.setattr(runner.evaluation_fixtures, "write_fixture",
+                        lambda name, directory: SimpleNamespace(reference_midi=tmp_path / "reference.mid"))
+    monkeypatch.setattr(runner.evaluation_fixtures, "render_mix", lambda *args: None)
+    monkeypatch.setattr(runner.evaluation_fixtures, "fixture_score", lambda name: {"duration_ms": 2000, "tracks": []})
+    monkeypatch.setattr(runner, "_source_seed", lambda path: "seed")
+    monkeypatch.setattr(runner.Settings, "from_env", classmethod(lambda cls: settings()))
+
+    def run_case(identifier, working, duration_ms, out_dir, seed, configured, models, reference=None):
+        return {"id": identifier, "models": {
+            model: {"wall_ms": 1, "peak_rss_bytes": None, "warnings": [], "evaluation": empty_evaluation(runner)}
+            for model in models}}
+
+    monkeypatch.setattr(runner, "run_case", run_case)
+
+    def fake_output_root(root, requested):
+        requested.mkdir(parents=True, exist_ok=False)
+        return requested
+
+    monkeypatch.setattr(runner, "output_root", fake_output_root)
+    out = tmp_path / "report"
+
+    assert runner.main(["--soundfont", str(soundfont), "--out", str(out),
+                        "--models", "basic_pitch", "stem_ensemble"]) == 0
+
+    report = json.loads((out / "report.json").read_text(encoding="utf-8"))
+    assert "default_gate" not in report
+    assert report["ensemble_gate"]["reasons"] == ["micro_onset_f1_gain_below_5_points"]
+    assert set(report["drum_classes"]) == {"basic_pitch", "stem_ensemble"}
+    markdown = (out / "report.md").read_text(encoding="utf-8")
+    assert "## stem_ensemble vs basic_pitch gate" in markdown
+    assert "## Drum classes: stem_ensemble" in markdown

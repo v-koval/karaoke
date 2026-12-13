@@ -163,7 +163,7 @@ def test_evaluate_scores_reports_global_and_all_family_metrics():
 
     result = evaluation.evaluate_scores(reference, predicted)
 
-    assert list(result) == ["global", "families"]
+    assert list(result) == ["global", "families", "drum_classes"]
     assert list(result["global"]) == ["onset", "onset_offset"]
     assert list(result["families"]) == ["Bass", "Drums", "Guitar", "Keyboard", "Other"]
     assert result["global"]["onset"]["tp"] == 1
@@ -293,3 +293,32 @@ def test_aggregate_empty_reports_has_zero_sums_and_undefined_macro_metrics():
         for family in evaluation.FAMILIES:
             assert result["micro"]["families"][family][mode]["tp"] == 0
             assert result["macro"]["families"][family][mode]["f1"] is None
+
+
+def _drum_score(notes):
+    return {"tracks": [{"id": "d", "channel": 9, "program": 0, "muted": False,
+                        "notes": [{"id": str(i), "pitch": p, "start_ms": t, "duration_ms": 80, "velocity": 90}
+                                  for i, (p, t) in enumerate(notes)]}]}
+
+
+def test_drum_classes_report_per_pitch_onset_metrics():
+    reference = _drum_score([(36, 0), (38, 500), (42, 250)])
+    predicted = _drum_score([(36, 10), (36, 500), (42, 260)])
+    report = evaluation.drum_classes(reference, predicted)
+    assert report["36"]["tp"] == 1 and report["38"]["fn"] == 1 and report["42"]["tp"] == 1
+    assert report["36"]["fp"] == 1 and set(report) == {"36", "38", "42"}
+
+
+def test_evaluate_scores_includes_drum_classes():
+    reference = _drum_score([(36, 0), (42, 250)])
+    result = evaluation.evaluate_scores(reference, _drum_score([(42, 250)]))
+    assert result["drum_classes"]["42"]["tp"] == 1 and result["drum_classes"]["36"]["fn"] == 1
+    assert result["drum_classes"]["38"]["f1"] is None
+
+
+def test_aggregate_drum_classes_sums_counts_across_reports():
+    first = evaluation.evaluate_scores(_drum_score([(36, 0)]), _drum_score([(36, 0), (38, 0)]))
+    second = evaluation.evaluate_scores(_drum_score([(36, 0), (42, 500)]), _drum_score([]))
+    total = evaluation.aggregate_drum_classes([first, second, {"global": {}}])
+    assert (total["36"]["tp"], total["36"]["fn"]) == (1, 1)
+    assert (total["38"]["fp"], total["42"]["fn"]) == (1, 1)

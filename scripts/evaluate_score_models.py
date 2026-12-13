@@ -22,10 +22,12 @@ from typing import Any, Mapping, Sequence
 
 from karaoke_worker.adapters import basic_pitch, demucs, ffmpeg, mr_mt3, rhythm
 from karaoke_worker.contracts import contract_json_dumps
+from karaoke_worker import pipeline
 from karaoke_worker.pipeline import Settings
 from karaoke_worker.score import builder, evaluation, evaluation_fixtures, model_draft
 
-MODEL_NAMES = ("basic_pitch", "mr_mt3")
+MODEL_NAMES = ("basic_pitch", "mr_mt3", "stem_ensemble")
+ENSEMBLE_DEMUCS_MODEL = pipeline.ENSEMBLE_DEMUCS_MODEL
 
 
 def _is_link_or_reparse_point(path: Path) -> bool:
@@ -159,6 +161,28 @@ def transcribe_candidate(working, vocal_notes, tempo_bpm, duration_ms, out_dir, 
     return score, paths, metadata
 
 
+def transcribe_ensemble(working, stems6, duration_ms, out_dir, seed, settings):
+    """Run the production stem_ensemble code path (pipeline.ensemble_score) on six stems."""
+    started = time.monotonic()
+    score, paths, warnings, extras = pipeline.ensemble_score(
+        {"working": working, **stems6},
+        Path(out_dir),
+        seed=seed,
+        duration_ms=duration_ms,
+        settings=settings,
+        cancel_event=None,
+    )
+    metadata = {
+        "warnings": warnings,
+        "wall_ms": round((time.monotonic() - started) * 1000),
+        "peak_rss_bytes": None,
+        "tempos": extras["tempos"],
+        "drum_onsets": extras["drum_onsets"],
+        "quantized_notes": extras["quantized_notes"],
+    }
+    return score, paths, metadata
+
+
 def run_case(
     identifier,
     working,
@@ -169,16 +193,22 @@ def run_case(
     models,
     reference=None,
 ):
-    """Evaluate selected models with one Demucs separation and shared inputs."""
+    """Evaluate selected models with shared Demucs separations and shared inputs.
+
+    Basic Pitch and MR-MT3 share one separation with the configured model;
+    stem_ensemble gets its own htdemucs_6s separation.
+    """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stems = demucs.separate(
-        working,
-        out_dir / "stems",
-        model=settings.demucs_model,
-        timeout=settings.demucs_timeout,
-        cancel_event=None,
-    )
+    stems = None
+    if "basic_pitch" in models or "mr_mt3" in models:
+        stems = demucs.separate(
+            working,
+            out_dir / "stems",
+            model=settings.demucs_model,
+            timeout=settings.demucs_timeout,
+            cancel_event=None,
+        )
     case = {"id": identifier, "models": {}}
 
     baseline = None
@@ -197,7 +227,7 @@ def run_case(
         vocal_notes = baseline[2]["vocal_notes"]
         tempo_bpm = baseline[2]["tempo_bpm"]
         shared_warnings = list(baseline[2]["shared_warnings"])
-    else:
+    elif "mr_mt3" in models:
         tempo_bpm, tempo_warnings = rhythm.estimate_tempo(working)
         vocal_notes, vocal_warnings = basic_pitch.transcribe_notes(
             stems["vocals"],
@@ -237,6 +267,27 @@ def run_case(
         if reference is not None:
             result["evaluation"] = evaluation.evaluate_scores(reference, score)
         case["models"]["mr_mt3"] = result
+
+    if "stem_ensemble" in models:
+        stems6 = demucs.separate(
+            working,
+            out_dir / "stems6",
+            model=ENSEMBLE_DEMUCS_MODEL,
+            timeout=settings.demucs_timeout,
+            cancel_event=None,
+        )
+        score, _, metadata = transcribe_ensemble(
+            working=working,
+            stems6=stems6,
+            duration_ms=duration_ms,
+            out_dir=out_dir / "stem_ensemble",
+            seed=seed,
+            settings=settings,
+        )
+        result = dict(metadata)
+        if reference is not None:
+            result["evaluation"] = evaluation.evaluate_scores(reference, score)
+        case["models"]["stem_ensemble"] = result
 
     return case
 
@@ -292,18 +343,34 @@ def markdown_report(report: Mapping[str, Any]) -> str:
                 f"| {family} | {metrics['tp']} | {metrics['fp']} | {metrics['fn']} | "
                 f"{_display(metrics['f1'])} |"
             )
+    for model, classes in report.get("drum_classes", {}).items():
+        lines.extend([
+            "",
+            f"## Drum classes: {model}",
+            "",
+            "| GM pitch | TP | FP | FN | F1 |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ])
+        for pitch, metrics in classes.items():
+            lines.append(
+                f"| {pitch} | {metrics['tp']} | {metrics['fp']} | {metrics['fn']} | "
+                f"{_display(metrics['f1'])} |"
+            )
     lines.extend([
         "",
         "Families without reference notes have undefined F1 but retain FP.",
     ])
-    if "default_gate" in report:
+    for key, title in (("default_gate", "Default gate"),
+                       ("ensemble_gate", "stem_ensemble vs basic_pitch gate")):
+        if key not in report:
+            continue
         lines.extend([
             "",
-            "## Default gate",
+            f"## {title}",
             "",
             "```json",
             json.dumps(
-                report["default_gate"], ensure_ascii=False, allow_nan=False,
+                report[key], ensure_ascii=False, allow_nan=False,
                 sort_keys=True, indent=2,
             ),
             "```",
@@ -371,6 +438,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "fixtures": fixture_cases,
         "user_song_count": len(args.song),
         "aggregate": {},
+        "drum_classes": {},
     }
     if fixture_cases:
         for model in models:
@@ -381,14 +449,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             ]
             if reports:
                 report["aggregate"][model] = evaluation.aggregate_reports(reports)
-        if "basic_pitch" in models and "mr_mt3" in models:
+                report["drum_classes"][model] = evaluation.aggregate_drum_classes(reports)
+        # The gate block compares a candidate with the baseline; it never changes the default.
+        for candidate, key in (("mr_mt3", "default_gate"), ("stem_ensemble", "ensemble_gate")):
+            if "basic_pitch" not in models or candidate not in models:
+                continue
             baseline_reports = [
                 case["models"]["basic_pitch"]["evaluation"] for case in fixture_cases
             ]
             candidate_reports = [
-                case["models"]["mr_mt3"]["evaluation"] for case in fixture_cases
+                case["models"][candidate]["evaluation"] for case in fixture_cases
             ]
-            report["default_gate"] = evaluation.automatic_default_gate(
+            report[key] = evaluation.automatic_default_gate(
                 baseline_reports, candidate_reports
             )
 

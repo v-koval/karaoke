@@ -501,6 +501,90 @@ def _verified(stage: _Stage, artifact: Mapping[str, Any], filename: str, what: s
     return local
 
 
+def _no_check() -> None:
+    return None
+
+
+def _no_progress(progress: int, assets: list[dict] = ()) -> None:
+    return None
+
+
+def ensemble_score(local: Mapping[str, Path], ws: Path, *, seed: str, duration_ms: int, settings: Settings,
+                   cancel_event: Any, upload: Callable[[str, Path], Any] | None = None,
+                   check: Callable[[], None] = _no_check,
+                   progress: Callable[..., None] = _no_progress) -> tuple[dict, dict[str, Path], list[dict], dict]:
+    """The stem_ensemble transcription of verified local inputs (working audio and the six stems).
+
+    Returns (score, export paths, warnings, extras with tempos, tempo_bpm,
+    drum_onsets, quantized_notes and raw_assets). ``upload(name, path)`` is
+    called per raw MIDI and its result registered with ``progress(25 + 10i,
+    [asset])``; ``check()`` runs between steps (the stage's lease check). The
+    evaluation runner uses the no-op defaults: nothing is uploaded.
+    """
+    ws = Path(ws)
+    # Fail fast: without Basic Pitch the beat tracking (up to its timeout) would be wasted.
+    if basic_pitch.version() is None or basic_pitch.executable() is None:
+        raise StageError("model_unavailable", "Basic Pitch is not installed (it runs in the Linux worker image only)",
+                         False)
+    warnings: list[dict] = []
+    raw_assets: list[Any] = []
+    beats = beat_this.track(local["working"], ws / "beat_this", settings.beat_this_cache_dir,
+                            duration_ms=duration_ms, timeout=settings.beat_this_timeout,
+                            download_timeout=settings.beat_this_download_timeout, cancel_event=cancel_event)
+    check()
+    lines = None
+    if len(beats.beats_ms) >= 2:  # downbeats alone never make a grid
+        try:
+            tempos = beatgrid.tempo_map(beats.beats_ms)
+            lines = beatgrid.grid_lines(beats.beats_ms, duration_ms)
+        except ValueError:
+            raise StageError("invalid_output", "Beat This! beats do not form a usable beat grid", False) from None
+    else:
+        bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
+        tempos = [{"time_ms": 0, "bpm": bpm}]
+        warnings += tempo_warnings
+        warnings.append({"code": "beats_insufficient",
+                         "message": "Beat This! found fewer than two beats; one tempo, no quantization"})
+    tempo_bpm = tempos[0]["bpm"]
+    progress(20)
+    stem_notes: dict[str, list[dict]] = {}
+    quantized = 0
+    for i, name in enumerate(ENSEMBLE_STEMS):
+        preset = stem_presets.PRESETS[name]
+        midi = basic_pitch.transcribe(local[name], ws / "basic_pitch" / name, timeout=settings.basic_pitch_timeout,
+                                      cancel_event=cancel_event, options=preset.options)
+        check()
+        notes, stem_warnings = basic_pitch.read_notes(midi, duration_ms=duration_ms)
+        warnings += [{"code": w["code"], "message": f"{name} stem: {w['message']}"} for w in stem_warnings]
+        asset = upload(f"{name}.raw.mid", midi) if upload is not None else None
+        if asset is not None:
+            raw_assets.append(asset)
+        notes, preset_warnings = stem_presets.apply(name, notes)  # its messages already name the stem
+        warnings += preset_warnings
+        if lines is not None and preset.quantize:
+            notes, moved = beatgrid.quantize_notes(notes, lines, beatgrid.SNAP_FRACTION, duration_ms=duration_ms)
+            quantized += moved
+        stem_notes[name] = notes
+        progress(25 + 10 * i, [asset] if asset is not None else [])
+    check()
+    drums = drum_bands.drum_notes(local["drums"], duration_ms=duration_ms)
+    check()
+    drum_onsets = len(drums)
+    if lines is not None:
+        drums = beatgrid.quantize_onsets(drums, lines, beatgrid.DRUM_SNAP_FRACTION, duration_ms=duration_ms)
+    stem_notes["drums"] = drums
+    try:
+        score, score_warnings = builder.build_score(seed=seed, duration_ms=duration_ms, tempo_bpm=tempo_bpm,
+                                                    stem_notes=stem_notes, layout="ensemble", tempos=tempos)
+        paths = builder.write_exports(score, ws / "exports")
+    except ValueError:
+        raise StageError("invalid_output", "The ensemble score does not satisfy the score contract", False) from None
+    warnings += score_warnings
+    extras = {"tempos": tempos, "tempo_bpm": tempo_bpm, "drum_onsets": drum_onsets, "quantized_notes": quantized,
+              "raw_assets": raw_assets}
+    return score, paths, warnings, extras
+
+
 def _transcribe_score(stage: _Stage) -> HandlerResult:
     started = time.monotonic()
     job, settings = stage.job, stage.settings
@@ -528,60 +612,14 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     raw_assets: list[dict] = []
     extra_output: dict[str, Any] = {}
     if transcriber == "stem_ensemble":
-        # Fail fast: without Basic Pitch the beat tracking (up to its timeout) would be wasted.
-        if basic_pitch.version() is None or basic_pitch.executable() is None:
-            raise StageError("model_unavailable", "Basic Pitch is not installed (it runs in the Linux worker image only)",
-                             False)
-        beats = beat_this.track(local["working"], stage.ws / "beat_this", settings.beat_this_cache_dir,
-                                duration_ms=duration_ms, timeout=settings.beat_this_timeout,
-                                download_timeout=settings.beat_this_download_timeout, cancel_event=stage.ctx.lease_lost)
-        stage.ctx.check()
-        lines = None
-        if len(beats.beats_ms) >= 2:  # downbeats alone never make a grid
-            try:
-                tempos = beatgrid.tempo_map(beats.beats_ms)
-                lines = beatgrid.grid_lines(beats.beats_ms, duration_ms)
-            except ValueError:
-                raise StageError("invalid_output", "Beat This! beats do not form a usable beat grid", False) from None
-        else:
-            bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
-            tempos = [{"time_ms": 0, "bpm": bpm}]
-            warnings += tempo_warnings
-            warnings.append({"code": "beats_insufficient",
-                             "message": "Beat This! found fewer than two beats; one tempo, no quantization"})
-        tempo_bpm = tempos[0]["bpm"]
-        stage.checkpoint(20)
-        stem_notes: dict[str, list[dict]] = {}
-        quantized = 0
-        for i, name in enumerate(ENSEMBLE_STEMS):
-            preset = stem_presets.PRESETS[name]
-            midi = basic_pitch.transcribe(local[name], stage.ws / "basic_pitch" / name, timeout=settings.basic_pitch_timeout,
-                                          cancel_event=stage.ctx.lease_lost, options=preset.options)
-            stage.ctx.check()
-            notes, stem_warnings = basic_pitch.read_notes(midi, duration_ms=duration_ms)
-            warnings += [{"code": w["code"], "message": f"{name} stem: {w['message']}"} for w in stem_warnings]
-            raw_assets.append(stage.upload(f"{name}.raw.mid", midi, "audio/midi", "transcriber_midi"))
-            notes, preset_warnings = stem_presets.apply(name, notes)  # its messages already name the stem
-            warnings += preset_warnings
-            if lines is not None and preset.quantize:
-                notes, moved = beatgrid.quantize_notes(notes, lines, beatgrid.SNAP_FRACTION, duration_ms=duration_ms)
-                quantized += moved
-            stem_notes[name] = notes
-            stage.checkpoint(25 + 10 * i, [raw_assets[-1]])
-        stage.ctx.check()
-        drums = drum_bands.drum_notes(local["drums"], duration_ms=duration_ms)
-        stage.ctx.check()
-        extra_output = {"drum_onsets": len(drums), "quantized_notes": quantized}
-        if lines is not None:
-            drums = beatgrid.quantize_onsets(drums, lines, beatgrid.DRUM_SNAP_FRACTION, duration_ms=duration_ms)
-        stem_notes["drums"] = drums
-        try:
-            score, score_warnings = builder.build_score(seed=job.input_hash, duration_ms=duration_ms, tempo_bpm=tempo_bpm,
-                                                        stem_notes=stem_notes, layout="ensemble", tempos=tempos)
-            paths = builder.write_exports(score, stage.ws / "exports")
-        except ValueError:
-            raise StageError("invalid_output", "The ensemble score does not satisfy the score contract", False) from None
-        warnings += score_warnings
+        score, paths, warnings, extras = ensemble_score(
+            local, stage.ws, seed=job.input_hash, duration_ms=duration_ms, settings=settings,
+            cancel_event=stage.ctx.lease_lost, check=stage.ctx.check,
+            upload=lambda name, path: stage.upload(name, path, "audio/midi", "transcriber_midi"),
+            progress=stage.checkpoint)
+        tempo_bpm = extras["tempo_bpm"]
+        raw_assets = extras["raw_assets"]
+        extra_output = {"drum_onsets": extras["drum_onsets"], "quantized_notes": extras["quantized_notes"]}
     elif transcriber == "mr_mt3":
         tempo_bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
         warnings += tempo_warnings

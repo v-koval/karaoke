@@ -1280,6 +1280,30 @@ def test_stem_ensemble_lost_lease_stops_between_stems(client, storage, settings,
     assert not any("transcribe_score" in k for k in storage.puts)
 
 
+def test_ensemble_score_runs_without_a_stage(tmp_path, settings, fake_ensemble):
+    local = {"working": tmp_path / "working.wav"}
+    local["working"].write_bytes(b"RIFF normalized")
+    for name in demucs.SIX_STEMS:
+        local[name] = tmp_path / f"{name}.wav"
+        local[name].write_bytes(b"RIFF " + name.encode())
+    uploaded, progress = [], []
+    score, paths, warnings, extras = pipeline.ensemble_score(
+        local, tmp_path / "ws", seed="ab" * 32, duration_ms=2000, settings=settings, cancel_event=None,
+        upload=lambda name, path: uploaded.append(name) or {"name": name},
+        progress=lambda pct, assets=(): progress.append((pct, list(assets))))
+    assert len(score["tracks"]) == 6 and paths["score"].is_file()
+    assert uploaded == [f"{n}.raw.mid" for n in pipeline.ENSEMBLE_STEMS]
+    assert progress == [(20, []), *[(25 + 10 * i, [{"name": f"{n}.raw.mid"}]) for i, n in enumerate(pipeline.ENSEMBLE_STEMS)]]
+    assert extras["tempos"] == [{"time_ms": 0, "bpm": 120.0}] and extras["tempo_bpm"] == 120.0
+    assert (extras["drum_onsets"], extras["quantized_notes"]) == (1, 4)
+    assert extras["raw_assets"] == [{"name": f"{n}.raw.mid"} for n in pipeline.ENSEMBLE_STEMS]
+    assert fake_ensemble["beats"][0][2]["cancel_event"] is None
+    # Without callbacks nothing is uploaded and nothing is registered.
+    _, _, _, bare = pipeline.ensemble_score(local, tmp_path / "ws2", seed="ab" * 32, duration_ms=2000,
+                                            settings=settings, cancel_event=None)
+    assert bare["raw_assets"] == []
+
+
 def test_settings_accept_stem_ensemble(tmp_path):
     s = Settings.from_env({"SCORE_TRANSCRIBER": "stem_ensemble", "DEMUCS_MODEL": "htdemucs_6s",
                            "KARAOKE_BEAT_THIS_TIMEOUT_S": "90", "KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S": "20",

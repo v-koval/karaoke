@@ -9,6 +9,7 @@ from typing import Any
 
 ONSET_TOLERANCE_MS = 50
 FAMILIES = ("Bass", "Drums", "Guitar", "Keyboard", "Other")
+DRUM_CLASSES = (36, 38, 42)  # GM kick, snare, closed hi-hat: the drum classifier's classes
 
 
 @dataclass(frozen=True)
@@ -160,6 +161,26 @@ def notes_from_score(score: Mapping[str, Any]) -> list[EvalNote]:
     return notes
 
 
+def drum_classes(reference: Mapping[str, Any], predicted: Mapping[str, Any]) -> dict[str, dict]:
+    """Onset metrics per drum class (GM pitch) of the unmuted channel-9 tracks.
+
+    Keys are the pitches of DRUM_CLASSES as strings. The synthetic references
+    use exactly these three pitches, so no pitch mapping is applied; drum notes
+    of other pitches are outside every class (they still count in the Drums
+    family metrics).
+    """
+    ref = [n for n in notes_from_score(reference) if n.family == "Drums"]
+    pred = [n for n in notes_from_score(predicted) if n.family == "Drums"]
+    return {str(p): match_onset([n for n in ref if n.pitch == p], [n for n in pred if n.pitch == p])
+            for p in DRUM_CLASSES}
+
+
+def aggregate_drum_classes(reports: Sequence[Mapping[str, Any]]) -> dict[str, dict]:
+    """Micro onset metrics per drum class over every report that has drum classes."""
+    selected = [report["drum_classes"] for report in reports if "drum_classes" in report]
+    return {str(p): _sum_metric([classes[str(p)] for classes in selected]) for p in DRUM_CLASSES}
+
+
 def evaluate_scores(reference: Mapping[str, Any], predicted: Mapping[str, Any]) -> dict[str, Any]:
     """Evaluate global and fixed-family onset and onset-plus-offset note metrics."""
     reference_notes = notes_from_score(reference)
@@ -177,7 +198,8 @@ def evaluate_scores(reference: Mapping[str, Any], predicted: Mapping[str, Any]) 
             [note for note in reference_notes if note.family == family],
             [note for note in predicted_notes if note.family == family],
         )
-    return {"global": evaluate(reference_notes, predicted_notes), "families": families}
+    return {"global": evaluate(reference_notes, predicted_notes), "families": families,
+            "drum_classes": drum_classes(reference, predicted)}
 
 
 def _sum_metric(items: Sequence[Mapping[str, Any]]) -> dict[str, int | float | None]:
