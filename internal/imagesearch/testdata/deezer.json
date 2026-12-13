@@ -1,0 +1,11 @@
+{
+  "data": [
+    {"title": "Город", "artist": {"name": "Аквариум"}, "album": {"id": 101, "title": "ALBUM B", "cover_medium": "{{BASE}}/thumb/d-b", "cover_xl": "https://cdn.example/xl/b.jpg", "md5_image": "md5b"}},
+    {"title": "Город", "artist": {"name": "Аквариум"}, "album": {"id": 102, "title": "Deezer One", "cover_medium": "{{BASE}}/thumb/d1", "cover_xl": "https://cdn.example/xl/d1.jpg", "md5_image": "md5one"}},
+    {"title": "Город", "artist": {"name": "Аквариум"}, "album": {"id": 103, "title": "Deezer One (Deluxe)", "cover_medium": "{{BASE}}/thumb/d1x", "cover_xl": "https://cdn.example/xl/d1x.jpg", "md5_image": "md5one"}},
+    {"title": "Город", "artist": {"name": "Аквариум"}, "album": {"id": 104, "title": "Deezer Two", "cover_medium": "{{BASE}}/thumb/d2", "cover_xl": "https://cdn.example/xl/d2.jpg", "md5_image": "md5two"}},
+    {"title": "Город", "artist": {"name": "Аквариум"}, "album": {"id": 105, "title": "Deezer Three", "cover_medium": "{{BASE}}/thumb/d3", "cover_xl": "https://cdn.example/xl/d3.jpg", "md5_image": "md5three"}},
+    {"title": "Город", "artist": {"name": "Аквариум"}, "album": {"id": 106, "title": "Deezer Four", "cover_medium": "{{BASE}}/thumb/d4", "cover_xl": "https://cdn.example/xl/d4.jpg", "md5_image": "md5four"}}
+  ],
+  "total": 6
+}

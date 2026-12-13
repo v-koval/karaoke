@@ -1,0 +1,171 @@
+package imagesearch
+
+import (
+	"context"
+	"encoding/base64"
+	"errors"
+	"log"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Candidate is one picture offered to the editor (JSON as in the spec).
+type Candidate struct {
+	Token      string `json:"token"`
+	Source     string `json:"source"`
+	Thumbnail  string `json:"thumbnail"` // data: URL
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	Title      string `json:"title"`
+	Credit     string `json:"credit"`
+	License    string `json:"license"`
+	LandingURL string `json:"landing_url"`
+}
+
+type Results struct {
+	Album   []Candidate `json:"album"`
+	ByTitle []Candidate `json:"by_title"`
+}
+
+const (
+	MaxAlbum, MaxByTitle = 4, 4
+	SearchBudget         = 20 * time.Second
+	MBInterval           = 1100 * time.Millisecond
+	MaxJSONBytes         = 2 << 20
+	MaxThumbBytes        = 64 << 10
+	MaxTitleRunes        = 200
+)
+
+var ErrUnavailable = errors.New("image search unavailable")
+
+// gate spaces calls by at least interval; callers queue on the mutex.
+type gate struct {
+	mu       sync.Mutex
+	interval time.Duration
+	last     time.Time
+	now      func() time.Time
+	sleep    func(ctx context.Context, d time.Duration) error
+}
+
+func newGate(interval time.Duration) *gate {
+	return &gate{interval: interval, now: time.Now, sleep: sleepCtx}
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g *gate) wait(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if !g.last.IsZero() {
+		if d := g.interval - g.now().Sub(g.last); d > 0 {
+			if err := g.sleep(ctx, d); err != nil {
+				return err
+			}
+		}
+	}
+	g.last = g.now()
+	return nil
+}
+
+// Searcher finds candidates. The API creates one per process, so its gate
+// spaces MusicBrainz requests process-wide.
+type Searcher struct {
+	fetch  *Fetcher
+	signer *Signer
+	ep     Endpoints
+	mbGate *gate // spaces MusicBrainz requests by MBInterval process-wide
+}
+
+func NewSearcher(f *Fetcher, s *Signer, ep Endpoints) *Searcher {
+	return &Searcher{fetch: f, signer: s, ep: ep, mbGate: newGate(MBInterval)}
+}
+
+// Search runs the sources in order within SearchBudget. It returns
+// ErrUnavailable only when every source failed.
+func (s *Searcher) Search(ctx context.Context, production, title, artist string) (Results, error) {
+	ctx, cancel := context.WithTimeout(ctx, SearchBudget)
+	defer cancel()
+	res := Results{Album: []Candidate{}, ByTitle: []Candidate{}}
+	title, artist = clean(title, MaxTitleRunes), clean(artist, MaxTitleRunes)
+	if title == "" {
+		return res, nil
+	}
+	failed := 0
+	run := func(name string, list []found, err error, into *[]Candidate, limit int, seenTitles map[string]bool) {
+		if err != nil {
+			failed++
+			log.Printf("imagesearch: %s failed: %v", name, err)
+			return
+		}
+		s.take(ctx, production, list, into, limit, seenTitles)
+	}
+	albumTitles := map[string]bool{}
+	list, err := s.musicBrainz(ctx, title, artist)
+	run("musicbrainz", list, err, &res.Album, MaxAlbum, albumTitles)
+	if len(res.Album) < MaxAlbum {
+		list, err = s.deezer(ctx, title, artist)
+		run("deezer", list, err, &res.Album, MaxAlbum, albumTitles)
+	}
+	list, err = s.openverse(ctx, title)
+	run("openverse", list, err, &res.ByTitle, MaxByTitle, nil)
+	if failed == 3 {
+		return res, ErrUnavailable
+	}
+	return res, nil
+}
+
+// take turns found results into candidates until into holds limit entries.
+// seenTitles, when non-nil, dedupes by case-insensitive title across sources.
+func (s *Searcher) take(ctx context.Context, production string, list []found, into *[]Candidate, limit int, seenTitles map[string]bool) {
+	seen := map[string]bool{}
+	for _, f := range list {
+		if len(*into) >= limit || ctx.Err() != nil {
+			return
+		}
+		f.title = clean(f.title, MaxTitleRunes)
+		f.credit = clean(f.credit, MaxTitleRunes)
+		f.landing = httpsOnly(clean(f.landing, 2048))
+		key := strings.ToLower(f.title)
+		if seen[f.dedupeKey] || (seenTitles != nil && seenTitles[key]) || httpsOnly(f.fullURL) == "" {
+			continue
+		}
+		thumb, ok := s.thumbnail(ctx, f.thumbURL)
+		if !ok {
+			continue
+		}
+		seen[f.dedupeKey] = true
+		if seenTitles != nil {
+			seenTitles[key] = true
+		}
+		*into = append(*into, Candidate{
+			Token: s.signer.Sign(Pick{Production: production, Source: f.source, URL: f.fullURL,
+				Title: f.title, Credit: f.credit, License: f.license, Landing: f.landing}),
+			Source: f.source, Thumbnail: thumb, Width: f.width, Height: f.height,
+			Title: f.title, Credit: f.credit, License: f.license, LandingURL: f.landing,
+		})
+	}
+}
+
+// thumbnail fetches a small JPEG or PNG and returns it as a data: URL.
+func (s *Searcher) thumbnail(ctx context.Context, u string) (string, bool) {
+	body, _, err := s.fetch.Get(ctx, u, MaxThumbBytes)
+	if err != nil {
+		return "", false
+	}
+	mime := http.DetectContentType(body)
+	if mime != "image/jpeg" && mime != "image/png" {
+		return "", false
+	}
+	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(body), true
+}

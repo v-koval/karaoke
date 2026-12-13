@@ -1,0 +1,13 @@
+{
+  "result_count": 8,
+  "results": [
+    {"id": "o1", "title": "Город на закате", "foreign_landing_url": "https://www.flickr.com/photos/1", "url": "https://upload.example/1.jpg", "creator": "Ivan", "license": "by-sa", "license_version": "3.0", "width": 1621, "height": 960, "thumbnail": "{{BASE}}/thumb/o1"},
+    {"id": "o2", "title": "No derivatives", "foreign_landing_url": "https://www.flickr.com/photos/2", "url": "https://upload.example/2.jpg", "creator": "Petr", "license": "by-nd", "license_version": "2.0", "width": 800, "height": 600, "thumbnail": "{{BASE}}/thumb/o2"},
+    {"id": "o3", "title": "Plain http", "foreign_landing_url": "https://www.flickr.com/photos/3", "url": "http://upload.example/3.jpg", "creator": "Petr", "license": "by", "license_version": "2.0", "width": 800, "height": 600, "thumbnail": "{{BASE}}/thumb/o3"},
+    {"id": "o4", "title": "Zero", "foreign_landing_url": "http://example.org/4", "url": "https://upload.example/4.jpg", "creator": "Anna", "license": "cc0", "license_version": "1.0", "width": 1024, "height": 768, "thumbnail": "{{BASE}}/thumb/o4"},
+    {"id": "o5", "title": "Thumb fails", "foreign_landing_url": "https://www.flickr.com/photos/5", "url": "https://upload.example/5.jpg", "creator": "Anna", "license": "by", "license_version": "4.0", "width": 1024, "height": 768, "thumbnail": "{{BASE}}/thumb/424"},
+    {"id": "o6", "title": "Old map", "foreign_landing_url": "https://commons.wikimedia.org/wiki/File:6", "url": "https://upload.example/6.jpg", "creator": "Mapmaker", "license": "pdm", "license_version": "1.0", "width": 2000, "height": 1500, "thumbnail": "{{BASE}}/thumb/o6"},
+    {"id": "o7", "title": "Anonymous", "foreign_landing_url": "https://www.flickr.com/photos/7", "url": "https://upload.example/7.jpg", "creator": "", "license": "by", "license_version": "2.0", "width": 640, "height": 480, "thumbnail": "{{BASE}}/thumb/o7"},
+    {"id": "o8", "title": "Over the limit", "foreign_landing_url": "https://www.flickr.com/photos/8", "url": "https://upload.example/8.jpg", "creator": "Late", "license": "by", "license_version": "2.0", "width": 640, "height": 480, "thumbnail": "{{BASE}}/thumb/o8"}
+  ]
+}
