@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -58,6 +59,15 @@ def test_ensure_checkpoint_uses_pinned_url_sha_and_path(tmp_path, monkeypatch):
     assert seen["url"] == beat_this.CHECKPOINT_URL
     assert seen["sha"] == beat_this.CHECKPOINT_SHA256
     assert seen["path"] == tmp_path / beat_this.CHECKPOINT_SHA256 / "final0.ckpt" == result
+    assert seen["kwargs"] == {"what": "Beat This! checkpoint", "timeout": 300.0, "cancel_event": None}
+
+
+def test_ensure_checkpoint_forwards_timeout_and_cancel(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(beat_this.pinned_file, "ensure", lambda url, sha, path, **kw: seen.update(kw) or path)
+    cancel = threading.Event()
+    beat_this.ensure_checkpoint(tmp_path, timeout=7.0, cancel_event=cancel)
+    assert seen["timeout"] == 7.0 and seen["cancel_event"] is cancel
 
 
 def test_provenance_records_sha_and_no_dbn(monkeypatch):
@@ -78,7 +88,7 @@ def test_subprocess_command_and_environment(tmp_path, monkeypatch, installed):
     wav = tmp_path / "working.wav"
     beat_this.track(wav, tmp_path / "bt", tmp_path / "cache", duration_ms=1000)
     assert seen["command"][-3:] == [str(installed.resolve()), str(wav.resolve()), str(tmp_path / "bt" / "beats.json")]
-    assert seen["command"][1:3] == ["-m", "karaoke_worker.adapters.beat_this_inference"]
+    assert seen["command"][1:4] == ["-P", "-m", "karaoke_worker.adapters.beat_this_inference"]
     assert seen["kwargs"]["env"]["CUDA_VISIBLE_DEVICES"] == "-1"
     assert seen["kwargs"]["failure_code"] == "beat_tracking_failed"
 
@@ -91,3 +101,30 @@ def test_stale_output_is_not_mistaken_for_fresh(tmp_path, monkeypatch, installed
     with pytest.raises(StageError) as err:
         beat_this.track(tmp_path / "w.wav", out, tmp_path / "c", duration_ms=1000)
     assert err.value.code == "invalid_output"
+
+
+def test_symlinked_beats_file_is_rejected(tmp_path, monkeypatch, installed):
+    target = tmp_path / "real.json"
+    target.write_text(json.dumps({"beats": [], "downbeats": []}), encoding="utf-8")
+
+    def run(command, timeout, cancel_event, **kwargs):
+        try:
+            Path(command[-1]).symlink_to(target)
+        except OSError:
+            pytest.skip("symlinks not permitted")
+
+    monkeypatch.setattr(beat_this, "run_bounded", run)
+    with pytest.raises(StageError) as err:
+        beat_this.track(tmp_path / "w.wav", tmp_path / "bt", tmp_path / "c", duration_ms=1000)
+    assert err.value.code == "invalid_output"
+
+
+def test_undeletable_stale_output_is_a_workspace_error(tmp_path, monkeypatch, installed):
+    out = tmp_path / "bt"
+    out.mkdir()
+    (out / "beats.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(Path, "unlink", lambda self, missing_ok=False: (_ for _ in ()).throw(PermissionError()))
+    monkeypatch.setattr(beat_this, "run_bounded", lambda *a, **k: pytest.fail("must not run"))
+    with pytest.raises(StageError) as err:
+        beat_this.track(tmp_path / "w.wav", out, tmp_path / "c", duration_ms=1000)
+    assert err.value.code == "invalid_input"

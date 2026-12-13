@@ -27,7 +27,12 @@ class FakeStream:
             raise httpx.HTTPStatusError("bad", request=httpx.Request("GET", URL), response=httpx.Response(self.status))
 
     def iter_bytes(self, size):
-        yield self.body
+        for chunk in self.body if isinstance(self.body, list) else [self.body]:
+            self.on_chunk()
+            yield chunk
+
+    def on_chunk(self):
+        pass
 
 
 def test_downloads_verifies_and_caches(tmp_path, monkeypatch):
@@ -77,3 +82,82 @@ def test_cancelled_before_download_leaves_nothing(tmp_path, monkeypatch):
         pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model", cancel_event=cancel)
     assert err.value.code == "process_cancelled"
     assert list(tmp_path.iterdir()) == []
+
+
+def test_trickling_download_hits_the_total_deadline(tmp_path, monkeypatch):
+    clock = {"now": 0.0}
+    monkeypatch.setattr(pinned_file.time, "monotonic", lambda: clock["now"])
+    stream = FakeStream([b"a"] * 100)
+    stream.on_chunk = lambda: clock.__setitem__("now", clock["now"] + 10.0)
+    monkeypatch.setattr(pinned_file.httpx, "stream", lambda *a, **k: stream)
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model", timeout=300.0)
+    assert (err.value.code, err.value.retryable) == ("model_download_failed", True)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_timeout_code_is_configurable(tmp_path, monkeypatch):
+    clock = {"now": 0.0}
+    monkeypatch.setattr(pinned_file.time, "monotonic", lambda: clock["now"])
+    stream = FakeStream([b"a"] * 5)
+    stream.on_chunk = lambda: clock.__setitem__("now", clock["now"] + 100.0)
+    monkeypatch.setattr(pinned_file.httpx, "stream", lambda *a, **k: stream)
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model", timeout=50.0, timeout_code="process_timeout")
+    assert err.value.code == "process_timeout"
+
+
+def test_midstream_cancel_removes_partial(tmp_path, monkeypatch):
+    cancel = threading.Event()
+    stream = FakeStream([b"a"] * 5)
+    stream.on_chunk = cancel.set
+    monkeypatch.setattr(pinned_file.httpx, "stream", lambda *a, **k: stream)
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model", cancel_event=cancel)
+    assert err.value.code == "process_cancelled"
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_transport_error_after_cancel_reports_cancel(tmp_path, monkeypatch):
+    cancel = threading.Event()
+
+    def stream(*a, **k):
+        cancel.set()
+        raise httpx.ReadTimeout("slow")
+
+    monkeypatch.setattr(pinned_file.httpx, "stream", stream)
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model", cancel_event=cancel)
+    assert err.value.code == "process_cancelled"
+
+
+def test_connect_error_is_retryable(tmp_path, monkeypatch):
+    def stream(*a, **k):
+        raise httpx.ConnectError("offline")
+
+    monkeypatch.setattr(pinned_file.httpx, "stream", stream)
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model")
+    assert (err.value.code, err.value.retryable) == ("model_download_failed", True)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("status", [408, 429])
+def test_transient_client_errors_are_retryable(tmp_path, monkeypatch, status):
+    monkeypatch.setattr(pinned_file.httpx, "stream", lambda *a, **k: FakeStream(b"", status=status))
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, tmp_path / "model.ckpt", what="Test model")
+    assert (err.value.code, err.value.retryable) == ("model_download_failed", True)
+
+
+def test_symlinked_cache_entry_is_removed_and_reported(tmp_path):
+    real = tmp_path / "real.ckpt"
+    real.write_bytes(BODY)
+    link = tmp_path / "model.ckpt"
+    try:
+        link.symlink_to(real)
+    except OSError:
+        pytest.skip("symlinks not permitted")
+    with pytest.raises(StageError) as err:
+        pinned_file.ensure(URL, SHA, link, what="Test model")
+    assert err.value.code == "model_integrity" and not link.is_symlink() and real.exists()

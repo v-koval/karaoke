@@ -18,6 +18,7 @@ from .base import StageError, run_bounded
 
 STEMS = ("vocals", "drums", "bass", "other")
 SIX_STEMS = STEMS + ("piano", "guitar")
+# Only htdemucs_6s writes piano and guitar; keep in step with the stem check in internal/packages/separation.go.
 _MODEL_STEMS = {"htdemucs_6s": SIX_STEMS}
 DEFAULT_MODEL = "htdemucs"
 _MODEL = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")

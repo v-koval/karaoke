@@ -94,6 +94,7 @@ func parseSeparationSnapshot(productionID, inputHash, sourceSHA, expectedModel s
 		return separationSnapshot{}, fmt.Errorf("separation output has only one of piano and guitar")
 	}
 	// Only the six-stem model writes piano and guitar, and it always does.
+	// Keep in step with _MODEL_STEMS in worker/karaoke_worker/adapters/demucs.py.
 	if (expectedModel == "htdemucs_6s") != (len(names) == 5) {
 		return separationSnapshot{}, fmt.Errorf("separation stems do not match model %q", expectedModel)
 	}

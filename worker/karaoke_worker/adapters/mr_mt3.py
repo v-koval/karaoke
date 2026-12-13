@@ -155,7 +155,7 @@ def ensure_checkpoint(cache_dir, *, timeout=300.0, cancel_event=None):
                           timeout=min(30.0, remaining)) as response:
             response.raise_for_status()
             with partial.open("xb") as handle:
-                for chunk in response.iter_bytes(1 << 20):
+                for chunk in response.iter_bytes(None):
                     _check_download(cancel_event, deadline)
                     handle.write(chunk)
         _check_download(cancel_event, deadline)

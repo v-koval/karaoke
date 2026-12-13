@@ -70,11 +70,17 @@ def track(working: Path, out_dir: Path, cache_dir: Path, *, duration_ms: int, ti
     try:
         output.unlink(missing_ok=True)  # a stale result from an earlier attempt must never pass as fresh
     except OSError:
-        raise StageError("model_unavailable", "The Beat This! output directory is not writable", False) from None
-    command = [sys.executable, "-m", "karaoke_worker.adapters.beat_this_inference", str(Path(checkpoint).resolve()),
+        raise StageError("invalid_input", "The Beat This! output directory is not writable", False) from None
+    command = [sys.executable, "-P", "-m", "karaoke_worker.adapters.beat_this_inference", str(Path(checkpoint).resolve()),
                str(Path(working).resolve()), str(output)]
     run_bounded(command, timeout, cancel_event, env=dict(os.environ, CUDA_VISIBLE_DEVICES="-1"),
                 failure_code="beat_tracking_failed")
+    try:
+        regular = output.is_file() and not output.is_symlink()
+    except OSError:
+        regular = False
+    if not regular:
+        raise StageError("invalid_output", "Beat This! did not write a regular beats file", False)
     try:
         raw = json.loads(output.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError):

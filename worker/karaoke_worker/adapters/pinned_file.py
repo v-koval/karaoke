@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -20,18 +21,22 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _check(cancel_event: threading.Event | None, deadline: float, what: str) -> float:
+def _check(cancel_event: threading.Event | None, deadline: float, what: str,
+           timeout_code: str = "model_download_failed") -> float:
     if cancel_event is not None and cancel_event.is_set():
         raise StageError("process_cancelled", f"{what} download was cancelled", True)
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise StageError("model_download_failed", f"{what} download timed out", True)
+        raise StageError(timeout_code, f"{what} download exceeded its time limit", True)
     return remaining
 
 
 def ensure(url: str, sha256: str, path: Path, *, what: str, timeout: float = 300.0,
-           cancel_event: threading.Event | None = None) -> Path:
-    """Return ``path`` holding exactly the file with ``sha256``, downloading it from ``url`` once."""
+           cancel_event: threading.Event | None = None, timeout_code: str = "model_download_failed") -> Path:
+    """Return ``path`` holding exactly the file with ``sha256``, downloading it from ``url`` once.
+
+    ``timeout`` bounds the whole download (cancel and deadline are checked on every received chunk).
+    """
     path = Path(path)
     try:
         present = path.exists() or path.is_symlink()
@@ -46,30 +51,40 @@ def ensure(url: str, sha256: str, path: Path, *, what: str, timeout: float = 300
             raise StageError("model_unavailable", f"The {what} cache could not be read or cleaned", False) from None
         raise StageError("model_integrity", f"The cached {what} failed SHA-256 verification", False)
     deadline = time.monotonic() + timeout
-    _check(cancel_event, deadline, what)
+
+    def check() -> float:
+        return _check(cancel_event, deadline, what, timeout_code)
+
+    check()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
     except OSError:
         raise StageError("model_unavailable", f"The {what} cache is not writable", False) from None
-    partial = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    partial = Path(name)
     try:
-        partial.unlink(missing_ok=True)
-        with httpx.stream("GET", url, follow_redirects=True, timeout=min(30.0, _check(cancel_event, deadline, what))) as response:
-            response.raise_for_status()
-            with partial.open("xb") as handle:
-                for chunk in response.iter_bytes(1 << 20):
-                    _check(cancel_event, deadline, what)
+        with os.fdopen(fd, "wb") as handle:
+            with httpx.stream("GET", url, follow_redirects=True, timeout=min(30.0, check())) as response:
+                response.raise_for_status()
+                for chunk in response.iter_bytes(None):
+                    check()
                     handle.write(chunk)
-        if _sha256(partial) != sha256:
+        check()
+        digest = _sha256(partial)
+        check()
+        if digest != sha256:
             raise StageError("model_integrity", f"The downloaded {what} failed SHA-256 verification", False)
+        check()
         os.replace(partial, path)
         return path
     except httpx.HTTPStatusError as error:
+        check()
         status = error.response.status_code
         if 400 <= status < 500 and status not in (408, 429):
             raise StageError("model_unavailable", f"The pinned {what} is not available", False) from None
         raise StageError("model_download_failed", f"The pinned {what} could not be downloaded", True) from None
     except httpx.HTTPError:
+        check()
         raise StageError("model_download_failed", f"The pinned {what} could not be downloaded", True) from None
     except OSError:
         raise StageError("model_unavailable", f"The {what} could not be written to its cache", False) from None
