@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageFilter
 
 from karaoke_worker import cover
 from karaoke_worker.adapters.base import StageError
@@ -355,11 +355,16 @@ def _scrim_only(x: int, y: int, src=(255, 255, 255), bg=(0x2b, 0x10, 0x55)) -> n
 def test_overlay_cover_shadows_the_wave_over_a_bright_image(tmp_path):
     out = overlay(tmp_path, image=write_image(tmp_path / "white.png", color=(255, 255, 255)))
     img = Image.open(out).convert("RGB")
-    cx, cy = cover.WAVE_CENTER
-    gap = (cover.HUB_RADIUS + cover.INNER_RADIUS - cover.RAY_WIDTH // 2) // 2  # between hub and rays
-    x, y = cx + gap, cy
-    shadowed = np.asarray(img.getpixel((x, y)), dtype=np.float64)
-    assert shadowed.sum() < 0.92 * _scrim_only(x, y).sum()  # without the shadow it equals the scrim-only value
+    arr = np.asarray(img, dtype=np.float64)
+    # The 2 px band just outside the wave's shapes (the foreground is near white).
+    fg = Image.fromarray(((arr.min(axis=2) > 235) * 255).astype(np.uint8))
+    band = (np.asarray(fg.filter(ImageFilter.MaxFilter(5))) > 0) & (np.asarray(fg) == 0)
+    band[:, :320] = False
+    band[400:, :] = False  # the wave only, not the text
+    ys, xs = np.nonzero(band)
+    scrim = np.stack([_scrim_only(x, y) for x, y in zip(xs, ys)])
+    # Measured: no shadow 1.09 (antialiased edges), 60 % / 6 px 0.909, 85 % / 4 px 0.839.
+    assert arr[band].sum() / scrim.sum() < 0.87
     far = (700, 360)  # far from any shape: scrim only
     assert np.abs(np.asarray(img.getpixel(far)) - _scrim_only(*far)).max() <= 6
 

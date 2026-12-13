@@ -51,7 +51,7 @@ FRAME_MARGIN = 12
 SCRIM_TOP_RIGHT, SCRIM_BOTTOM_LEFT = 0.25, 0.80
 FRAME_BLUR_RADIUS, FRAME_DIM = 24, 0.55
 FRAME_SIZE = (1280, 720)
-SHADOW_ALPHA, SHADOW_BLUR_RADIUS = 0.60, 6  # overlay cover: blur radius in px at 1x
+SHADOW_ALPHA, SHADOW_BLUR_RADIUS = 0.85, 4  # overlay cover: blur radius in px at 1x
 CREDIT_SEPARATOR = " · "  # "<author> · <licence>": only the author part is ellipsized
 IMAGE_FORMATS = ("JPEG", "PNG")  # the formats the API stores for covers
 # Same bound as the API's MaxCoverPixels (internal/productions/cover.go): Pillow
