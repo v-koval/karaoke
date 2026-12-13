@@ -184,7 +184,7 @@ visualizer, title, artist, credit, font_dir)`), 720×720 drawn at 2×:
 - a scrim: the theme `background` colour as a linear alpha gradient from 25 %
   at the top-right corner to 80 % at the bottom-left corner;
 - a soft shadow under the wave and the text: the same shapes drawn in the
-  theme `background` colour at 60 % alpha, Gaussian blur radius 6 px (at 1×),
+  theme `background` colour at 85 % alpha, Gaussian blur radius 4 px (at 1×),
   so the foreground stays legible over bright parts of the picture;
 - the same wave (rays from the final mix) and title/artist block as the
   generated cover, same layout constants;
