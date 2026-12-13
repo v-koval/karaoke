@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useId, useRef, useState, type ReactElement } from 'react'
+import { Fragment, useCallback, useEffect, useId, useRef, useState, type CSSProperties, type ReactElement } from 'react'
 import { ApiError, isAbort } from '../api/client'
 import type { SignedUrl } from '../api/productions'
 import { refreshDelay } from '../api/signedUrl'
@@ -44,6 +44,36 @@ function nextLineAfter(lines: readonly Line[], ms: number): number {
   }
   return lo < lines.length ? lo : -1
 }
+
+/** Pauses at least this long (ms) before a line get a countdown bar. */
+export const COUNTDOWN_MIN_GAP_MS = 5000
+
+/** When singing of the line starts: its first word, or the line itself when it has none. */
+const singStart = (line: Line) => (line.words.length > 0 ? line.words[0].start_ms : line.start_ms)
+
+/**
+ * The countdown before a line that follows a long pause: the line index and how much of the
+ * pause (from the previous line's end, or the song start) has passed, 0..1; null otherwise.
+ * Derived from ms alone, so seeks and pauses need no state.
+ */
+export function countdownFor(lines: readonly Line[], ms: number): { line: number; progress: number } | null {
+  const active = findActiveLine(lines, ms)
+  const i = active >= 0 && ms < singStart(lines[active]) ? active : nextLineAfter(lines, ms)
+  if (i < 0) return null
+  const from = i > 0 ? lines[i - 1].end_ms : 0
+  const to = singStart(lines[i])
+  if (ms < from || ms >= to || to - from < COUNTDOWN_MIN_GAP_MS) return null
+  return { line: i, progress: (ms - from) / (to - from) }
+}
+
+/** How much of the word has been sung at ms, 0..1 (1 for a zero-length word). */
+export function wordProgress(word: Timed, ms: number): number {
+  const length = word.end_ms - word.start_ms
+  if (length <= 0) return ms >= word.start_ms ? 1 : 0
+  return Math.min(1, Math.max(0, (ms - word.start_ms) / length))
+}
+
+const percent = (fraction: number) => `${Math.round(fraction * 10000) / 100}%`
 
 const isNum = (v: unknown) => typeof v === 'number' && Number.isFinite(v)
 const isTimed = (v: unknown): v is { text: string; start_ms: number; end_ms: number } => {
@@ -557,6 +587,7 @@ function Captions({ lyrics, ms, size }: { lyrics: Lyrics; ms: number; size: Capt
   const active = findActiveLine(lines, ms)
   const current = active >= 0 ? active : nextLineAfter(lines, ms)
   const shown = current >= 0 ? [current, current + 1].filter((i) => i < lines.length) : []
+  const countdown = countdownFor(lines, ms)
   return (
     <div className="karaoke-captions" role="region" aria-label="Субтитры" data-size={size}>
       {shown.map((i) => {
@@ -564,21 +595,38 @@ function Captions({ lyrics, ms, size }: { lyrics: Lyrics; ms: number; size: Capt
         const isActive = i === active
         const word = isActive ? findActiveWord(line, ms) : -1
         return (
-          <p key={line.id} className="karaoke-line" data-line="" data-state={isActive ? 'active' : i === current ? 'next' : 'upcoming'}>
-            {line.words.length === 0
-              ? line.text
-              : line.words.map((w, j) => {
-                  const state = !isActive ? 'upcoming' : j === word ? 'active' : w.end_ms <= ms ? 'sung' : 'upcoming'
-                  return (
-                    <Fragment key={j}>
-                      {j > 0 && ' '}
-                      <span className="karaoke-word" data-word="" data-state={state}>
-                        {w.text}
-                      </span>
-                    </Fragment>
-                  )
-                })}
-          </p>
+          <Fragment key={line.id}>
+            {countdown?.line === i && (
+              <div
+                className="karaoke-countdown"
+                data-countdown=""
+                aria-hidden="true"
+                style={{ '--countdown-progress': percent(countdown.progress) } as CSSProperties}
+              >
+                <span className="karaoke-countdown-fill" />
+              </div>
+            )}
+            <p className="karaoke-line" data-line="" data-state={isActive ? 'active' : i === current ? 'next' : 'upcoming'}>
+              {line.words.length === 0
+                ? line.text
+                : line.words.map((w, j) => {
+                    const state = !isActive ? 'upcoming' : j === word ? 'active' : w.end_ms <= ms ? 'sung' : 'upcoming'
+                    return (
+                      <Fragment key={j}>
+                        {j > 0 && ' '}
+                        <span
+                          className="karaoke-word"
+                          data-word=""
+                          data-state={state}
+                          style={state === 'active' ? ({ '--word-progress': percent(wordProgress(w, ms)) } as CSSProperties) : undefined}
+                        >
+                          {w.text}
+                        </span>
+                      </Fragment>
+                    )
+                  })}
+            </p>
+          </Fragment>
         )
       })}
     </div>

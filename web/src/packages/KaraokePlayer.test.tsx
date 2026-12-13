@@ -771,3 +771,44 @@ describe('package player page', () => {
     expect(document.querySelector('video')).toBeNull()
   })
 })
+
+describe('countdown bar and word fill', () => {
+  // The second line follows a 6.5 s instrumental break.
+  const BREAK: Lyrics = {
+    ...LYRICS,
+    duration_ms: 12000,
+    lines: [LYRICS.lines[0], { ...LYRICS.lines[1], start_ms: 8500, end_ms: 10500, words: [
+      { text: 'четыре', start_ms: 8500, end_ms: 9500, confidence: 1 },
+      { text: 'пять', start_ms: 9600, end_ms: 10500, confidence: 1 },
+    ] }],
+  }
+  const bar = () => document.querySelector<HTMLElement>('[data-countdown]')
+
+  it('fills a hidden countdown bar above the next line during a long break', async () => {
+    await open({ [WORDS]: { status: 200, body: BREAK } })
+    at(5.25)
+    expect(bar()).not.toBeNull()
+    expect(bar()).toHaveAttribute('aria-hidden', 'true')
+    expect(bar()?.style.getPropertyValue('--countdown-progress')).toBe('50%')
+    expect(bar()?.nextElementSibling).toHaveTextContent('четыре пять')
+    at(8.6)
+    expect(bar()).toBeNull()
+  })
+
+  it('shows no countdown during a short breath or while a line is sung', async () => {
+    await open()
+    at(2.2)
+    expect(bar()).toBeNull()
+    at(0.7)
+    expect(bar()).toBeNull()
+  })
+
+  it('exposes the sung fraction of the active word', async () => {
+    await open()
+    at(0.75)
+    const word = document.querySelector<HTMLElement>('[data-word][data-state="active"]')
+    expect(word).toHaveTextContent('два')
+    expect(word?.style.getPropertyValue('--word-progress')).toBe('25%')
+    expect(document.querySelector<HTMLElement>('[data-word][data-state="sung"]')?.style.getPropertyValue('--word-progress')).toBe('')
+  })
+})

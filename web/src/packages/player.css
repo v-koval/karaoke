@@ -106,6 +106,9 @@
   --caption-sung: #f2b84b;
   --caption-active: #ffe08a;
   --caption-bg: rgba(0, 0, 0, 0.55);
+  --caption-glow: rgba(255, 200, 90, 0.95);
+  --caption-glow-wide: rgba(255, 160, 50, 0.6);
+  --caption-sung-glow: rgba(242, 184, 75, 0.45);
   position: relative;
   width: 100%;
   background: #000;
@@ -207,20 +210,74 @@
 
 .karaoke-word[data-state='sung'] {
   color: var(--caption-sung);
+  filter: drop-shadow(0 0 0.15em var(--caption-sung-glow));
 }
 
+/*
+ * The active word fills left to right as it is sung (--word-progress, set per frame)
+ * and glows. drop-shadow, not text-shadow: a text shadow would paint over the
+ * gradient clipped to the transparent glyphs.
+ */
 .karaoke-word[data-state='active'] {
   color: var(--caption-active);
-  text-decoration: underline;
-  text-underline-offset: 0.15em;
+  filter: drop-shadow(0 1px 2px #000) drop-shadow(0 0 0.2em var(--caption-glow)) drop-shadow(0 0 0.6em var(--caption-glow-wide));
 }
 
-/* High contrast: the active word is inverted, not only recoloured. */
+@supports (background-clip: text) or (-webkit-background-clip: text) {
+  .karaoke-word[data-state='active'] {
+    color: transparent;
+    text-shadow: none;
+    background-image: linear-gradient(
+      90deg,
+      var(--caption-active) var(--word-progress, 0%),
+      var(--caption-fg) var(--word-progress, 0%)
+    );
+    -webkit-background-clip: text;
+    background-clip: text;
+  }
+}
+
+/* High contrast: the active word is inverted, not only recoloured; no fill or glow. */
+.karaoke-player[data-contrast='high'] .karaoke-word {
+  filter: none;
+}
+
 .karaoke-player[data-contrast='high'] .karaoke-word[data-state='active'] {
   color: #000000;
   background: #ffff00;
-  text-decoration: none;
+  -webkit-background-clip: border-box;
+  background-clip: border-box;
   border-radius: 0.15em;
+}
+
+/* Fills over a long pause and runs out as the next line starts (--countdown-progress). */
+.karaoke-countdown {
+  width: min(10em, 60%);
+  height: 0.2em;
+  border-radius: 0.1em;
+  background: rgba(255, 255, 255, 0.25);
+  box-shadow: 0 1px 2px #000;
+  overflow: hidden;
+}
+
+.karaoke-countdown-fill {
+  display: block;
+  width: var(--countdown-progress, 0%);
+  height: 100%;
+  background: var(--caption-active);
+  box-shadow: 0 0 0.4em var(--caption-glow);
+}
+
+.karaoke-player[data-contrast='high'] .karaoke-countdown {
+  height: 0.3em;
+  background: #000000;
+  outline: 2px solid #ffffff;
+  box-shadow: none;
+}
+
+.karaoke-player[data-contrast='high'] .karaoke-countdown-fill {
+  background: #ffff00;
+  box-shadow: none;
 }
 
 .karaoke-controls {
