@@ -38,6 +38,7 @@ def test_tempo_map_rejects_non_increasing_beats():
 def test_describe_returns_the_constants():
     d = beatgrid.describe()
     assert d == {"version": beatgrid.VERSION, "tempo_change_ratio": 0.02, "tempo_hold_beats": 4,
+                 "tempo_seed_beats": 16, "seed_tolerance": 0.05, "min_beat_ms": 150.0, "max_beat_ms": 3000.0,
                  "grid_divisions": 4, "snap_fraction": 0.30, "drum_snap_fraction": 0.25}
 
 
@@ -183,7 +184,7 @@ def test_moved_counts_only_snapped_notes():
 
 def test_note_snapping_onto_the_audio_end_keeps_its_start():
     lines = list(range(0, 2001, 100))
-    out, _ = beatgrid.quantize_notes([{"pitch": 60, "start_ms": 1990, "duration_ms": 1995, "velocity": 90}],
+    out, _ = beatgrid.quantize_notes([{"pitch": 60, "start_ms": 1990, "duration_ms": 50, "velocity": 90}],
                                      lines, 0.30, duration_ms=2000)
     assert out == [{"pitch": 60, "start_ms": 1990, "duration_ms": 10, "velocity": 90}]
     out = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 1990, "duration_ms": 50, "velocity": 90}],

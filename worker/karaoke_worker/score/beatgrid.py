@@ -32,6 +32,8 @@ DRUM_SNAP_FRACTION = 0.25
 
 def describe() -> dict:
     return {"version": VERSION, "tempo_change_ratio": TEMPO_CHANGE_RATIO, "tempo_hold_beats": TEMPO_HOLD_BEATS,
+            "tempo_seed_beats": TEMPO_SEED_BEATS, "seed_tolerance": SEED_TOLERANCE,
+            "min_beat_ms": MIN_BEAT_MS, "max_beat_ms": MAX_BEAT_MS,
             "grid_divisions": GRID_DIVISIONS, "snap_fraction": SNAP_FRACTION, "drum_snap_fraction": DRUM_SNAP_FRACTION}
 
 
