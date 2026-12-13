@@ -91,7 +91,6 @@ type SignedURL struct {
 	ExpiresAt time.Time `json:"expires_at"`
 }
 
-// API is the behaviour the HTTP handler needs; *Service implements it.
 // ModelChoice is one reprocess setting: its configured default and what an editor may pick.
 type ModelChoice struct {
 	Default string   `json:"default"`
@@ -104,8 +103,19 @@ type PipelineOptions struct {
 	ScoreTranscriber ModelChoice `json:"score_transcriber"`
 }
 
+// ReprocessInput selects the models of a manual full reprocess; empty fields
+// mean the configured default and a nil KeepLyrics means true.
+type ReprocessInput struct {
+	WhisperModel     string `json:"whisper_model"`
+	DemucsModel      string `json:"demucs_model"`
+	ScoreTranscriber string `json:"score_transcriber"`
+	KeepLyrics       *bool  `json:"keep_lyrics"`
+}
+
+// API is the behaviour the HTTP handler needs; *Service implements it.
 type API interface {
 	PipelineOptions(ctx context.Context, actor auth.User) (PipelineOptions, error)
+	Reprocess(ctx context.Context, actor auth.User, id string, in ReprocessInput) (Job, error)
 	Create(ctx context.Context, actor auth.User, in CreateInput) (Production, error)
 	List(ctx context.Context, actor auth.User) ([]Production, error)
 	Get(ctx context.Context, actor auth.User, id string) (Production, error)

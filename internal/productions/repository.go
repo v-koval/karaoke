@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"log"
+	"strconv"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -552,4 +554,63 @@ LIMIT $1`, limit, scope, deletablePrefixes, refusedDeletion)
 		out = append(out, id)
 	}
 	return out, rows.Err()
+}
+
+// Reprocess enqueues a reprocess ingest job of the live source in one
+// transaction holding the production row lock. It refuses a missing source
+// (no_source) and an active pipeline or package job (job_active); previews do
+// not block. A failed or cancelled production moves to processing so the run
+// can finish in needs_editing; other statuses do not change.
+func (r *Repository) Reprocess(ctx context.Context, productionID, whisper, demucs, score string, keepLyrics bool) (Job, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return Job{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	var status, language string
+	err = tx.QueryRow(ctx, `SELECT status::text, language FROM productions WHERE id = $1::uuid FOR UPDATE`, productionID).Scan(&status, &language)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return Job{}, errNoRows
+	}
+	if err != nil {
+		return Job{}, err
+	}
+	src, err := liveSource(ctx, tx, productionID)
+	if errors.Is(err, errNoRows) {
+		return Job{}, errNoLiveSource
+	}
+	if err != nil {
+		return Job{}, err
+	}
+	var active bool
+	if err := tx.QueryRow(ctx, `
+SELECT EXISTS (SELECT 1 FROM jobs WHERE production_id = $1::uuid AND status IN ('queued','leased')
+  AND kind IN ('ingest','separate','transcribe_lyrics','transcribe_score','render_package'))`, productionID).Scan(&active); err != nil {
+		return Job{}, err
+	}
+	if active {
+		return Job{}, errJobActive
+	}
+	params := ingestParameters(attachment{WhisperModel: whisper, DemucsModel: demucs, ScoreTranscriber: score}, language)
+	params["keep_lyrics"] = strconv.FormatBool(keepLyrics)
+	params["reprocess"] = "true"
+	job, err := scanJob(tx.QueryRow(ctx, `
+INSERT INTO jobs (production_id, kind, input_hash, input, parameters) VALUES ($1::uuid, 'ingest', $2, $3, $4)
+RETURNING `+jobCols, productionID, src.SHA256, map[string]string{"source_key": src.StorageKey}, params))
+	if err != nil {
+		var pe *pgconn.PgError
+		if errors.As(err, &pe) && pe.Code == "23505" {
+			return Job{}, errJobActive
+		}
+		return Job{}, err
+	}
+	if status == "failed" || status == "cancelled" {
+		if _, err := tx.Exec(ctx, `UPDATE productions SET status = 'processing', last_error = NULL, updated_at = now() WHERE id = $1::uuid`, productionID); err != nil {
+			return Job{}, err
+		}
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return Job{}, err
+	}
+	return job, nil
 }

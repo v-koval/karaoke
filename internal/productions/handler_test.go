@@ -41,19 +41,24 @@ func (s sessionStore) CreateAdminIfNone(context.Context, string, string) (bool, 
 }
 
 type fakeAPI struct {
-	err       error
-	created   bool
-	pending   bool
-	lastUser  auth.User
-	lastKey   string
-	lastUpd   UpdateInput
-	lastReq   UploadRequest
-	lastCover CoverUploadRequest
+	err           error
+	created       bool
+	pending       bool
+	lastUser      auth.User
+	lastKey       string
+	lastUpd       UpdateInput
+	lastReq       UploadRequest
+	lastCover     CoverUploadRequest
+	lastReprocess ReprocessInput
 }
 
 func (f *fakeAPI) PipelineOptions(_ context.Context, u auth.User) (PipelineOptions, error) {
 	f.lastUser = u
 	return PipelineOptions{}, f.err
+}
+func (f *fakeAPI) Reprocess(_ context.Context, u auth.User, id string, in ReprocessInput) (Job, error) {
+	f.lastReprocess = in
+	return Job{ID: "j-re", ProductionID: id, Kind: "ingest", Status: "queued"}, f.err
 }
 func (f *fakeAPI) Create(_ context.Context, u auth.User, in CreateInput) (Production, error) {
 	f.lastUser = u

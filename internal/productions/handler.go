@@ -32,6 +32,7 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /v1/productions/{id}/cover-upload", staff(h.coverUpload))
 	mux.Handle("POST /v1/productions/{id}/cover-complete", staff(h.coverComplete))
 	mux.Handle("GET /v1/productions/{id}/covers", staff(h.listCovers))
+	mux.Handle("POST /v1/productions/{id}/reprocess", staff(h.reprocess))
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
@@ -241,4 +242,17 @@ func (h *Handler) pipelineOptions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, o)
+}
+
+func (h *Handler) reprocess(w http.ResponseWriter, r *http.Request) {
+	var in ReprocessInput
+	if !decode(w, r, &in) {
+		return
+	}
+	job, err := h.api.Reprocess(r.Context(), actor(r), r.PathValue("id"), in)
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusAccepted, job)
 }

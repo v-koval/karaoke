@@ -74,16 +74,19 @@ func NewService(repo *Repository, store ObjectStore, opts Options) *Service {
 	if opts.ScoreTranscriber == "" {
 		opts.ScoreTranscriber = "basic_pitch"
 	}
-	if len(opts.AllowedWhisperModels) == 0 {
-		opts.AllowedWhisperModels = []string{opts.WhisperModel}
-	}
-	if len(opts.AllowedDemucsModels) == 0 {
-		opts.AllowedDemucsModels = []string{opts.DemucsModel}
-	}
-	if len(opts.AllowedScoreTranscribers) == 0 {
-		opts.AllowedScoreTranscribers = []string{opts.ScoreTranscriber}
-	}
+	opts.AllowedWhisperModels = allowedWith(opts.AllowedWhisperModels, opts.WhisperModel)
+	opts.AllowedDemucsModels = allowedWith(opts.AllowedDemucsModels, opts.DemucsModel)
+	opts.AllowedScoreTranscribers = allowedWith(opts.AllowedScoreTranscribers, opts.ScoreTranscriber)
 	return &Service{repo: repo, store: store, opts: opts, now: time.Now}
+}
+
+// allowedWith returns a private copy of list that always contains def.
+func allowedWith(list []string, def string) []string {
+	out := slices.Clone(list)
+	if !slices.Contains(out, def) {
+		out = append(out, def)
+	}
+	return out
 }
 
 // PipelineOptions lists the reprocess choices (admins and editors).
@@ -442,4 +445,54 @@ func (s *Service) SourceURL(ctx context.Context, actor auth.User, id string) (Si
 		return SignedURL{}, err
 	}
 	return SignedURL{URL: req.URL, ExpiresAt: req.ExpiresAt}, nil
+}
+
+var (
+	errNoLiveSource = conflict("no_source", "The production has no source to reprocess")
+	errJobActive    = conflict("job_active", "The production is already being processed")
+	modelNameRe     = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+)
+
+func pick(value, def string, allowed []string) (string, error) {
+	if value == "" {
+		value = def
+	}
+	if !slices.Contains(allowed, value) {
+		name := "the chosen model"
+		if modelNameRe.MatchString(value) {
+			name = "Model " + value
+		}
+		return "", invalid("invalid_model", name+" is not allowed for reprocessing")
+	}
+	return value, nil
+}
+
+// Reprocess queues a full pipeline run of the live source with the chosen
+// models. The result becomes a new draft revision (see jobs attachDraftRevision).
+func (s *Service) Reprocess(ctx context.Context, actor auth.User, id string, in ReprocessInput) (Job, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return Job{}, err
+	}
+	whisper, err := pick(in.WhisperModel, s.opts.WhisperModel, s.opts.AllowedWhisperModels)
+	if err != nil {
+		return Job{}, err
+	}
+	demucs, err := pick(in.DemucsModel, s.opts.DemucsModel, s.opts.AllowedDemucsModels)
+	if err != nil {
+		return Job{}, err
+	}
+	score, err := pick(in.ScoreTranscriber, s.opts.ScoreTranscriber, s.opts.AllowedScoreTranscribers)
+	if err != nil {
+		return Job{}, err
+	}
+	if score == "stem_ensemble" && demucs != "htdemucs_6s" {
+		return Job{}, invalid("invalid_combination", "stem_ensemble needs the htdemucs_6s separation")
+	}
+	keep := in.KeepLyrics == nil || *in.KeepLyrics
+	job, err := s.repo.Reprocess(ctx, p.ID, whisper, demucs, score, keep)
+	if errors.Is(err, errNoRows) {
+		return Job{}, ErrNotFound
+	}
+	return job, err
 }
