@@ -93,7 +93,7 @@
 }
 
 .admin-warning {
-  color: var(--accent);
+  color: var(--accent-fg);
 }
 
 .admin-dialog .actions {

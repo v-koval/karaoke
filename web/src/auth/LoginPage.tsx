@@ -3,6 +3,7 @@ import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
 import { ApiError } from '../api/client'
 import type { User } from '../api/identity'
 import { useAuth } from './AuthProvider'
+import { ThemeSwitch } from '../theme'
 
 // Never echo server messages: they may carry internal details.
 function loginErrorText(err: unknown): string {
@@ -110,6 +111,7 @@ export function LoginPage() {
           Нет аккаунта? <Link to="/register">Регистрация</Link>
         </p>
       </form>
+      <ThemeSwitch />
     </main>
   )
 }

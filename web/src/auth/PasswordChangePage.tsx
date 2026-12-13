@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { useAuth } from './AuthProvider'
+import { ThemeSwitch } from '../theme'
 
 function characterCount(value: string): number {
   return Array.from(value).length
@@ -125,6 +126,7 @@ export function PasswordChangePage() {
           Выйти
         </button>
       </form>
+      <ThemeSwitch />
     </main>
   )
 }

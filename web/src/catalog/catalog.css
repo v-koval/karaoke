@@ -96,7 +96,7 @@
 .favorite-button {
   width: 2.5rem;
   padding: 0.25rem;
-  color: var(--accent);
+  color: var(--accent-fg);
   font-size: 1.35rem;
   line-height: 1;
 }

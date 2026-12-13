@@ -3,6 +3,7 @@ import { createBrowserRouter, Navigate, NavLink, Outlet, RouterProvider, type Ro
 import { AdminParticipantsPage } from './admin/AdminParticipantsPage'
 import { AuthProvider, useAuth } from './auth/AuthProvider'
 import { defaultRouteFor, LoginPage } from './auth/LoginPage'
+import { ThemeSwitch } from './theme'
 import { PasswordChangePage } from './auth/PasswordChangePage'
 import { PasswordGate } from './auth/PasswordGate'
 import { RequireStaff } from './auth/RequireStaff'
@@ -61,6 +62,7 @@ function Shell() {
           {user?.role === 'admin' && <NavLink to="/admin/participants">Участники</NavLink>}
         </nav>
         <div className="account">
+          <ThemeSwitch />
           <span className="user-email" title={identity}>
             {identity}
           </span>

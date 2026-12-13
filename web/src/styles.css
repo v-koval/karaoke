@@ -7,16 +7,59 @@
   --muted: #a9a3c2;
   --accent: #f2b84b;
   --accent-text: #1b1406;
+  /* The accent used as text or an icon colour on the page background. */
+  --accent-fg: var(--accent);
   --link: #9fc5ff;
   --danger: #ff7a7a;
+  --danger-bg: #3b1f27;
   --ok: #7ad99a;
   --focus: #ffe08a;
   --radius: 8px;
   color-scheme: dark;
+  accent-color: var(--accent);
   font-family: system-ui, -apple-system, 'Segoe UI', Roboto, 'Noto Sans', sans-serif;
   line-height: 1.5;
   color: var(--text);
   background: var(--bg);
+}
+
+/*
+ * Light theme: an explicit choice (data-theme, see theme.tsx) or the OS setting when
+ * none is pinned. The player video with captions and the editor piano roll keep their
+ * own dark palette in both themes.
+ */
+:root[data-theme='light'] {
+  --bg: #f5f4f9;
+  --surface: #ffffff;
+  --surface-2: #ebe9f2;
+  --border: #cbc6dc;
+  --text: #1c1a28;
+  --muted: #5a5573;
+  --accent-fg: #8a5a00;
+  --link: #1d5bbf;
+  --danger: #b42318;
+  --danger-bg: #fde7e5;
+  --ok: #1a7340;
+  --focus: #b7791f;
+  color-scheme: light;
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme='dark']) {
+    --bg: #f5f4f9;
+    --surface: #ffffff;
+    --surface-2: #ebe9f2;
+    --border: #cbc6dc;
+    --text: #1c1a28;
+    --muted: #5a5573;
+    --accent-fg: #8a5a00;
+    --link: #1d5bbf;
+    --danger: #b42318;
+    --danger-bg: #fde7e5;
+    --ok: #1a7340;
+    --focus: #b7791f;
+    color-scheme: light;
+  }
 }
 
 *,
@@ -95,7 +138,7 @@ a {
 
 .brand {
   font-weight: 700;
-  color: var(--accent);
+  color: var(--accent-fg);
   letter-spacing: 0.02em;
 }
 
@@ -159,7 +202,7 @@ main:focus {
 .banner {
   margin: 0;
   padding: 0.5rem 1rem;
-  background: #3b1f27;
+  background: var(--danger-bg);
   color: var(--danger);
 }
 
@@ -190,6 +233,22 @@ button,
   font: inherit;
   cursor: pointer;
   text-decoration: none;
+}
+
+button:hover:not(:disabled),
+.button:hover {
+  border-color: var(--muted);
+}
+
+button.primary:hover:not(:disabled),
+.button.primary:hover {
+  border-color: var(--accent);
+  filter: brightness(1.06);
+}
+
+button.danger:hover:not(:disabled) {
+  border-color: var(--danger);
+  background: var(--danger-bg);
 }
 
 button:disabled {
@@ -231,6 +290,52 @@ select {
 
 input[type='file'] {
   padding: 0.35rem;
+  cursor: pointer;
+}
+
+/* The native "Выберите файл" button, styled like the app's buttons. */
+input[type='file']::file-selector-button {
+  min-height: 1.85rem;
+  margin-right: 0.75rem;
+  padding: 0.2rem 0.9rem;
+  border-radius: calc(var(--radius) - 2px);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+input[type='file']:hover:not(:disabled)::file-selector-button {
+  border-color: var(--muted);
+}
+
+input[type='file']:disabled,
+input[type='file']:disabled::file-selector-button {
+  cursor: not-allowed;
+  opacity: 0.55;
+}
+
+.theme-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.theme-switch label {
+  margin: 0;
+  font-weight: 400;
+  color: var(--muted);
+}
+
+.theme-switch select {
+  width: auto;
+  min-height: 2.25rem;
+  padding: 0.2rem 0.4rem;
+}
+
+.login-page .theme-switch {
+  margin-top: 1rem;
 }
 
 input[aria-invalid='true'] {
@@ -262,6 +367,8 @@ fieldset {
   min-height: 100vh;
   display: grid;
   place-items: center;
+  /* Keep the form and the theme switch together in the middle. */
+  align-content: center;
   padding: 1rem;
 }
 
@@ -375,7 +482,7 @@ fieldset {
 }
 
 .connection {
-  color: var(--accent);
+  color: var(--accent-fg);
 }
 
 /* Production list */

@@ -5,6 +5,7 @@ import { issueRegistrationChallenge } from '../api/identity'
 import { useAuth } from './AuthProvider'
 import { defaultRouteFor } from './LoginPage'
 import { solveRegistrationChallengeInWorker, WorkerUnavailableError, type CancellablePromise } from './registrationPowClient'
+import { ThemeSwitch } from '../theme'
 
 type Phase = 'challenge' | 'solving' | 'registering' | null
 
@@ -199,6 +200,7 @@ export function RegisterPage() {
           {buttonText}
         </button>
       </form>
+      <ThemeSwitch />
     </main>
   )
 }
