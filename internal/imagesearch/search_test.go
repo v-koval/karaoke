@@ -48,6 +48,7 @@ type fakeAPI struct {
 	hits                          map[string]int
 	thumbQuery                    map[string]string
 	caaHang, caa404               bool
+	mbBusy                        int // first N MusicBrainz requests answer 503
 	release                       chan struct{}
 }
 
@@ -76,7 +77,16 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	mux.HandleFunc("/ws/2/recording/", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.mbQueries = append(f.mbQueries, r.URL.Query().Get("query"))
+		busy := f.mbBusy > 0
+		if busy {
+			f.mbBusy--
+		}
 		f.mu.Unlock()
+		if busy {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, `{"error": "The MusicBrainz web server is currently busy."}`, http.StatusServiceUnavailable)
+			return
+		}
 		if r.URL.Query().Get("fmt") != "json" || r.URL.Query().Get("limit") != "10" {
 			http.Error(w, "bad params", http.StatusBadRequest)
 			return
@@ -624,5 +634,60 @@ func TestSearchHangingThumbnailHostCostsOneTimeout(t *testing.T) {
 	sameStrings(t, "album", titles(res.Album), []string{"ALBUM B", "Deezer One", "Deezer Two", "Deezer Three"})
 	if len(res.ByTitle) != 4 {
 		t.Fatalf("by_title: %q", titles(res.ByTitle))
+	}
+}
+
+func TestSearchRetriesBusyMusicBrainz(t *testing.T) {
+	f := newFakeAPI(t)
+	f.mbBusy = MBAttempts - 1
+	s := f.searcher()
+	var slept []time.Duration
+	s.mbGate.sleep = func(_ context.Context, d time.Duration) error { slept = append(slept, d); return nil }
+	res, err := s.Search(context.Background(), testProduction, "Город", "Аквариум")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.mbQueries) != MBAttempts {
+		t.Fatalf("musicbrainz requests = %d, want %d", len(f.mbQueries), MBAttempts)
+	}
+	if len(slept) != MBAttempts-1 {
+		t.Fatalf("retries must go through the gate: slept %v", slept)
+	}
+	got := 0
+	for _, c := range res.Album {
+		if c.Source == SourceCoverArtArchive {
+			got++
+		}
+	}
+	if got == 0 {
+		t.Fatalf("a busy MusicBrainz answered on retry must give album covers, got %q", titles(res.Album))
+	}
+}
+
+func TestSearchGivesUpOnPersistentlyBusyMusicBrainz(t *testing.T) {
+	f := newFakeAPI(t)
+	f.mbBusy = MBAttempts + 5
+	res, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(f.mbQueries) != MBAttempts {
+		t.Fatalf("musicbrainz requests = %d, want %d", len(f.mbQueries), MBAttempts)
+	}
+	for _, c := range res.Album {
+		if c.Source == SourceCoverArtArchive {
+			t.Fatalf("no CAA candidates expected, got %q", titles(res.Album))
+		}
+	}
+}
+
+func TestSearchDoesNotRetryOtherMusicBrainzErrors(t *testing.T) {
+	f := newFakeAPI(t)
+	f.mbStatus = http.StatusInternalServerError
+	if _, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум"); err != nil {
+		t.Fatal(err)
+	}
+	if len(f.mbQueries) != 1 {
+		t.Fatalf("musicbrainz requests = %d, want 1", len(f.mbQueries))
 	}
 }

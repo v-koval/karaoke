@@ -33,11 +33,15 @@ const (
 	MaxAlbum, MaxByTitle = 4, 4
 	SearchBudget         = 20 * time.Second
 	MBInterval           = 1100 * time.Millisecond
-	MaxJSONBytes         = 2 << 20
-	MaxThumbBytes        = 256 << 10
-	ThumbTimeout         = 4 * time.Second
-	MaxThumbAttempts     = 8 // per source, so a slow host cannot starve later sources
-	MaxTitleRunes        = 200
+	// MBAttempts is how often a MusicBrainz search is tried when it answers 503
+	// (its server is often globally busy, with Retry-After: 1); each try goes
+	// through the gate, so tries are at least MBInterval apart.
+	MBAttempts       = 3
+	MaxJSONBytes     = 2 << 20
+	MaxThumbBytes    = 256 << 10
+	ThumbTimeout     = 4 * time.Second
+	MaxThumbAttempts = 8 // per source, so a slow host cannot starve later sources
+	MaxTitleRunes    = 200
 )
 
 var ErrUnavailable = errors.New("image search unavailable")

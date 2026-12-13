@@ -175,7 +175,7 @@ Restart the API after changing it.
 **Privacy.** Nothing is looked up automatically. Only when an editor presses
 «Найти фон» does the API server send the production's title and artist to
 MusicBrainz (and Cover Art Archive) and Deezer, and the title alone to
-Openverse, with the generic `User-Agent: karaoke-editor/1 (+local)`. Audio,
+Openverse, with the generic `User-Agent: karaoke-editor/1.0 ( local-install )` (the form MusicBrainz requires; no contact data). Audio,
 lyrics and user data never leave. The browser never contacts these hosts: the
 API fetches the thumbnails and inlines them as `data:` URLs in the response,
 and downloads the chosen full image itself.
@@ -275,7 +275,7 @@ rerun Demucs. Cancellation, expiry and failed verification publish no package.
 | Beat This! checkpoint | `final0.ckpt`, pinned by SHA-256, downloaded once (300 s limit) from the official CPJKU URL into `/models/beat-this` (the `model-cache` volume) on the first `stem_ensemble` job | `KARAOKE_BEAT_THIS_CACHE_DIR` (worker, `/models/beat-this` in the image), `KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S`; to run offline, place the verified file at `<cache>/<sha256>/final0.ckpt` (see docs/model-licenses.md) |
 | Background image search | Off | `KARAOKE_IMAGE_SEARCH_ENABLED` (API). See [Background image search](#background-image-search) |
 | Image search rate | 1 search per user per 5 s; at most 2 concurrent picks (429 `rate_limited`, `Retry-After: 2`) | fixed |
-| Image search budget | 20 s per search; 4 s per thumbnail; thumbnail ≤ 256 KiB (JPEG/PNG/WebP); full image ≤ 10 MiB; JSON ≤ 2 MiB; MusicBrainz requests spaced ≥ 1.1 s | fixed |
+| Image search budget | 20 s per search; 4 s per thumbnail; thumbnail ≤ 256 KiB (JPEG/PNG/WebP); full image ≤ 10 MiB; JSON ≤ 2 MiB; MusicBrainz requests spaced ≥ 1.1 s, a busy (503) MusicBrainz retried up to 3 times | fixed |
 | Image search tokens | Valid 30 min; lost on API restart | fixed |
 | Reference lyrics search | Off; LRCLIB at `https://lrclib.net` | `KARAOKE_LYRICS_SEARCH_ENABLED`, `KARAOKE_LYRICS_SEARCH_URL` (API). When on, the editor's «Найти в LRCLIB» button makes the API send the production title and artist, and nothing else, to that URL (8 s timeout, 2 MB response cap, one search per user per 2 s). Without the button nothing is sent; pasting lyrics by hand always works |
 

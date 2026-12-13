@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -122,9 +123,6 @@ func (s *Searcher) musicBrainz(ctx context.Context, title, artist string) ([]fou
 		q += " AND artist:" + luceneQuote(artist)
 	}
 	u := s.ep.MusicBrainz + "/ws/2/recording/?query=" + url.QueryEscape(q) + "&limit=10&fmt=json"
-	if err := s.mbGate.wait(ctx); err != nil {
-		return nil, err
-	}
 	var resp struct {
 		Recordings []struct {
 			Score    int `json:"score"`
@@ -136,8 +134,20 @@ func (s *Searcher) musicBrainz(ctx context.Context, title, artist string) ([]fou
 			} `json:"releases"`
 		} `json:"recordings"`
 	}
-	if err := s.getJSON(ctx, u, &resp); err != nil {
-		return nil, err
+	for attempt := 1; ; attempt++ {
+		if err := s.mbGate.wait(ctx); err != nil {
+			return nil, err
+		}
+		err := s.getJSON(ctx, u, &resp)
+		if err == nil {
+			break
+		}
+		// A 503 means MusicBrainz is busy (often globally, Retry-After: 1);
+		// the gate already spaces the next try by MBInterval.
+		var se *StatusError
+		if !errors.As(err, &se) || se.Code != http.StatusServiceUnavailable || attempt >= MBAttempts {
+			return nil, err
+		}
 	}
 	var out []found
 	seen := map[string]bool{}

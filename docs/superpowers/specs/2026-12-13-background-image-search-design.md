@@ -143,7 +143,9 @@ Used for every request of this package (search APIs, thumbnails, full images):
   embedded IPv4). This also covers DNS rebinding, since the check is on the
   dialled address.
 - No proxy from the environment (a proxy would bypass the dial check), no
-  cookie jar, no forwarded headers; `User-Agent: karaoke-editor/1 (+local)`.
+  cookie jar, no forwarded headers; `User-Agent: karaoke-editor/1.0 ( local-install )` (MusicBrainz refuses other forms).
+  A MusicBrainz 503 (its server is often globally busy) is retried up to 3 times
+  through the 1.1 s gate.
 - At most 5 redirects, each re-checked (scheme https).
 - Response bodies limited (JSON 2 MiB, thumbnail 256 KiB, image 10 MiB);
   oversize is an error, never truncated data.

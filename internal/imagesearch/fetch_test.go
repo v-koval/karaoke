@@ -267,3 +267,10 @@ func TestFetchBodyReadReturnsContextError(t *testing.T) {
 		t.Fatalf("want context.Canceled from the body read, got %v", err)
 	}
 }
+
+// MusicBrainz asks for "Application/version ( contact )" and refuses other forms.
+func TestUserAgentFollowsMusicBrainzFormat(t *testing.T) {
+	if UserAgent != "karaoke-editor/1.0 ( local-install )" {
+		t.Fatalf("UserAgent = %q", UserAgent)
+	}
+}

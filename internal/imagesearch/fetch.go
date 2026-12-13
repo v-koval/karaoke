@@ -19,7 +19,7 @@ import (
 )
 
 const (
-	UserAgent    = "karaoke-editor/1 (+local)"
+	UserAgent    = "karaoke-editor/1.0 ( local-install )" // MusicBrainz requires "app/version ( contact )"
 	MaxRedirects = 5
 )
 
