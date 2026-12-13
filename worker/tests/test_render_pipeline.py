@@ -227,6 +227,7 @@ class Media:
         self.renders, self.mixes, self.commands = [], [], []
         self.audio_inputs = []
         self.covers = []
+        self.overlays, self.frames = [], []
         self.source_video = {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
                              "height": 720, "avg_frame_rate": "30/1"}
         self.source_streams = None
@@ -268,6 +269,17 @@ class Media:
         Path(out).write_bytes(b"generated cover")
         return Path(out)
 
+    def overlay_cover(self, image, wav, out, *, visualizer, title, artist, credit, font_dir):
+        self.overlays.append({"image": Path(image).read_bytes(), "wav": Path(wav).name, "title": title, "artist": artist,
+                              "credit": credit, "font_dir": font_dir})
+        Path(out).write_bytes(b"overlay cover")
+        return Path(out)
+
+    def frame(self, image, out, *, visualizer, credit, font_dir):
+        self.frames.append({"image": Path(image).read_bytes(), "out": Path(out), "credit": credit, "font_dir": font_dir})
+        Path(out).write_bytes(b"frame background")
+        return Path(out)
+
     def run(self, command, timeout, cancel_event=None, **kw):
         self.commands.append(list(command))
         Path(command[-1]).write_bytes(b"media:" + Path(command[-1]).name.encode())
@@ -296,6 +308,8 @@ def media(monkeypatch):
     monkeypatch.setattr("karaoke_worker.package.encode_aac", m.encode_aac)
     monkeypatch.setattr("karaoke_worker.separated.mix_no_vocals", m.mix)
     monkeypatch.setattr("karaoke_worker.cover.render_cover", m.cover)
+    monkeypatch.setattr("karaoke_worker.cover.render_overlay_cover", m.overlay_cover)
+    monkeypatch.setattr("karaoke_worker.cover.frame_background", m.frame)
     monkeypatch.setattr("karaoke_worker.render.run_bounded", m.run)
     monkeypatch.setattr("karaoke_worker.adapters.ffmpeg.probe", m.probe)
     monkeypatch.setattr("karaoke_worker.adapters.fluidsynth.version", lambda *a, **k: "2.3.1")
@@ -351,6 +365,65 @@ def test_package_without_cover_asset_draws_the_generated_cover_from_the_mix(api,
                              "title": "Песня", "artist": "Артист", "font_dir": settings.cover_font_dir}]
     assert not any(c[-1].endswith("cover.jpg") for c in media.commands)  # no FFmpeg placeholder
     assert api.objects[PREFIX + "cover.jpg"] == b"generated cover"
+
+
+COVER_BYTES = b"found cover image bytes"
+COVER_KEY = f"productions/{PROD}/covers/{sha(COVER_BYTES)}"
+
+
+def cover_job(api, **cover_over):
+    api.objects[COVER_KEY] = COVER_BYTES
+    asset = {"storage_key": COVER_KEY, "mime": "image/jpeg", "size_bytes": len(COVER_BYTES), "sha256": sha(COVER_BYTES)}
+    asset.update(cover_over)
+    return package_job(cover={k: v for k, v in asset.items() if v is not None})
+
+
+def visualizer_cmd(media):
+    return next(c for c in media.commands if c[-1].endswith("final.mp4"))
+
+
+def test_overlay_cover_draws_the_found_image_and_the_blurred_frame(api, client, settings, media):
+    run("render_package", cover_job(api, style="overlay", credit="Ann · CC BY 2.0"), client, settings)
+    assert media.covers == []
+    assert media.overlays == [{"image": COVER_BYTES, "wav": "accompaniment.wav", "title": "Песня", "artist": "Артист",
+                               "credit": "Ann · CC BY 2.0", "font_dir": settings.cover_font_dir}]
+    assert [(f["image"], f["out"].name, f["credit"], f["font_dir"]) for f in media.frames] == [
+        (COVER_BYTES, "frame.png", "Ann · CC BY 2.0", settings.cover_font_dir)]
+    assert not any(c[-1].endswith("cover.jpg") for c in media.commands)  # no FFmpeg letterbox
+    assert api.objects[PREFIX + "cover.jpg"] == b"overlay cover"
+    cmd = visualizer_cmd(media)
+    inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert inputs[0] == str(media.frames[0]["out"]) and "color=c=" not in " ".join(cmd)
+
+
+def test_overlay_cover_without_credit_passes_an_empty_credit(api, client, settings, media):
+    run("render_package", cover_job(api, style="overlay"), client, settings)
+    assert media.overlays[0]["credit"] == "" and media.frames[0]["credit"] == ""
+
+
+@pytest.mark.parametrize("style", ["image", None])
+def test_image_style_and_old_jobs_letterbox_the_cover_without_background(api, client, settings, media, style):
+    run("render_package", cover_job(api, style=style, credit="" if style else None), client, settings)
+    assert media.covers == [] and media.overlays == [] and media.frames == []
+    letterbox = [c for c in media.commands if c[-1].endswith("cover.jpg")]
+    assert len(letterbox) == 1 and "pad=" in " ".join(letterbox[0])
+    assert "color=c=0x101828" in " ".join(visualizer_cmd(media))
+
+
+def test_unknown_cover_style_is_invalid_input(api, client, settings, media):
+    with pytest.raises(StageError) as err:
+        run("render_package", cover_job(api, style="zzz"), client, settings)
+    assert err.value.code == "invalid_input" and not err.value.retryable
+    assert media.overlays == [] and api.puts == []
+
+
+def test_video_source_ignores_the_overlay_frame(api, client, settings, media):
+    job = cover_job(api, style="overlay")
+    job.input["source"] = {"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000}
+    run("render_package", job, client, settings)
+    cmd = visualizer_cmd(media)
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"] == ["0:0", "1:a:0"]
+    assert str(media.frames[0]["out"]) not in cmd
 
 
 def test_video_source_copies_compatible_video_with_new_audio_only(api, client, settings, media):

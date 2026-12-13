@@ -287,11 +287,18 @@ def _package_input(job: Any) -> dict:
     return {"production": production, "source": source}
 
 
-def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path, wav: Path, production: Mapping[str, Any]) -> Path:
-    """The uploaded cover asset letterboxed by FFmpeg, or the generated cover
-    (karaoke_worker.cover) drawn from the final mix, colours, title and artist."""
+def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path, wav: Path,
+           production: Mapping[str, Any]) -> tuple[Path, Path | None]:
+    """The cover and, for the ``overlay`` style, the frame background of the visualizer video.
+
+    No cover asset: the generated cover (karaoke_worker.cover) drawn from the
+    final mix, colours, title and artist. Style ``image`` (or none, older jobs):
+    the asset letterboxed by FFmpeg. Style ``overlay``: the asset under the
+    scrim, wave, title and credit, plus its blurred 1280x720 frame background.
+    """
     cover = r.job.input.get("cover")
     timeout = r.settings.ffmpeg_timeout
+    background = None
     if cover is None:
         cover_art.render_cover(wav, dest, visualizer=visualizer, title=production["title"],
                                artist=production.get("artist"), font_dir=r.settings.cover_font_dir)
@@ -300,15 +307,29 @@ def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path, wav: Path, pro
                 and cover["storage_key"].startswith(f"productions/{r.job.production_id}/")
                 and isinstance(cover.get("sha256"), str) and _HEX64.match(cover["sha256"])):
             raise _invalid("package input has an invalid cover asset")
+        style, credit = cover.get("style", "image"), cover.get("credit", "")
+        if style not in ("image", "overlay"):
+            raise StageError("invalid_input", "Unknown cover style", False)
+        if not isinstance(credit, str):
+            raise _invalid("package input has an invalid cover credit")
         image = r.download_verified(cover["storage_key"], cover["sha256"], r.ws / "cover-source", "cover image")
-        run_bounded(video.cover_from_image_command(image, dest, visualizer), timeout, r.cancel, failure_code="encode_failed")
+        if style == "overlay":
+            font_dir = r.settings.cover_font_dir
+            cover_art.render_overlay_cover(image, wav, dest, visualizer=visualizer, title=production["title"],
+                                           artist=production.get("artist"), credit=credit, font_dir=font_dir)
+            background = cover_art.frame_background(image, dest.with_name("frame.png"), visualizer=visualizer,
+                                                    credit=credit, font_dir=font_dir)
+        else:
+            run_bounded(video.cover_from_image_command(image, dest, visualizer), timeout, r.cancel,
+                        failure_code="encode_failed")
     if not dest.is_file() or dest.stat().st_size == 0:
         raise StageError("encode_failed", "No cover image was produced", False)
-    return dest
+    return dest, background
 
 
 def _final_video(r: _Render, source: Mapping[str, Any], wav: Path, cover: Path, visualizer: Mapping[str, Any],
-                 duration_ms: int, out: Path) -> None:
+                 duration_ms: int, out: Path, background: Path | None = None) -> None:
+    """The visualizer video (over ``background`` when given) or the source's own picture with the new audio."""
     timeout = r.settings.ffmpeg_timeout
     stream = None
     local = None
@@ -316,7 +337,8 @@ def _final_video(r: _Render, source: Mapping[str, Any], wav: Path, cover: Path, 
         local = r.download_verified(source["key"], source["sha256"], r.ws / "source", "source")
         stream = video.video_stream(ffmpeg.probe(local, timeout=timeout, cancel_event=r.cancel))
     if stream is None:
-        commands = [video.visualizer_command(wav, cover, out, visualizer, duration_ms=duration_ms)]
+        commands = [video.visualizer_command(wav, cover, out, visualizer, duration_ms=duration_ms,
+                                             background=background)]
     elif video.can_copy(stream):
         # A copied stream that fails the output check is re-encoded once.
         index = video.stream_index(stream)
@@ -386,9 +408,9 @@ def render_package(r: _Render) -> HandlerResult:
     package.encode_audio(wav, flac, m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
     video.check_audio(ffmpeg.probe(flac, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "flac")
     video.check_audio(ffmpeg.probe(m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "aac")
-    cover = _cover(r, visualizer, root / "cover.jpg", wav, production)
+    cover, background = _cover(r, visualizer, root / "cover.jpg", wav, production)
     r.checkpoint(55)
-    _final_video(r, source, wav, cover, visualizer, duration, root / "video" / "final.mp4")
+    _final_video(r, source, wav, cover, visualizer, duration, root / "video" / "final.mp4", background)
     r.checkpoint(80)
 
     try:

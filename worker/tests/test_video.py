@@ -101,6 +101,22 @@ def test_visualizer_without_wave_has_no_showwaves():
     assert "showwaves" not in cmd[cmd.index("-filter_complex") + 1]
 
 
+def test_visualizer_with_background_loops_the_frame_as_input_0():
+    plain = video.visualizer_command(Path("acc.wav"), Path("cover.jpg"), Path("out.mp4"), VIS, duration_ms=5000)
+    cmd = video.visualizer_command(Path("acc.wav"), Path("cover.jpg"), Path("out.mp4"), VIS, duration_ms=5000,
+                                   background=Path("frame.png"))
+    joined = " ".join(cmd)
+    assert "color=c=" not in joined and "lavfi" not in cmd
+    inputs = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-i"]
+    assert inputs == ["frame.png", "cover.jpg", "acc.wav"]
+    first = cmd.index("-i")
+    assert cmd[first - 6:first] == ["-loop", "1", "-framerate", "30", "-t", "5.000"]
+    graph = cmd[cmd.index("-filter_complex") + 1]
+    assert graph == plain[plain.index("-filter_complex") + 1]
+    assert video.visualizer_command(Path("acc.wav"), Path("cover.jpg"), Path("out.mp4"), VIS, duration_ms=5000,
+                                    background=None) == plain
+
+
 def final_probe(video_ms=5000, audio_ms=5000, extra=()):
     return probe_body(dict(vstream(), duration=f"{video_ms / 1000:.6f}"),
                       {"codec_type": "audio", "codec_name": "aac", "duration": f"{audio_ms / 1000:.6f}"}, *extra)

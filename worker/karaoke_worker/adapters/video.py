@@ -112,9 +112,15 @@ def source_video_command(source: Path, audio: Path, out: Path, *, copy: bool, du
     return cmd + _output_args(out, duration_ms)
 
 
-def visualizer_command(audio: Path, cover: Path, out: Path, visualizer: Mapping[str, Any], *, duration_ms: int) -> list[str]:
-    background, foreground = _hex(visualizer["background"]), _hex(visualizer["foreground"])
+def visualizer_command(audio: Path, cover: Path, out: Path, visualizer: Mapping[str, Any], *, duration_ms: int,
+                       background: Path | None = None) -> list[str]:
+    """The visualizer video: the cover over the theme colour, or over a looped background picture."""
+    foreground = _hex(visualizer["foreground"])
     seconds = _seconds(duration_ms)
+    if background is None:
+        base = ["-f", "lavfi", "-i", f"color=c={_hex(visualizer['background'])}:s={WIDTH}x{HEIGHT}:r={FPS}:d={seconds}"]
+    else:
+        base = ["-loop", "1", "-framerate", str(FPS), "-t", seconds, "-i", str(background)]
     graph = f"[1:v]scale={COVER_SIZE // 2}:{COVER_SIZE // 2}:force_original_aspect_ratio=decrease[c];[0:v][c]overlay=(W-w)/2:60[bg]"
     if visualizer.get("show_wave"):
         graph += (f";[2:a]showwaves=s={WIDTH}x200:mode=cline:rate={FPS}:colors={foreground}[w]"
@@ -122,7 +128,7 @@ def visualizer_command(audio: Path, cover: Path, out: Path, visualizer: Mapping[
     else:
         graph += ";[bg]format=yuv420p[v]"
     return ["ffmpeg", "-nostdin", "-y",
-            "-f", "lavfi", "-i", f"color=c={background}:s={WIDTH}x{HEIGHT}:r={FPS}:d={seconds}",
+            *base,
             "-loop", "1", "-framerate", str(FPS), "-t", seconds, "-i", str(cover),
             "-i", str(audio),
             "-filter_complex", graph, "-map", "[v]", "-map", "2:a:0",

@@ -214,3 +214,105 @@ def test_title_layout_of_a_500_character_title_is_fast(title):
     size, lines = cover.title_layout(title, FONT_DIR / cover.FONT_BOLD)
     assert time.monotonic() - start < 2.0
     assert size == cover.TITLE_MIN_SIZE and len(lines) == 3 and lines[-1].endswith("…")
+
+
+# ---- overlay cover and frame background (found images) ----
+
+RED = (220, 40, 40)
+CREDIT = "A · CC BY 2.0"
+
+
+def write_image(path: Path, color=RED, size=(900, 600)) -> Path:
+    Image.new("RGB", size, color).save(path)
+    return path
+
+
+def overlay(tmp_path, image=None, **over):
+    kw = {"visualizer": VIS, "title": "Звезда по имени Солнце", "artist": "Кино", "credit": "", "font_dir": FONT_DIR}
+    kw.update(over)
+    out = tmp_path / f"overlay-{len(list(tmp_path.iterdir()))}.jpg"
+    image = image or write_image(tmp_path / "source.png")
+    return cover.render_overlay_cover(image, ramp_wav(tmp_path / "mix.wav"), out, **kw)
+
+
+def frame(tmp_path, image=None, **over):
+    kw = {"visualizer": VIS, "credit": "", "font_dir": FONT_DIR}
+    kw.update(over)
+    out = tmp_path / f"frame-{len(list(tmp_path.iterdir()))}.png"
+    return cover.frame_background(image or write_image(tmp_path / "source.png"), out, **kw)
+
+
+def region(path: Path, box) -> np.ndarray:
+    return np.asarray(Image.open(path).convert("RGB").crop(box), dtype=np.float64)
+
+
+@needs_font
+def test_overlay_cover_is_a_deterministic_720_jpeg(tmp_path):
+    a, b = overlay(tmp_path), overlay(tmp_path)
+    img = Image.open(a)
+    assert (img.format, img.mode, img.size) == ("JPEG", "RGB", (720, 720))
+    assert a.read_bytes() == b.read_bytes()
+
+
+@needs_font
+def test_overlay_cover_scrim_darkens_bottom_left_and_keeps_top_right(tmp_path):
+    out = overlay(tmp_path)
+    bottom_left = region(out, (0, 690, 40, 720)).mean(axis=(0, 1))
+    assert bottom_left.sum() < sum(RED) * 0.6  # 80 % theme background over the image
+    r, g, b = Image.open(out).convert("RGB").getpixel((717, 2))
+    assert r > g and r > b  # only 25 % scrim at the top-right corner
+
+
+@needs_font
+def test_overlay_cover_draws_the_wave_and_text(tmp_path):
+    img = Image.open(overlay(tmp_path))
+    assert fg_pixels(img, (328, 20, 690, 380)) > 2000
+    assert fg_pixels(img, (40, 380, 680, 680)) > 2000
+
+
+@needs_font
+def test_overlay_cover_draws_the_credit_bottom_right(tmp_path):
+    plain, credited = overlay(tmp_path), overlay(tmp_path, credit=CREDIT)
+    box = (520, 696, 720, 720)
+    assert np.abs(region(plain, box) - region(credited, box)).max() > 40
+
+
+@needs_font
+def test_overlay_cover_of_an_unreadable_image_fails(tmp_path):
+    bad = tmp_path / "bad.png"
+    bad.write_bytes(b"not an image")
+    with pytest.raises(StageError) as err:
+        overlay(tmp_path, image=bad)
+    assert err.value.code == "encode_failed" and not err.value.retryable
+
+
+def test_frame_background_is_a_deterministic_1280x720_png(tmp_path):
+    a, b = frame(tmp_path), frame(tmp_path)
+    img = Image.open(a)
+    assert (img.format, img.mode, img.size) == ("PNG", "RGB", (1280, 720))
+    assert a.read_bytes() == b.read_bytes()
+
+
+def test_frame_background_blurs_the_image(tmp_path):
+    checker = (np.indices((360, 640)).sum(axis=0) % 2 * 255).astype(np.uint8)
+    src = tmp_path / "checker.png"
+    Image.fromarray(checker, "L").convert("RGB").save(src)
+    source_std = np.asarray(Image.open(src).convert("L"), dtype=np.float64)[100:260, 200:440].std()
+    out = frame(tmp_path, image=src)
+    blurred_std = np.asarray(Image.open(out).convert("L"), dtype=np.float64)[200:520, 400:880].std()
+    assert source_std > 100 and blurred_std < source_std / 20
+
+
+@needs_font
+def test_frame_background_draws_the_credit_bottom_right(tmp_path):
+    plain, credited = frame(tmp_path), frame(tmp_path, credit=CREDIT)
+    box = (1080, 696, 1280, 720)
+    assert np.abs(region(plain, box) - region(credited, box)).max() > 40
+
+
+def test_frame_background_of_an_unreadable_image_fails(tmp_path):
+    bad = tmp_path / "bad.png"
+    bad.write_bytes(b"not an image")
+    with pytest.raises(StageError) as err:
+        frame(tmp_path, image=bad)
+    assert err.value.code == "encode_failed" and not err.value.retryable

@@ -6,6 +6,12 @@ gradient from the theme background to the same colour with its hue rotated by
 40 degrees, a ring of 96 rays whose lengths follow the loudness (RMS) of the
 final mix over the whole song, and the title and artist in DejaVu Sans. The
 same inputs always give the same bytes: no randomness, no clock.
+
+A found background image (docs/superpowers/specs/2026-12-13-background-image-search-design.md)
+can instead be drawn as an overlay cover: the image cover-cropped under a
+diagonal scrim of the theme background, with the same wave and title block and
+the image credit; ``frame_background`` makes the blurred, dimmed 1280x720
+video background from the same image.
 """
 from __future__ import annotations
 
@@ -17,7 +23,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from .adapters.base import StageError
 
@@ -36,6 +42,14 @@ ARTIST_SIZE, ARTIST_ALPHA = 32, 179  # 70 % opacity
 LINE_SPACING = 1.15
 JPEG_QUALITY = 92
 ELLIPSIS = "…"
+CREDIT_SIZE = 14          # cover, px at 1x
+FRAME_CREDIT_SIZE = 16    # frame, px
+CREDIT_ALPHA = 179        # 70 % opacity
+CREDIT_RIGHT, CREDIT_BOTTOM = 12, 10  # cover: baseline at (SIZE - 12, SIZE - 10)
+FRAME_MARGIN = 12
+SCRIM_TOP_RIGHT, SCRIM_BOTTOM_LEFT = 0.25, 0.80
+FRAME_BLUR_RADIUS, FRAME_DIM = 24, 0.55
+FRAME_SIZE = (1280, 720)
 _COLOR = re.compile(r"^#[0-9A-Fa-f]{6}$")
 
 
@@ -98,11 +112,11 @@ def _font_path(font_dir: Path, name: str) -> Path:
     return path
 
 
-def _load(path: Path, size: int) -> ImageFont.FreeTypeFont:
+def _load(path: Path, size: int, scale: int = SCALE) -> ImageFont.FreeTypeFont:
     # FreeTypeFont opens exactly this file; ImageFont.truetype would fall back
     # to same-named fonts in system folders, a hidden substitute.
     try:
-        return ImageFont.FreeTypeFont(str(path), size * SCALE)
+        return ImageFont.FreeTypeFont(str(path), size * scale)
     except OSError as exc:
         raise StageError("encode_failed", f"Cover font cannot be loaded: {path} ({exc})", False) from None
 
@@ -188,23 +202,26 @@ def _draw_wave(draw: ImageDraw.ImageDraw, lengths: list[float], color: tuple[int
     draw.ellipse([cx - hub, cy - hub, cx + hub, cy + hub], fill=color)
 
 
-def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: str, artist: str | None,
-                 font_dir: Path) -> Path:
-    """Draws the default cover for a package without an uploaded one."""
-    title = title.strip() if isinstance(title, str) else ""
-    if not title:
-        raise StageError("invalid_input", "Cover title is empty", False)
+def _checked_colours(visualizer: Mapping[str, Any]) -> None:
     for key in ("background", "foreground"):
         value = visualizer.get(key)
         if not (isinstance(value, str) and _COLOR.match(value)):
             raise StageError("invalid_input", f"Cover {key} colour must be #RRGGBB", False)
-    bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
-    lengths = ray_lengths(wav)
-    fg = _rgb(visualizer["foreground"])
-    img = _gradient(_rgb(visualizer["background"]), _rgb(rotate_hue(visualizer["background"])), SIZE * SCALE)
+
+
+def _checked_title(title: Any, visualizer: Mapping[str, Any]) -> str:
+    title = title.strip() if isinstance(title, str) else ""
+    if not title:
+        raise StageError("invalid_input", "Cover title is empty", False)
+    _checked_colours(visualizer)
+    return title
+
+
+def _draw_wave_and_title(img: Image.Image, lengths: list[float], fg: tuple[int, int, int], title: str,
+                         artist: str | None, bold: Path, regular: Path) -> Image.Image:
+    """The ring of rays and the title/artist block, shared by both cover styles (RGBA, drawn at SCALE)."""
     draw = ImageDraw.Draw(img)
     _draw_wave(draw, lengths, fg)
-
     size, lines = title_layout(title, bold)
     font = _load(bold, size)
     line_h = round(size * SCALE * LINE_SPACING)
@@ -221,6 +238,89 @@ def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: 
         ImageDraw.Draw(layer).text((x, y), _ellipsize(artist, artist_font, TEXT_WIDTH * SCALE),
                                    font=artist_font, fill=fg + (ARTIST_ALPHA,), anchor="la")
         img = Image.alpha_composite(img, layer)
+    return img
 
+
+def _draw_credit(img: Image.Image, credit: str, font: ImageFont.FreeTypeFont, fg: tuple[int, int, int],
+                 right: float, baseline: float) -> Image.Image:
+    """The credit right-aligned on the baseline, ellipsized to half the image width, at 70 % opacity."""
+    layer = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(layer).text((right, baseline), _ellipsize(credit, font, img.size[0] / 2),
+                               font=font, fill=fg + (CREDIT_ALPHA,), anchor="rs")
+    return Image.alpha_composite(img, layer)
+
+
+def _open_fitted(image: Path, size: tuple[int, int]) -> Image.Image:
+    """The image upright, in RGB, scaled to cover size and centre-cropped (LANCZOS)."""
+    try:
+        with Image.open(image) as src:
+            upright = ImageOps.exif_transpose(src).convert("RGB")
+        return ImageOps.fit(upright, size, Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise StageError("encode_failed", "Cover image cannot be read", False) from None
+
+
+def _blend(img: Image.Image, color: tuple[int, int, int], alpha: np.ndarray | float) -> Image.Image:
+    """color laid over img with the given alpha (a scalar or an HxW array), as RGBA."""
+    arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+    a = np.asarray(alpha, dtype=np.float32)
+    if a.ndim == 2:
+        a = a[..., None]
+    out = arr * (1 - a) + np.asarray(color, dtype=np.float32) * a
+    return Image.fromarray(np.rint(out).astype(np.uint8), "RGB").convert("RGBA")
+
+
+def _scrim_alpha(size: int) -> np.ndarray:
+    """Linear alpha from SCRIM_TOP_RIGHT at the top-right corner to SCRIM_BOTTOM_LEFT at the bottom-left."""
+    idx = np.arange(size, dtype=np.float32)
+    t = ((size - 1 - idx)[None, :] + idx[:, None]) / (2 * (size - 1))
+    return SCRIM_TOP_RIGHT + (SCRIM_BOTTOM_LEFT - SCRIM_TOP_RIGHT) * t
+
+
+def _save_cover(img: Image.Image, out: Path) -> Path:
     img.resize((SIZE, SIZE), Image.Resampling.LANCZOS).convert("RGB").save(out, "JPEG", quality=JPEG_QUALITY)
+    return out
+
+
+def render_cover(wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: str, artist: str | None,
+                 font_dir: Path) -> Path:
+    """Draws the default cover for a package without an uploaded one."""
+    title = _checked_title(title, visualizer)
+    bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
+    lengths = ray_lengths(wav)
+    fg = _rgb(visualizer["foreground"])
+    img = _gradient(_rgb(visualizer["background"]), _rgb(rotate_hue(visualizer["background"])), SIZE * SCALE)
+    img = _draw_wave_and_title(img, lengths, fg, title, artist, bold, regular)
+    return _save_cover(img, out)
+
+
+def render_overlay_cover(image: Path, wav: Path, out: Path, *, visualizer: Mapping[str, Any], title: str,
+                         artist: str | None, credit: str, font_dir: Path) -> Path:
+    """Draws the cover over a found image: scrim, wave, title block and credit."""
+    title = _checked_title(title, visualizer)
+    bold, regular = _font_path(font_dir, FONT_BOLD), _font_path(font_dir, FONT_REGULAR)
+    fitted = _open_fitted(image, (SIZE * SCALE, SIZE * SCALE))
+    lengths = ray_lengths(wav)
+    fg = _rgb(visualizer["foreground"])
+    img = _blend(fitted, _rgb(visualizer["background"]), _scrim_alpha(SIZE * SCALE))
+    img = _draw_wave_and_title(img, lengths, fg, title, artist, bold, regular)
+    credit = credit.strip() if isinstance(credit, str) else ""
+    if credit:
+        img = _draw_credit(img, credit, _load(regular, CREDIT_SIZE), fg,
+                           (SIZE - CREDIT_RIGHT) * SCALE, (SIZE - CREDIT_BOTTOM) * SCALE)
+    return _save_cover(img, out)
+
+
+def frame_background(image: Path, out: Path, *, visualizer: Mapping[str, Any], credit: str,
+                     font_dir: Path) -> Path:
+    """The 1280x720 video background: the found image blurred, dimmed by the theme background, credited."""
+    _checked_colours(visualizer)
+    credit = credit.strip() if isinstance(credit, str) else ""
+    font = _load(_font_path(font_dir, FONT_REGULAR), FRAME_CREDIT_SIZE, scale=1) if credit else None
+    fitted = _open_fitted(image, FRAME_SIZE).filter(ImageFilter.GaussianBlur(FRAME_BLUR_RADIUS))
+    img = _blend(fitted, _rgb(visualizer["background"]), FRAME_DIM)
+    if font is not None:
+        img = _draw_credit(img, credit, font, _rgb(visualizer["foreground"]),
+                           FRAME_SIZE[0] - FRAME_MARGIN, FRAME_SIZE[1] - FRAME_MARGIN)
+    img.convert("RGB").save(out, "PNG")
     return out
