@@ -555,7 +555,7 @@ func (s *Service) RecognizedLyrics(ctx context.Context, actor auth.User, id stri
 	}
 	lines := make([]string, 0, len(doc.Lines))
 	for _, l := range doc.Lines {
-		lines = append(lines, l.Text)
+		lines = append(lines, strings.ReplaceAll(strings.TrimSpace(l.Text), "\n", " "))
 	}
 	return RecognizedLyrics{Text: strings.Join(lines, "\n")}, nil
 }

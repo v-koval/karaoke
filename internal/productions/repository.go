@@ -616,24 +616,34 @@ RETURNING `+jobCols, productionID, src.SHA256, map[string]string{"source_key": s
 }
 
 // recognizedLyricsAsset returns the lyrics artifact of the newest succeeded
-// transcribe_lyrics job of a keep_lyrics reprocess of the live source. Jobs
-// whose output lacks a usable artifact description are skipped.
+// transcribe_lyrics job of any reprocess of the live source, provided that job
+// kept the edited lyrics. A newer keep_lyrics=false run supersedes older ones
+// (the shared working key may have been rewritten), and a job whose output has
+// no usable artifact description yields errNoRows.
 func (r *Repository) recognizedLyricsAsset(ctx context.Context, productionID string) (key, sha string, size int64, err error) {
+	var k, h, n, keep *string
 	err = r.pool.QueryRow(ctx, `
-SELECT j.output->'lyrics'->>'storage_key', j.output->'lyrics'->>'sha256', (j.output->'lyrics'->>'size_bytes')::bigint
+SELECT j.output->'lyrics'->>'storage_key', j.output->'lyrics'->>'sha256', j.output->'lyrics'->>'size_bytes', j.parameters->>'keep_lyrics'
 FROM jobs j
 JOIN productions p ON p.id = j.production_id
 JOIN sources s ON s.id = p.source_id AND s.deleted_at IS NULL
 WHERE j.production_id = $1::uuid AND j.kind = 'transcribe_lyrics' AND j.status = 'succeeded'
-  AND j.parameters->>'reprocess' = 'true' AND j.parameters->>'keep_lyrics' = 'true'
+  AND j.parameters->>'reprocess' = 'true'
   AND j.input->>'source_key' = s.storage_key
-  AND j.output->'lyrics'->>'storage_key' IS NOT NULL
-  AND j.output->'lyrics'->>'sha256' IS NOT NULL
-  AND j.output->'lyrics'->>'size_bytes' ~ '^[0-9]{1,15}$'
-ORDER BY j.completed_at DESC NULLS LAST, j.created_at DESC
-LIMIT 1`, productionID).Scan(&key, &sha, &size)
+ORDER BY j.completed_at DESC NULLS LAST, j.created_at DESC, j.id DESC
+LIMIT 1`, productionID).Scan(&k, &h, &n, &keep)
 	if errors.Is(err, pgx.ErrNoRows) {
-		err = errNoRows
+		return "", "", 0, errNoRows
 	}
-	return key, sha, size, err
+	if err != nil {
+		return "", "", 0, err
+	}
+	if keep == nil || *keep != "true" || k == nil || h == nil || n == nil || len(*n) == 0 || len(*n) > 15 {
+		return "", "", 0, errNoRows
+	}
+	size, perr := strconv.ParseInt(*n, 10, 64)
+	if perr != nil || size < 0 || (*n)[0] == '-' || (*n)[0] == '+' {
+		return "", "", 0, errNoRows
+	}
+	return *k, *h, size, nil
 }

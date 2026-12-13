@@ -2,6 +2,7 @@ package productions
 
 import (
 	"context"
+	"fmt"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,12 +11,6 @@ import (
 	"testing"
 	"time"
 )
-
-// put writes an object through an internal presigned PUT.
-func (e *env) put(t *testing.T, key, contentType string, body []byte) {
-	t.Helper()
-	e.overwrite(t, key, contentType, body)
-}
 
 func lyricsDoc(t *testing.T, lines ...string) []byte {
 	t.Helper()
@@ -39,6 +34,8 @@ type lyricsJobSpec struct {
 	sourceKey string // input.source_key; default is the live source
 	age       time.Duration
 	absent    bool // do not store the object
+	rawSize   string // JSON text of size_bytes in the output, instead of the real size
+	outJSON   string // whole job output, instead of a lyrics description
 }
 
 func (e *env) lyricsJob(t *testing.T, p Production, spec lyricsJobSpec, lines ...string) {
@@ -54,7 +51,7 @@ func (e *env) lyricsJob(t *testing.T, p Production, spec lyricsJobSpec, lines ..
 		key = "productions/" + p.ID + "/working/transcribe_lyrics/" + real + "/lyrics.json"
 	}
 	if !spec.absent && strings.HasPrefix(key, "productions/"+p.ID+"/working/") && !strings.Contains(key, "..") {
-		e.put(t, key, "application/json", body)
+		e.overwrite(t, key, "application/json", body)
 		e.keys = append(e.keys, key)
 	}
 	sum, size := spec.sum, spec.size
@@ -76,6 +73,12 @@ func (e *env) lyricsJob(t *testing.T, p Production, spec lyricsJobSpec, lines ..
 	}
 	out, _ := json.Marshal(map[string]any{"lyrics": map[string]any{"kind": "lyrics", "storage_key": key, "mime": "application/json",
 		"size_bytes": size, "sha256": sum}})
+	if spec.rawSize != "" {
+		out = []byte(fmt.Sprintf(`{"lyrics":{"storage_key":%q,"sha256":%q,"size_bytes":%s}}`, key, sum, spec.rawSize))
+	}
+	if spec.outJSON != "" {
+		out = []byte(spec.outJSON)
+	}
 	in, _ := json.Marshal(map[string]any{"source_key": srcKey})
 	params, _ := json.Marshal(map[string]string{"reprocess": "true", "keep_lyrics": keep})
 	if _, err := e.pool.Exec(context.Background(), `
@@ -98,8 +101,8 @@ func TestRecognizedLyricsReturnsTheLatestKeptReprocessText(t *testing.T) {
 	if _, err := e.svc.RecognizedLyrics(context.Background(), actor, p.ID); codeOf(err) != "recognized_lyrics_not_found" {
 		t.Fatalf("before any reprocess: %v", err)
 	}
-	e.lyricsJob(t, p, lyricsJobSpec{keep: "true", age: time.Hour}, "Старая строка")
-	e.lyricsJob(t, p, lyricsJobSpec{keep: "false"}, "Не тот")
+	e.lyricsJob(t, p, lyricsJobSpec{keep: "false", age: time.Hour}, "Не тот")
+	e.lyricsJob(t, p, lyricsJobSpec{keep: "true", age: 2 * time.Hour}, "Совсем старая")
 	e.lyricsJob(t, p, lyricsJobSpec{keep: "true", age: time.Minute}, "Первая строка", "Вторая строка")
 	got, err := e.svc.RecognizedLyrics(context.Background(), actor, p.ID)
 	if err != nil {
@@ -107,6 +110,44 @@ func TestRecognizedLyricsReturnsTheLatestKeptReprocessText(t *testing.T) {
 	}
 	if got.Text != "Первая строка\nВторая строка" {
 		t.Fatalf("text %q", got.Text)
+	}
+}
+
+func TestRecognizedLyricsNewerDiscardRunSupersedesOlderKeepRun(t *testing.T) {
+	e := reprocessEnv(t)
+	p, uid := e.attached(t)
+	actor := e.userByID(t, uid)
+	e.lyricsJob(t, p, lyricsJobSpec{keep: "true", age: time.Hour}, "Старая строка")
+	e.lyricsJob(t, p, lyricsJobSpec{keep: "false", age: time.Minute}, "Новая, но не сохранена")
+	if _, err := e.svc.RecognizedLyrics(context.Background(), actor, p.ID); codeOf(err) != "recognized_lyrics_not_found" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestRecognizedLyricsKeepRunAfterDiscardRun(t *testing.T) {
+	e := reprocessEnv(t)
+	p, uid := e.attached(t)
+	e.lyricsJob(t, p, lyricsJobSpec{keep: "false", age: time.Hour}, "Не тот")
+	e.lyricsJob(t, p, lyricsJobSpec{keep: "true", age: time.Minute}, "Нужный")
+	got, err := e.svc.RecognizedLyrics(context.Background(), e.userByID(t, uid), p.ID)
+	if err != nil || got.Text != "Нужный" {
+		t.Fatalf("%q %v", got.Text, err)
+	}
+}
+
+func TestRecognizedLyricsEmptyAndNormalizedLines(t *testing.T) {
+	e := reprocessEnv(t)
+	p, uid := e.attached(t)
+	actor := e.userByID(t, uid)
+	e.lyricsJob(t, p, lyricsJobSpec{age: time.Hour})
+	got, err := e.svc.RecognizedLyrics(context.Background(), actor, p.ID)
+	if err != nil || got.Text != "" {
+		t.Fatalf("empty doc: %q %v", got.Text, err)
+	}
+	e.lyricsJob(t, p, lyricsJobSpec{age: time.Minute}, "  первая  ", "вто"+"\n"+"рая")
+	got, err = e.svc.RecognizedLyrics(context.Background(), actor, p.ID)
+	if err != nil || got.Text != "первая\nвто рая" {
+		t.Fatalf("normalized: %q %v", got.Text, err)
 	}
 }
 
@@ -125,6 +166,17 @@ func TestRecognizedLyricsRejectsUntrustworthyAssets(t *testing.T) {
 			return lyricsJobSpec{key: "productions/" + p.ID + "/working/transcribe_lyrics/../separate/" + long + "/lyrics.json"}
 		}},
 		{"previous source", func(Production) lyricsJobSpec { return lyricsJobSpec{sourceKey: "sources/old/" + long} }},
+		{"size abc", func(Production) lyricsJobSpec { return lyricsJobSpec{rawSize: `"abc"`} }},
+		{"size negative", func(Production) lyricsJobSpec { return lyricsJobSpec{rawSize: `-5`} }},
+		{"size float", func(Production) lyricsJobSpec { return lyricsJobSpec{rawSize: `12.0`} }},
+		{"size 16 digits", func(Production) lyricsJobSpec { return lyricsJobSpec{rawSize: `1234567890123456`} }},
+		{"size null", func(Production) lyricsJobSpec { return lyricsJobSpec{rawSize: `null`} }},
+		{"size over limit", func(Production) lyricsJobSpec { return lyricsJobSpec{rawSize: `16777217`} }},
+		{"output without lyrics", func(Production) lyricsJobSpec { return lyricsJobSpec{outJSON: `{}`} }},
+		{"output lyrics scalar", func(Production) lyricsJobSpec { return lyricsJobSpec{outJSON: `{"lyrics":"x"}`} }},
+		{"output scalar", func(Production) lyricsJobSpec { return lyricsJobSpec{outJSON: `"x"`} }},
+		{"output null", func(Production) lyricsJobSpec { return lyricsJobSpec{outJSON: `null`} }},
+		{"not json", func(Production) lyricsJobSpec { return lyricsJobSpec{body: []byte("not json")} }},
 		{"missing object", func(p Production) lyricsJobSpec {
 			return lyricsJobSpec{key: "productions/" + p.ID + "/working/transcribe_lyrics/" + long + "/lyrics.json", body: []byte("{}"), size: 2, sum: hexSum([]byte("{}")), absent: true}
 		}},
@@ -159,6 +211,9 @@ func TestHandlerRecognizedLyrics(t *testing.T) {
 	rec := hs.do("editor", "GET", "/v1/productions/"+pid+"/recognized-lyrics", "")
 	if rec.Code != http.StatusOK || rec.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("%d %q", rec.Code, rec.Header().Get("Cache-Control"))
+	}
+	if hs.api.lastID != pid || hs.api.lastUser.Role != "editor" {
+		t.Fatalf("api saw %q %+v", hs.api.lastID, hs.api.lastUser)
 	}
 	var body map[string]string
 	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil || body["text"] != "a\nb" {
