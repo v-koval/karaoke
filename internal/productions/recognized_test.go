@@ -2,10 +2,10 @@ package productions
 
 import (
 	"context"
-	"fmt"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -33,7 +33,7 @@ type lyricsJobSpec struct {
 	size      int64  // size recorded in the output; default is len(body)
 	sourceKey string // input.source_key; default is the live source
 	age       time.Duration
-	absent    bool // do not store the object
+	absent    bool   // do not store the object
 	rawSize   string // JSON text of size_bytes in the output, instead of the real size
 	outJSON   string // whole job output, instead of a lyrics description
 }
