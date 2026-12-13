@@ -134,6 +134,7 @@ type API interface {
 	RequestCoverUpload(ctx context.Context, actor auth.User, id string, in CoverUploadRequest) (UploadTicket, error)
 	CompleteCoverUpload(ctx context.Context, actor auth.User, id, key string) (CoverResult, error)
 	ListCovers(ctx context.Context, actor auth.User, id string) ([]ListedCover, error)
+	AttachFoundCover(ctx context.Context, actor auth.User, id string, in FoundCover) (CoverResult, error)
 }
 
 // Kind classifies service errors for HTTP mapping.

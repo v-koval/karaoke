@@ -103,6 +103,9 @@ func (f *fakeAPI) CompleteCoverUpload(_ context.Context, u auth.User, id, key st
 func (f *fakeAPI) ListCovers(_ context.Context, u auth.User, id string) ([]ListedCover, error) {
 	return nil, f.err
 }
+func (f *fakeAPI) AttachFoundCover(_ context.Context, u auth.User, id string, in FoundCover) (CoverResult, error) {
+	return CoverResult{Cover: Cover{ID: "c1", ProductionID: id, MIME: "image/png", Width: 2, Height: 3}, Created: f.created}, f.err
+}
 func (f *fakeAPI) SourceURL(_ context.Context, u auth.User, id string) (SignedURL, error) {
 	return SignedURL{URL: "http://s3/get"}, f.err
 }

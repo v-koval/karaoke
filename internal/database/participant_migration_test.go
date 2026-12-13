@@ -63,7 +63,7 @@ func migrationDB(t *testing.T, version int64) (*sql.DB, string) {
 func TestCatalogTraversalMigration(t *testing.T) {
 	db, _ := migrationDB(t, 9)
 	ctx := context.Background()
-	if err := goose.UpContext(ctx, db, "."); err != nil {
+	if err := goose.UpToContext(ctx, db, ".", 10); err != nil {
 		t.Fatal(err)
 	}
 	var exists bool
@@ -108,7 +108,7 @@ func TestParticipantMigrationPreservesStaffAndGuardsLibraryData(t *testing.T) {
         VALUES($1::uuid,decode(repeat('01',32),'hex'),decode(repeat('02',32),'hex'),now()+interval '1 hour')`, staffID); err != nil {
 		t.Fatal(err)
 	}
-	if err := goose.UpContext(ctx, db, "."); err != nil {
+	if err := goose.UpToContext(ctx, db, ".", 10); err != nil {
 		t.Fatal(err)
 	}
 	if err := goose.DownContext(ctx, db, "."); err != nil {

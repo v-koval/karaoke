@@ -609,7 +609,7 @@ VALUES ($1::uuid, $2::uuid, 1, $3, $4::uuid, $5::uuid, $6::uuid, 2000, '{"format
 		t.Fatal(err)
 	}
 
-	if err := goose.UpContext(ctx, db, "."); err != nil {
+	if err := goose.UpToContext(ctx, db, ".", 10); err != nil {
 		t.Fatal(err)
 	}
 	var mode string

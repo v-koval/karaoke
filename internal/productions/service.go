@@ -38,6 +38,8 @@ type ObjectStore interface {
 	Head(ctx context.Context, key string) (storage.ObjectInfo, error)
 	StreamSHA256(ctx context.Context, key, ifMatch string) (storage.Digest, error)
 	Copy(ctx context.Context, src, dst, ifMatch string) error
+	// Put writes a small object the API itself verified (found covers).
+	Put(ctx context.Context, key, contentType string, body []byte) error
 	// Open streams a whole object, conditional on ifMatch when non-empty.
 	Open(ctx context.Context, key, ifMatch string) (io.ReadCloser, error)
 	Delete(ctx context.Context, key string) error

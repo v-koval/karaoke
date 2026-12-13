@@ -11,6 +11,7 @@ import (
 	_ "image/png"  // registers the PNG decoder
 	"io"
 	"log"
+	"net/http"
 	"strings"
 	"time"
 
@@ -69,12 +70,32 @@ type Cover struct {
 	CreatedAt    time.Time `json:"created_at"`
 }
 
-// ListedCover adds a short-lived signed GET for previews in the editor.
+// ListedCover adds a short-lived signed GET for previews in the editor and,
+// for covers found by background search, where they came from.
 type ListedCover struct {
 	Cover
-	URL       string    `json:"url"`
-	ExpiresAt time.Time `json:"expires_at"`
+	URL       string       `json:"url"`
+	ExpiresAt time.Time    `json:"expires_at"`
+	Source    *CoverSource `json:"source,omitempty"`
 }
+
+// FoundCover is a picture downloaded by background search (imagesearch).
+type FoundCover struct {
+	Bytes                                   []byte
+	Source, Title, Credit, License, Landing string
+}
+
+// CoverSource describes where a found cover came from.
+type CoverSource struct {
+	Source     string `json:"source"`
+	Title      string `json:"title"`
+	Credit     string `json:"credit"`
+	License    string `json:"license"`
+	LandingURL string `json:"landing_url"`
+}
+
+// coverSourceNames are the background search sources (cover_sources.source).
+var coverSourceNames = map[string]bool{"coverartarchive": true, "deezer": true, "openverse": true}
 
 type CoverResult struct {
 	Cover   Cover `json:"cover"`
@@ -223,6 +244,42 @@ func (s *Service) CompleteCoverUpload(ctx context.Context, actor auth.User, id, 
 	return res, nil
 }
 
+// AttachFoundCover verifies a downloaded picture and attaches it like an
+// uploaded cover: an assets row of kind 'cover' at the content-addressed key
+// (written with Put only when no asset holds it yet), a consumed cover_uploads
+// row so the cover list keeps working, and its cover_sources row (upserted, so
+// picking the same picture again refreshes where it came from). Authorization
+// is that of CompleteCoverUpload. The MIME type is sniffed from the bytes.
+func (s *Service) AttachFoundCover(ctx context.Context, actor auth.User, id string, in FoundCover) (CoverResult, error) {
+	p, err := s.load(ctx, actor, id)
+	if err != nil {
+		return CoverResult{}, err
+	}
+	if !coverSourceNames[in.Source] {
+		return CoverResult{}, invalid("invalid_source", "Unknown cover source")
+	}
+	if len(in.Bytes) > MaxCoverBytes {
+		return CoverResult{}, errCoverTooLarge
+	}
+	mime := http.DetectContentType(in.Bytes)
+	if _, ok := coverExts[mime]; !ok {
+		return CoverResult{}, errInvalidImage
+	}
+	width, height, err := checkImage(in.Bytes, mime)
+	if err != nil {
+		return CoverResult{}, err
+	}
+	sum := sha256.Sum256(in.Bytes)
+	sha := hex.EncodeToString(sum[:])
+	finalKey := CoverFinalKey(p.ID, sha, mime)
+	return s.repo.attachFoundCover(ctx, foundAttachment{
+		ProductionID: p.ID, FinalKey: finalKey, MIME: mime, SHA256: sha, Size: int64(len(in.Bytes)),
+		Width: width, Height: height, RequestedBy: actor.ID,
+		Source: CoverSource{Source: in.Source, Title: in.Title, Credit: in.Credit, License: in.License, LandingURL: in.Landing},
+		Put:    func(ctx context.Context) error { return s.store.Put(ctx, finalKey, mime, in.Bytes) },
+	})
+}
+
 // ListCovers returns the production's cover assets, oldest first, each with a
 // ten-minute public GET URL for editor previews.
 func (s *Service) ListCovers(ctx context.Context, actor auth.User, id string) ([]ListedCover, error) {
@@ -240,7 +297,7 @@ func (s *Service) ListCovers(ctx context.Context, actor auth.User, id string) ([
 		if err != nil {
 			return nil, err
 		}
-		out = append(out, ListedCover{Cover: c, URL: req.URL, ExpiresAt: req.ExpiresAt})
+		out = append(out, ListedCover{Cover: c.Cover, URL: req.URL, ExpiresAt: req.ExpiresAt, Source: c.Source})
 	}
 	return out, nil
 }
@@ -393,23 +450,108 @@ RETURNING id::text, storage_key`, u.Key, a.RequestedBy).Scan(&task.ID, &task.Key
 	return CoverResult{Cover: c, Created: created}, &task, nil
 }
 
-func (r *Repository) listCovers(ctx context.Context, productionID string) ([]Cover, error) {
+type foundAttachment struct {
+	ProductionID   string
+	FinalKey, MIME string
+	SHA256         string
+	Size           int64
+	Width, Height  int
+	RequestedBy    string
+	Source         CoverSource
+	// Put writes the verified bytes to FinalKey. It runs inside the
+	// transaction, only when no asset holds FinalKey.
+	Put func(context.Context) error
+}
+
+// attachFoundCover records a verified found cover in one transaction: per-key
+// lock (shared with completeCover, so identical uploaded bytes serialize with
+// it), reuse the asset stored under FinalKey or Put the bytes and insert a new
+// 'cover' asset, record a consumed cover_uploads row for it unless one with
+// bounds exists (listCovers takes width/height from there), and upsert its
+// cover_sources row.
+func (r *Repository) attachFoundCover(ctx context.Context, a foundAttachment) (CoverResult, error) {
+	tx, err := r.pool.Begin(ctx)
+	if err != nil {
+		return CoverResult{}, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, a.FinalKey); err != nil {
+		return CoverResult{}, err
+	}
+	var c Cover
+	created := false
+	err = scanCover(tx.QueryRow(ctx, `SELECT `+coverCols+` FROM assets a
+WHERE a.storage_key = $1 AND a.production_id = $2::uuid AND a.kind = 'cover' FOR UPDATE`, a.FinalKey, a.ProductionID), &c)
+	if errors.Is(err, errNoRows) {
+		if err := a.Put(ctx); err != nil {
+			return CoverResult{}, err
+		}
+		err = scanCover(tx.QueryRow(ctx, `
+INSERT INTO assets AS a (production_id, kind, storage_key, mime, size_bytes, sha256)
+VALUES ($1::uuid, 'cover', $2, $3, $4, $5)
+RETURNING `+coverCols, a.ProductionID, a.FinalKey, a.MIME, a.Size, a.SHA256), &c)
+		created = true
+	}
+	if err != nil {
+		return CoverResult{}, err
+	}
+	// The row's key is the final key itself (never a browser upload target);
+	// a leftover row of a deleted asset under that key is re-pointed.
+	if _, err := tx.Exec(ctx, `
+INSERT INTO cover_uploads (id, production_id, storage_key, mime, declared_size, requested_by, expires_at,
+                           consumed_at, sha256, asset_id, width, height)
+SELECT gen_random_uuid(), $1::uuid, $2, $3, $4, $5::uuid, now(), now(), $6, $7::uuid, $8, $9
+WHERE NOT EXISTS (SELECT 1 FROM cover_uploads WHERE asset_id = $7::uuid AND width IS NOT NULL)
+ON CONFLICT (storage_key) DO UPDATE SET consumed_at = now(), sha256 = EXCLUDED.sha256, asset_id = EXCLUDED.asset_id,
+  width = EXCLUDED.width, height = EXCLUDED.height`,
+		a.ProductionID, a.FinalKey, a.MIME, a.Size, a.RequestedBy, a.SHA256, c.ID, a.Width, a.Height); err != nil {
+		return CoverResult{}, err
+	}
+	s := a.Source
+	if _, err := tx.Exec(ctx, `
+INSERT INTO cover_sources (asset_id, source, title, credit, license, landing_url)
+VALUES ($1::uuid, $2, $3, $4, $5, $6)
+ON CONFLICT (asset_id) DO UPDATE SET source = EXCLUDED.source, title = EXCLUDED.title, credit = EXCLUDED.credit,
+  license = EXCLUDED.license, landing_url = EXCLUDED.landing_url`,
+		c.ID, s.Source, s.Title, s.Credit, s.License, s.LandingURL); err != nil {
+		return CoverResult{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return CoverResult{}, err
+	}
+	c.Width, c.Height = a.Width, a.Height
+	return CoverResult{Cover: c, Created: created}, nil
+}
+
+// listedCover is a cover row with its background search origin, if any.
+type listedCover struct {
+	Cover
+	Source *CoverSource
+}
+
+func (r *Repository) listCovers(ctx context.Context, productionID string) ([]listedCover, error) {
 	rows, err := r.pool.Query(ctx, `
-SELECT `+coverCols+`, d.width, d.height
+SELECT `+coverCols+`, d.width, d.height, cs.source, cs.title, cs.credit, cs.license, cs.landing_url
 FROM assets a
 JOIN LATERAL (SELECT width, height FROM cover_uploads u WHERE u.asset_id = a.id AND u.width IS NOT NULL
               ORDER BY u.consumed_at LIMIT 1) d ON true
+LEFT JOIN cover_sources cs ON cs.asset_id = a.id
 WHERE a.production_id = $1::uuid AND a.kind = 'cover'
 ORDER BY a.created_at, a.id`, productionID)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Cover{}
+	out := []listedCover{}
 	for rows.Next() {
-		var c Cover
-		if err := rows.Scan(&c.ID, &c.ProductionID, &c.MIME, &c.SizeBytes, &c.SHA256, &c.CreatedAt, &c.Width, &c.Height); err != nil {
+		var c listedCover
+		var source, title, credit, license, landing *string
+		if err := rows.Scan(&c.ID, &c.ProductionID, &c.MIME, &c.SizeBytes, &c.SHA256, &c.CreatedAt, &c.Width, &c.Height,
+			&source, &title, &credit, &license, &landing); err != nil {
 			return nil, err
+		}
+		if source != nil {
+			c.Source = &CoverSource{Source: *source, Title: *title, Credit: *credit, License: *license, LandingURL: *landing}
 		}
 		out = append(out, c)
 	}

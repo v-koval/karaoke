@@ -392,3 +392,32 @@ func TestReadSmallUnavailableIsTransient(t *testing.T) {
 		t.Fatalf("unreachable storage: %v", err)
 	}
 }
+
+func TestS3Put(t *testing.T) {
+	cfg := testConfig(t)
+	ctx := context.Background()
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnsureBucket(ctx); err != nil {
+		t.Fatal(err)
+	}
+	key := "test/storage/" + randHex(6) + "/cover.png"
+	t.Cleanup(func() { _ = s.Delete(context.Background(), key) })
+	body := []byte("\x89PNG\r\n\x1a\nnot really a picture")
+	if err := s.Put(ctx, key, "image/png", body); err != nil {
+		t.Fatal(err)
+	}
+	info, err := s.Head(ctx, key)
+	if err != nil || info.Size != int64(len(body)) || info.ContentType != "image/png" {
+		t.Fatalf("head %+v %v", info, err)
+	}
+	got, err := s.ReadSmall(ctx, key, 1024)
+	if err != nil || !bytes.Equal(got, body) {
+		t.Fatalf("read %q %v", got, err)
+	}
+	if err := s.Put(ctx, "../x", "image/png", body); !errors.Is(err, ErrInvalidKey) {
+		t.Fatalf("invalid key: %v", err)
+	}
+}

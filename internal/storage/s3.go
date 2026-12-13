@@ -8,6 +8,7 @@
 package storage
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -373,6 +374,29 @@ func (s *S3) Copy(ctx context.Context, src, dst, ifMatch string) error {
 			return ErrNotFound
 		}
 		return fmt.Errorf("storage: copy: %w", err)
+	}
+	return nil
+}
+
+// Put writes a small object through the internal client. It is only for the
+// API's own server-side downloads (background search covers), which are
+// verified and bounded before they reach it.
+func (s *S3) Put(ctx context.Context, key, contentType string, body []byte) error {
+	if err := ValidateKey(key); err != nil {
+		return err
+	}
+	if contentType == "" {
+		return errors.New("storage: put needs a content type")
+	}
+	_, err := s.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(key),
+		ContentType:   aws.String(contentType),
+		ContentLength: aws.Int64(int64(len(body))),
+		Body:          bytes.NewReader(body),
+	})
+	if err != nil {
+		return fmt.Errorf("storage: put: %w", err)
 	}
 	return nil
 }

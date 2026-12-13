@@ -45,6 +45,11 @@ func (m *memStore) put(key, ct string, b []byte) {
 	m.objects[key], m.types[key] = b, ct
 }
 
+func (m *memStore) Put(_ context.Context, key, ct string, b []byte) error {
+	m.put(key, ct, append([]byte(nil), b...))
+	return nil
+}
+
 func (m *memStore) PresignPut(_ context.Context, _ storage.Audience, key, ct string, size int64, ttl time.Duration) (storage.PresignedRequest, error) {
 	return storage.PresignedRequest{Method: "PUT", URL: "mem://" + key, Headers: map[string]string{"Content-Type": ct}, ExpiresAt: time.Now().Add(ttl)}, nil
 }
