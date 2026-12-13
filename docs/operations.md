@@ -200,7 +200,7 @@ otherwise):
   when the same bytes are picked again from another source.
 
 Error codes: `image_search_disabled` 404, `not_found` 404, `rate_limited` 429
-(with `Retry-After`), `image_search_unavailable` 502, `invalid_token` 400,
+(with `Retry-After`), `image_search_unavailable` 502, `invalid_token` 400, `invalid_request` 400 (malformed pick body),
 `invalid_image` 422, `image_too_large` 422, `image_download_failed` 502.
 Tokens last 30 minutes and are signed with a key generated at API start, so a
 token is lost when the API restarts; the editor then searches again.
