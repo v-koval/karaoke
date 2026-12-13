@@ -314,11 +314,19 @@ func canonical(raw json.RawMessage) (any, error) {
 var pipelineParamKeys = []string{"demucs_model", "language", "score_transcriber", "whisper_model"}
 
 // paramFingerprint returns the pipelineParamKeys present (non-empty) in raw.
+// It decodes like canonical, so numbers keep their exact value.
 func paramFingerprint(raw json.RawMessage) (map[string]any, error) {
-	params := map[string]any{}
+	var params map[string]any
 	if len(bytes.TrimSpace(raw)) > 0 {
-		if err := json.Unmarshal(raw, &params); err != nil {
-			return nil, err
+		v, err := canonical(raw)
+		if err != nil {
+			return nil, fmt.Errorf("job parameters: %w", err)
+		}
+		if v != nil {
+			var ok bool
+			if params, ok = v.(map[string]any); !ok {
+				return nil, fmt.Errorf("job parameters must be a JSON object")
+			}
 		}
 	}
 	out := map[string]any{}
