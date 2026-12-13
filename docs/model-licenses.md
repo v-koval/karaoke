@@ -14,9 +14,13 @@ redistributing anything.
 | Model | Used by | Where the weights come from | Weights license |
 |---|---|---|---|
 | Demucs `htdemucs` (default `DEMUCS_MODEL`) | `separate` | Downloaded on first use by `demucs` 4.1.0 (`demucs/hf.py`) from the Hugging Face Hub repository `adefossez/HTDemucs` (`htdemucs.yaml` + `955717e8.safetensors`, revision `cbc8a9b1a87023b7fd74e7b3412e6321c0eab003`) into `HF_HOME` (`/models/hf`, the `model-cache` volume). | **Not stated.** The model repository's card metadata declares no license, and the installed `demucs` package (MIT for the code, per its metadata; source headers say "licensed under the license found in the LICENSE file") ships no separate license for the checkpoints. Confirm with Meta's upstream notices before redistributing the weights. The weights are never part of a karaoke package. |
+| Demucs `htdemucs_6s` (`DEMUCS_MODEL=htdemucs_6s`, required by `stem_ensemble`) | `separate` (six stems: vocals, drums, bass, other, piano, guitar) | Downloaded on first use by `demucs` 4.1.0 from its official source, the Hugging Face Hub repository `adefossez/HTDemucs-6s` (revision `3c5ee475be622df764938de97e4281a7b07ffa58`), into `HF_HOME` (`/models/hf`): `htdemucs_6s.yaml` (21 bytes, SHA-256 `207405151270af8fd81c2373c25d27950916682ac91dca7884a11ce13dad6f58`) and `5c90dfd2.safetensors` (54,885,744 bytes, SHA-256 `d2a1745f0744721f6b8ca5bf469b67c651ea5ed1b52998cab033b2158609d411`), recorded 2026-12-13. | **Not stated**, as for `htdemucs`: the model card metadata at that revision declares no license; the `demucs` code is MIT. The upstream Demucs repository is archived, and its documentation describes the piano stem as weak and the guitar stem as of limited quality. The weights are never part of a karaoke package. |
 | Whisper `small` (production default `ASR_WHISPER_MODEL`) | `transcribe_lyrics` | CTranslate2 conversion `Systran/faster-whisper-small` from the Hugging Face Hub into `HF_HOME` (`/models/hf`). | MIT according to the model card metadata (`cardData.license: mit`, revision `536b0662742c02347bc0e980a01041f333bce120`), converted from OpenAI Whisper. |
 | Whisper `tiny` (acceptance, `ASR_WHISPER_MODEL=tiny`) | `transcribe_lyrics` | `Systran/faster-whisper-tiny` from the Hugging Face Hub. | MIT according to the model card metadata (revision `d90ca5fe260221311c53c58e660288d3deb8d356`). |
 | Basic Pitch ICASSP 2022 model | `transcribe_score` | Bundled inside the `basic-pitch` 0.4.0 wheel (`basic_pitch/saved_models/icassp_2022`); nothing is downloaded. | Covered by the wheel's own `LICENSE` (Apache License 2.0, Copyright 2022 Spotify AB) and `NOTICE` (Spotify AB; includes software from librosa, ISC). |
+| Beat This! `final0.ckpt` | `transcribe_score` with `stem_ensemble` (beat and downbeat grid) | Official CPJKU URL `https://cloud.cp.jku.at/public.php/dav/files/7ik4RrBKTS273gp/final0.ckpt`, SHA-256 `8c328b45f59d8dd3dff219253ff6a8d6482be57d0133a29140e2febbf8eb8331`, 81,058,141 bytes (~77 MiB); downloaded once and verified into `/models/beat-this/<sha256>/final0.ckpt` (`KARAOKE_BEAT_THIS_CACHE_DIR`, the `model-cache` volume). Run by the `beat-this` 1.1.0 package on CPU without the DBN post-processor. | MIT: the upstream repository (CPJKU/beat_this) releases code and checkpoints under the MIT license; the package metadata declares `License-Expression: MIT`. |
+| Drum classifier (`karaoke_worker/adapters/drum_bands.py`) | `transcribe_score` with `stem_ensemble` (drum stem) | Project code (numpy + librosa band onsets); no third-party weights, nothing is downloaded. | Project code. |
+| ADTOF drum transcription | — | **Not used**: the PyTorch port has no license (checked 2026-12-12). | — |
 | MR-MT3 `mt3.pth` | `transcribe_score` candidate (`mr_mt3`) | Hugging Face repository `gudgud1014/MR-MT3`, file `mt3.pth`, revision `7bd24c3e1dc26468a6a9354c0a4f174405c9bad8`, SHA-256 `b8a3807ed265059abd25ad7f68142c06c35e8f6144dcaa45bd55946a3745398f`. This is the base checkpoint that the `mt3-infer` registry names `mr_mt3`; no memory-retaining `exp_segmem` checkpoint is used. | The model card declares `license: mit` at the pinned revision. That model-card label is the only located grant for the weights; no separate weights license or additional grant was found. |
 
 Model outputs (stems, lyrics drafts, score drafts) stay in the private bucket
@@ -69,6 +73,10 @@ it synthesizes is output, not a copy of the program.
 | safetensors | 0.8.0 | Apache (classifier) |
 | julius | 0.2.8 | MIT |
 | einops | 0.8.2 | MIT |
+| beat-this | 1.1.0 | MIT (`License-Expression: MIT`; declared dependencies numpy, torch, torchaudio, einops, rotary-embedding-torch, soxr) |
+| rotary-embedding-torch | 0.9.2 | MIT |
+| soxr | 1.1.0 | LGPL-2.1-or-later (python-soxr; already a dependency of mt3-infer) |
+| tqdm | 4.70.1 | MPL-2.0 AND MIT |
 | lameenc | 1.9.0 | LGPL-3.0-or-later |
 | sphn | 0.2.1 | Apache License 2.0 (license file in `licenses/`; no license field in METADATA) |
 | jsonschema | 4.26.0 | MIT |

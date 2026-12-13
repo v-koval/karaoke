@@ -100,6 +100,11 @@ services:
       ASR_WHISPER_MODEL: ${KARAOKE_ASR_WHISPER_MODEL:-small}
       DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
       SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
+      # Comma-separated models offered when reprocessing a song (blank: just
+      # the default above). stem_ensemble needs DEMUCS_MODEL=htdemucs_6s.
+      PIPELINE_WHISPER_MODELS: ${KARAOKE_PIPELINE_WHISPER_MODELS:-}
+      PIPELINE_DEMUCS_MODELS: ${KARAOKE_PIPELINE_DEMUCS_MODELS:-}
+      PIPELINE_SCORE_TRANSCRIBERS: ${KARAOKE_PIPELINE_SCORE_TRANSCRIBERS:-}
       # Reference lyrics search in the editor. Off by default: when true, the
       # editor's LRCLIB button makes the API send the production title and
       # artist (nothing else) to LYRICS_SEARCH_URL.
@@ -162,6 +167,9 @@ services:
       KARAOKE_MR_MT3_TIMEOUT_S: ${KARAOKE_MR_MT3_TIMEOUT_S:-7200}
       KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S: ${KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S:-300}
       KARAOKE_MR_MT3_CACHE_DIR: /models/mr-mt3
+      KARAOKE_BEAT_THIS_TIMEOUT_S: ${KARAOKE_BEAT_THIS_TIMEOUT_S:-1800}
+      KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S: ${KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S:-300}
+      KARAOKE_BEAT_THIS_CACHE_DIR: /models/beat-this
     healthcheck:
       # The worker has no listener: healthy means it can reach the API.
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://api:8080/healthz', timeout=5)"]

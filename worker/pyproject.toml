@@ -38,6 +38,13 @@ media = [
   # mt3-infer brings these transitively; direct pins make the CPU sources apply.
   "torchaudio==2.11.1+cpu; sys_platform == 'linux'",
   "torchvision==0.29.2+cpu; sys_platform == 'linux'",
+  # Beat This! (CPJKU; MIT code and weights). Its README asks for these
+  # runtime packages to be installed explicitly.
+  "beat-this==1.1.0; sys_platform == 'linux'",
+  "einops>=0.8,<1; sys_platform == 'linux'",
+  "rotary-embedding-torch>=0.8,<1; sys_platform == 'linux'",
+  "soxr>=1,<2; sys_platform == 'linux'",  # mt3-infer already requires soxr>=1
+  "tqdm>=4.66,<5; sys_platform == 'linux'",
   # Demucs needs PyTorch. On Linux (the worker image) it comes from the
   # official CPU-only index, so no CUDA libraries are installed; other
   # platforms keep the PyPI wheel (CPU-only on Windows).

@@ -33,25 +33,32 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY contracts/ /app/contracts/
 
 # Model weights (Demucs 4.1 and faster-whisper both download from the Hugging
-# Face hub into HF_HOME; TORCH_HOME covers torch.hub fallbacks) and
-# numba's compiled-function cache (librosa) live in the /models volume;
-# Basic Pitch ships its model in the wheel. Site-packages stay read-only.
+# Face hub into HF_HOME; TORCH_HOME covers torch.hub fallbacks; the pinned
+# MR-MT3 and Beat This! checkpoints are SHA-256-verified into their own
+# directories) and numba's compiled-function cache (librosa) live in the
+# /models volume; Basic Pitch ships its model in the wheel. Site-packages
+# stay read-only.
 RUN useradd --system --uid 10001 --create-home --home-dir /home/worker --shell /usr/sbin/nologin worker \
-    && mkdir -p /models/hf /models/torch /models/numba /models/mr-mt3 /work \
+    && mkdir -p /models/hf /models/torch /models/numba /models/mr-mt3 /models/beat-this /work \
     && chown -R worker /models /work
 ENV PATH=/app/.venv/bin:$PATH \
     KARAOKE_CONTRACTS_DIR=/app/contracts \
     HF_HOME=/models/hf \
     TORCH_HOME=/models/torch \
     NUMBA_CACHE_DIR=/models/numba \
+    KARAOKE_BEAT_THIS_CACHE_DIR=/models/beat-this \
     KARAOKE_WORKSPACE_DIR=/work
 USER worker
 WORKDIR /app
 # Every adapter must import in the image, and librosa must really decode audio
 # and estimate a tempo as this user (numba caching included); the build fails
 # otherwise.
-RUN python -c "import karaoke_worker.main, karaoke_worker.pipeline, karaoke_worker.contracts as c, demucs.separate, faster_whisper, basic_pitch.inference, librosa, pretty_midi, torch; import karaoke_worker.adapters.mr_mt3_inference; from mt3_infer.adapters.mr_mt3 import MRMT3Adapter; c.validator('manifest'); c.validator('manifest_v2'); assert torch.__version__.endswith('+cpu'), torch.__version__; print('torch', torch.__version__)" \
+RUN python -c "import karaoke_worker.main, karaoke_worker.pipeline, karaoke_worker.contracts as c, demucs.separate, faster_whisper, basic_pitch.inference, librosa, pretty_midi, torch; import karaoke_worker.adapters.mr_mt3_inference, beat_this.inference, karaoke_worker.adapters.beat_this_inference, karaoke_worker.adapters.drum_bands; from mt3_infer.adapters.mr_mt3 import MRMT3Adapter; c.validator('manifest'); c.validator('manifest_v2'); assert torch.__version__.endswith('+cpu'), torch.__version__; print('torch', torch.__version__)" \
     && python -c "import pathlib, numpy as np, soundfile as sf; from karaoke_worker.adapters import rhythm; p = pathlib.Path('/work/check.wav'); sf.write(p, 0.3 * np.sin(2 * np.pi * 440 * np.arange(88200) / 44100), 44100); print('tempo', rhythm.estimate_tempo(p)); p.unlink()" \
-    && basic-pitch --help > /dev/null && python -m demucs --help > /dev/null \
+    && basic-pitch --help > /dev/null \
+    && basic-pitch --help | grep -q -- "--onset-threshold" && basic-pitch --help | grep -q -- "--minimum-frequency" \
+    && basic-pitch --help | grep -q -- "--frame-threshold" && basic-pitch --help | grep -q -- "--minimum-note-length" \
+    && basic-pitch --help | grep -q -- "--maximum-frequency" \
+    && python -m demucs --help > /dev/null \
     && fluidsynth --version && ffmpeg -hide_banner -version | head -1 && espeak-ng --version
 CMD ["python", "-m", "karaoke_worker.main"]
