@@ -183,18 +183,28 @@ visualizer, title, artist, credit, font_dir)`), 720×720 drawn at 2×:
 - the image scaled to cover the square (centre crop, LANCZOS);
 - a scrim: the theme `background` colour as a linear alpha gradient from 25 %
   at the top-right corner to 80 % at the bottom-left corner;
+- a soft shadow under the wave and the text: the same shapes drawn in the
+  theme `background` colour at 60 % alpha, Gaussian blur radius 6 px (at 1×),
+  so the foreground stays legible over bright parts of the picture;
 - the same wave (rays from the final mix) and title/artist block as the
   generated cover, same layout constants;
 - when `credit` is non-empty: DejaVu Sans 14 px, theme foreground at 70 %
-  alpha, right-aligned at (SIZE − 12, SIZE − 10) baseline, ellipsized to
-  half the width.
+  alpha, right-aligned at (SIZE − 12, SIZE − 10) baseline, at most half the
+  width. When too long, only the author part (before the last « · ») is
+  ellipsized; « · <licence>» is always kept whole.
 
-Deterministic for the same inputs. Unreadable image → `encode_failed`.
+The source image is decoded only as JPEG or PNG (the formats the API
+stores), with Pillow's pixel limit set to 40 000 000 like the API; 16-bit
+greyscale is scaled to 8 bit and transparency is flattened onto the theme
+`background` before use. Deterministic for the same inputs. Unreadable image
+→ `encode_failed`.
 
 **Frame background** (`frame_background(image, out, *, visualizer, credit,
 font_dir)`): 1280×720 PNG — the image scaled to cover and centre-cropped,
 Gaussian blur radius 24, the theme `background` at 55 % alpha over it, and the
-credit (same style, 16 px) at the bottom-right corner (12 px margins).
+credit (same style and truncation rule, 16 px) at the bottom-right corner
+(12 px margins). The frame is written in the job workspace, outside the
+package folder.
 
 `visualizer_command` gains `background: Path | None`. With it, input 0 is
 `-loop 1 -framerate 30 -t <s> -i background.png` instead of the `lavfi color`
