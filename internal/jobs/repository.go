@@ -147,11 +147,12 @@ func (r *Repository) failExhausted(ctx context.Context, id, productionID string)
 		return false, err
 	}
 	var kind string
+	var params []byte
 	err = tx.QueryRow(ctx, `
 UPDATE jobs SET status = 'failed', error = $2, lease_owner = NULL, lease_token_hash = NULL, lease_expires_at = NULL,
   heartbeat_at = NULL, completed_at = now(), updated_at = now()
 WHERE id = $1::uuid AND status = 'leased' AND lease_expires_at <= now() AND attempts >= max_attempts
-RETURNING kind::text`, id, leaseExpiredError()).Scan(&kind)
+RETURNING kind::text, parameters`, id, leaseExpiredError()).Scan(&kind, &params)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, tx.Commit(ctx)
 	}
@@ -159,7 +160,7 @@ RETURNING kind::text`, id, leaseExpiredError()).Scan(&kind)
 		return false, err
 	}
 	if pipelineKinds[kind] {
-		if err := failProduction(ctx, tx, productionID, leaseExpiredError()); err != nil {
+		if err := failProduction(ctx, tx, productionID, leaseExpiredError(), parseReprocess(params).Reprocess == "true"); err != nil {
 			return false, err
 		}
 	}
@@ -205,7 +206,16 @@ func RestoreRenderStatus(ctx context.Context, tx pgx.Tx, productionID string) er
 	return restoreRenderStatus(ctx, tx, productionID)
 }
 
-func failProduction(ctx context.Context, tx pgx.Tx, productionID string, lastError json.RawMessage) error {
+func failProduction(ctx context.Context, tx pgx.Tx, productionID string, lastError json.RawMessage, reprocess bool) error {
+	if reprocess {
+		// A failed reprocess never breaks an editable production: with a revision
+		// it returns to needs_editing (the job keeps the error); without one it fails.
+		_, err := tx.Exec(ctx, `UPDATE productions SET
+  status = CASE WHEN current_revision_id IS NULL THEN 'failed'::production_status ELSE 'needs_editing'::production_status END,
+  last_error = CASE WHEN current_revision_id IS NULL THEN $2::jsonb ELSE last_error END, updated_at = now()
+WHERE id = $1::uuid AND status = 'processing'`, productionID, []byte(lastError))
+		return err
+	}
 	_, err := tx.Exec(ctx, `UPDATE productions SET status = 'failed', last_error = $2, updated_at = now()
 WHERE id = $1::uuid AND status = 'processing'`, productionID, lastError)
 	return err
@@ -564,6 +574,29 @@ func draftWriteError(err error) error {
 	return err
 }
 
+// reprocessParams are the job parameters attachDraftRevision and cancel read.
+type reprocessParams struct {
+	Reprocess        string `json:"reprocess"`
+	KeepLyrics       string `json:"keep_lyrics"`
+	DemucsModel      string `json:"demucs_model"`
+	ScoreTranscriber string `json:"score_transcriber"`
+	WhisperModel     string `json:"whisper_model"`
+}
+
+func parseReprocess(raw json.RawMessage) reprocessParams {
+	var p reprocessParams
+	_ = json.Unmarshal(raw, &p)
+	return p
+}
+
+func reprocessSummary(p reprocessParams) string {
+	lyrics := "текст новый"
+	if p.KeepLyrics == "true" {
+		lyrics = "текст сохранён"
+	}
+	return fmt.Sprintf("Повторная обработка: demucs=%s, score=%s, whisper=%s, %s", p.DemucsModel, p.ScoreTranscriber, p.WhisperModel, lyrics)
+}
+
 // attachDraftRevision makes the score/lyrics draft the production's current
 // revision inside the completion transaction (the production row is locked):
 //   - no current revision: revision 1 (number 1, version 1, no parent/base);
@@ -573,6 +606,10 @@ func draftWriteError(err error) error {
 //   - otherwise: a new child of the current revision with the next number and
 //     version and base_version = the parent's version. Existing revisions,
 //     edits included, are never modified.
+//
+// A reprocess job (parameters reprocess=true) uses a summary naming its models,
+// and with keep_lyrics=true it takes the lyrics of the current revision instead
+// of the recognized lyrics.
 //
 // Draft revisions are authored by the production's creator, with the default
 // visualizer and empty settings.
@@ -593,8 +630,20 @@ WHERE p.id = $1::uuid AND s.storage_key = $2`, productionID, in.SourceKey).Scan(
 	var owner string
 	var current *string
 	if err := tx.QueryRow(ctx, `SELECT created_by::text, current_revision_id::text FROM productions WHERE id = $1::uuid`, productionID).
-		Scan(&owner, &current); err != nil {
+			Scan(&owner, &current); err != nil {
 		return err
+	}
+	rp := parseReprocess(l.Parameters)
+	summary := newSourceSummary
+	if rp.Reprocess == "true" {
+		summary = reprocessSummary(rp)
+		if rp.KeepLyrics == "true" && current != nil {
+			var kept []byte
+			if err := tx.QueryRow(ctx, `SELECT lyrics FROM revisions WHERE id = $1::uuid`, *current).Scan(&kept); err != nil {
+				return err
+			}
+			d.Lyrics = kept
+		}
 	}
 	var id string
 	if current == nil {
@@ -619,7 +668,7 @@ SELECT $1::uuid, p.id, m.number + 1, m.version + 1, p.version, $3::jsonb, $4::js
 FROM revisions p,
      (SELECT max(number) AS number, max(version) AS version FROM revisions WHERE production_id = $1::uuid) m
 WHERE p.id = $2::uuid
-RETURNING id::text`, productionID, *current, string(d.Score), string(d.Lyrics), DefaultVisualizer, newSourceSummary, owner, d.SourceSHA256).Scan(&id); err != nil {
+RETURNING id::text`, productionID, *current, string(d.Score), string(d.Lyrics), DefaultVisualizer, summary, owner, d.SourceSHA256).Scan(&id); err != nil {
 			return draftWriteError(err)
 		}
 	}
@@ -672,7 +721,7 @@ WHERE id = $1::uuid RETURNING `+jobCols, id, errBody))
 			return err
 		}
 		if pipelineKinds[l.Kind] {
-			return failProduction(ctx, tx, l.ProductionID, errBody)
+			return failProduction(ctx, tx, l.ProductionID, errBody, parseReprocess(l.Parameters).Reprocess == "true")
 		}
 		if l.Kind == "render_package" {
 			return restoreRenderStatus(ctx, tx, l.ProductionID)
@@ -772,7 +821,20 @@ WHERE id = $1::uuid RETURNING `+jobCols, id))
 			return Job{}, err
 		}
 		if pipelineKinds[kind] {
-			if _, err := tx.Exec(ctx, `UPDATE productions SET status = 'cancelled', updated_at = now() WHERE id = $1::uuid AND status <> 'published'`, productionID); err != nil {
+			var params []byte
+			if err := tx.QueryRow(ctx, `SELECT parameters FROM jobs WHERE id = $1::uuid`, id).Scan(&params); err != nil {
+				return Job{}, err
+			}
+			if parseReprocess(params).Reprocess == "true" {
+				// A reprocess never cancels an editable production: one it revived
+				// to processing goes back to needs_editing (or cancelled without any revision).
+				if _, err := tx.Exec(ctx, `
+UPDATE productions SET status = CASE WHEN current_revision_id IS NULL THEN 'cancelled'::production_status ELSE 'needs_editing'::production_status END,
+  updated_at = now()
+WHERE id = $1::uuid AND status = 'processing'`, productionID); err != nil {
+					return Job{}, err
+				}
+			} else if _, err := tx.Exec(ctx, `UPDATE productions SET status = 'cancelled', updated_at = now() WHERE id = $1::uuid AND status <> 'published'`, productionID); err != nil {
 				return Job{}, err
 			}
 		}
