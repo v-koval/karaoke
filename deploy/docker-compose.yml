@@ -101,7 +101,8 @@ services:
       DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
       SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
       # Comma-separated models offered when reprocessing a song (blank: just
-      # the default above). stem_ensemble needs DEMUCS_MODEL=htdemucs_6s.
+      # the default above). stem_ensemble in the transcriber list needs htdemucs_6s
+      # in the Demucs list (and as DEMUCS_MODEL when it is the default).
       PIPELINE_WHISPER_MODELS: ${KARAOKE_PIPELINE_WHISPER_MODELS:-}
       PIPELINE_DEMUCS_MODELS: ${KARAOKE_PIPELINE_DEMUCS_MODELS:-}
       PIPELINE_SCORE_TRANSCRIBERS: ${KARAOKE_PIPELINE_SCORE_TRANSCRIBERS:-}

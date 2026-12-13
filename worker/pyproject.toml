@@ -64,6 +64,8 @@ explicit = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 markers = ["slow: real CPU model or media integration"]
+# Real-model tests download weights; run them explicitly with -m slow.
+addopts = "-m 'not slow'"
 
 [build-system]
 requires = ["hatchling>=1.26,<2"]

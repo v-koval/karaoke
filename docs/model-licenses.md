@@ -75,7 +75,7 @@ it synthesizes is output, not a copy of the program.
 | einops | 0.8.2 | MIT |
 | beat-this | 1.1.0 | MIT (`License-Expression: MIT`; declared dependencies numpy, torch, torchaudio, einops, rotary-embedding-torch, soxr) |
 | rotary-embedding-torch | 0.9.2 | MIT |
-| soxr | 1.1.0 | LGPL-2.1-or-later (python-soxr; already a dependency of mt3-infer) |
+| soxr | 1.1.0 | LGPL-2.1-or-later (python-soxr; already a dependency of mt3-infer; used unmodified as a separately loaded, replaceable extension module; license text ships in its dist-info) |
 | tqdm | 4.70.1 | MPL-2.0 AND MIT |
 | lameenc | 1.9.0 | LGPL-3.0-or-later |
 | sphn | 0.2.1 | Apache License 2.0 (license file in `licenses/`; no license field in METADATA) |

@@ -1,6 +1,7 @@
 """Real CPU check of the stem_ensemble models; run in the worker image only."""
 import os
 import shutil
+import sys
 import subprocess
 import time
 from pathlib import Path
@@ -12,7 +13,8 @@ import soundfile as sf
 from karaoke_worker.adapters import basic_pitch, beat_this, drum_bands
 from karaoke_worker.score import stem_presets
 
-pytestmark = pytest.mark.slow
+pytestmark = [pytest.mark.slow,
+              pytest.mark.skipif(sys.platform != "linux", reason="real models run in the Linux worker image")]
 
 
 def test_beat_this_and_drum_bands_on_a_click_track(tmp_path):
