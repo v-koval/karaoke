@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import struct
 import wave
@@ -352,7 +353,8 @@ def _scrim_only(x: int, y: int, src=(255, 255, 255), bg=(0x2b, 0x10, 0x55)) -> n
 
 
 @needs_font
-def test_overlay_cover_shadows_the_wave_over_a_bright_image(tmp_path):
+def test_overlay_cover_shadows_the_wave_over_a_bright_image(tmp_path, monkeypatch):
+    monkeypatch.setattr(cover, "DISC_ALPHA", 0.0)  # the shadow alone; the disc has its own test
     out = overlay(tmp_path, image=write_image(tmp_path / "white.png", color=(255, 255, 255)))
     img = Image.open(out).convert("RGB")
     arr = np.asarray(img, dtype=np.float64)
@@ -367,6 +369,20 @@ def test_overlay_cover_shadows_the_wave_over_a_bright_image(tmp_path):
     assert arr[band].sum() / scrim.sum() < 0.87
     far = (700, 360)  # far from any shape: scrim only
     assert np.abs(np.asarray(img.getpixel(far)) - _scrim_only(*far)).max() <= 6
+
+
+@needs_font
+def test_overlay_cover_darkens_a_soft_disc_behind_the_wave(tmp_path):
+    out = overlay(tmp_path, image=write_image(tmp_path / "white.png", color=(255, 255, 255)))
+    img = Image.open(out).convert("RGB")
+    cx, cy = cover.WAVE_CENTER
+    # 30 degrees clockwise from 12 o'clock the ramp's rays are short (tips near r = 76):
+    # r = 140 is inside the disc but clear of every ray and its shadow.
+    inside = (round(cx + 140 * math.sin(math.radians(30))), round(cy - 140 * math.cos(math.radians(30))))
+    assert sum(img.getpixel(inside)) <= 0.6 * _scrim_only(*inside).sum()
+    for outside in ((cx - 244, cy), (700, 360)):  # r > 216: scrim only
+        assert math.hypot(outside[0] - cx, outside[1] - cy) > cover.DISC_OUTER_RADIUS
+        assert np.abs(np.asarray(img.getpixel(outside)) - _scrim_only(*outside)).max() <= 6
 
 
 LONG_CREDIT = "Очень Длинное Имя Автора Фотографии Из Openverse · CC BY-SA 4.0"

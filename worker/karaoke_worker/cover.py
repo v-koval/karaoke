@@ -52,6 +52,9 @@ SCRIM_TOP_RIGHT, SCRIM_BOTTOM_LEFT = 0.25, 0.80
 FRAME_BLUR_RADIUS, FRAME_DIM = 24, 0.55
 FRAME_SIZE = (1280, 720)
 SHADOW_ALPHA, SHADOW_BLUR_RADIUS = 0.85, 4  # overlay cover: blur radius in px at 1x
+DISC_ALPHA = 0.65  # overlay cover: soft disc of the theme background behind the wave
+DISC_INNER_RADIUS = INNER_RADIUS + MIN_RAY + RAY_RANGE  # 176: the longest possible ray
+DISC_OUTER_RADIUS = 216  # the disc fades linearly to 0 between the two radii (px at 1x)
 CREDIT_SEPARATOR = " · "  # "<author> · <licence>": only the author part is ellipsized
 IMAGE_FORMATS = ("JPEG", "PNG")  # the formats the API stores for covers
 # Same bound as the API's MaxCoverPixels (internal/productions/cover.go): Pillow
@@ -323,6 +326,16 @@ def _scrim_alpha(size: int) -> np.ndarray:
     return SCRIM_TOP_RIGHT + (SCRIM_BOTTOM_LEFT - SCRIM_TOP_RIGHT) * t
 
 
+def _disc_alpha(size: int) -> np.ndarray:
+    """DISC_ALPHA within DISC_INNER_RADIUS of the wave centre, fading linearly to 0 at DISC_OUTER_RADIUS."""
+    idx = np.arange(size, dtype=np.float32) + 0.5  # pixel centres, at SCALE
+    dx = idx[None, :] - WAVE_CENTER[0] * SCALE
+    dy = idx[:, None] - WAVE_CENTER[1] * SCALE
+    r = np.sqrt(dx * dx + dy * dy) / SCALE
+    fade = np.clip((DISC_OUTER_RADIUS - r) / (DISC_OUTER_RADIUS - DISC_INNER_RADIUS), 0.0, 1.0)
+    return DISC_ALPHA * fade
+
+
 def _save_cover(img: Image.Image, out: Path) -> Path:
     img.resize((SIZE, SIZE), Image.Resampling.LANCZOS).convert("RGB").save(out, "JPEG", quality=JPEG_QUALITY)
     return out
@@ -351,6 +364,7 @@ def render_overlay_cover(image: Path, wav: Path, out: Path, *, visualizer: Mappi
     fitted = _open_fitted(image, (SIZE * SCALE, SIZE * SCALE), bg)
     lengths = ray_lengths(wav)
     img = _blend(fitted, bg, _scrim_alpha(SIZE * SCALE))
+    img = _blend(img, bg, _disc_alpha(SIZE * SCALE))
     img = Image.alpha_composite(img, _shadow(img.size, lengths, bg, title, artist, bold, regular))
     img = _draw_wave_and_title(img, lengths, fg, title, artist, bold, regular)
     credit = credit.strip() if isinstance(credit, str) else ""
