@@ -375,7 +375,7 @@ def _separate(stage: _Stage) -> HandlerResult:
                             cancel_event=stage.ctx.lease_lost)
     output: dict[str, Any] = {}
     artifacts = []
-    for name in demucs.STEMS:
+    for name in demucs.stems_for(model):
         asset = stage.upload(f"{name}.wav", stems[name], "audio/wav", f"stem_{name}")
         output[name] = asset
         artifacts.append(asset)

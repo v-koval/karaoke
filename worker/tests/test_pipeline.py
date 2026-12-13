@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 from karaoke_worker import pipeline
-from karaoke_worker.adapters import mr_mt3
+from karaoke_worker.adapters import demucs, mr_mt3
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.adapters.ffmpeg import IngestResult
 from karaoke_worker.api_client import ApiClient, ClientConfig, Job, LeaseLost
@@ -109,7 +109,7 @@ class FakeSeparate:
         stem_dir = Path(out_dir) / model / "working"
         stem_dir.mkdir(parents=True, exist_ok=True)
         stems = {}
-        for name in ("vocals", "drums", "bass", "other"):
+        for name in demucs.stems_for(model):
             stems[name] = stem_dir / f"{name}.wav"
             stems[name].write_bytes(b"RIFF " + name.encode())
         return stems
@@ -1021,3 +1021,12 @@ def test_settings_score_from_env():
                 {"KARAOKE_BASIC_PITCH_TIMEOUT_S": "0"}):
         with pytest.raises(SystemExit):
             Settings.from_env(env)
+
+
+def test_separate_six_stem_model_uploads_six_stems(client, storage, settings, ingested, fake_separate):
+    job = make_job("separate", input_hash="ce" * 32,
+                   input={"source_key": SOURCE_KEY, "ingest": {"working_wav": ingested, "duration_ms": 2000}},
+                   parameters={"demucs_model": "htdemucs_6s"})
+    _, result = run("separate", client, settings, job)
+    assert result.output["model"] == "htdemucs_6s"
+    assert {k for k in result.output if k != "model"} == {"vocals", "drums", "bass", "other", "piano", "guitar"}

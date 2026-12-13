@@ -4,11 +4,13 @@ import shutil
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 import pytest
 
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.adapters.demucs import STEMS, separate
+from karaoke_worker.adapters import demucs
 
 
 def test_demucs_cpu_command(tmp_path, monkeypatch):
@@ -151,3 +153,23 @@ def test_real_demucs_separates_two_second_tone(tmp_path):
     for path in stems.values():
         assert path.stat().st_size > 44
         assert abs(_duration(path) - expected) <= 0.020
+
+
+def test_six_stem_model_returns_piano_and_guitar(tmp_path, monkeypatch):
+    src = tmp_path / "working.wav"
+    src.write_bytes(b"RIFF")
+
+    def fake_run(command, timeout, cancel_event, **kwargs):
+        out = Path(command[command.index("-o") + 1]) / "htdemucs_6s" / "working"
+        out.mkdir(parents=True)
+        for name in demucs.SIX_STEMS:
+            (out / f"{name}.wav").write_bytes(b"RIFF" + name.encode())
+
+    monkeypatch.setattr(demucs, "run_bounded", fake_run)
+    stems = demucs.separate(src, tmp_path / "stems", model="htdemucs_6s")
+    assert list(stems) == ["vocals", "drums", "bass", "other", "piano", "guitar"]
+
+
+def test_stems_for_defaults_to_four():
+    assert demucs.stems_for("htdemucs") == ("vocals", "drums", "bass", "other")
+    assert demucs.stems_for("htdemucs_6s")[-2:] == ("piano", "guitar")
