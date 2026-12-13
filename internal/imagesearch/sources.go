@@ -36,10 +36,11 @@ const (
 )
 
 var (
-	errBadJSON = errors.New("invalid response")
-	mbidRe     = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	allowedLic = map[string]bool{"cc0": true, "pdm": true, "by": true, "by-sa": true, "by-nc": true, "by-nc-sa": true}
-	luceneRepl = func() *strings.Replacer {
+	errBadJSON      = errors.New("invalid response")
+	mbidRe          = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	allowedFiletype = map[string]bool{"jpg": true, "jpeg": true, "png": true}
+	allowedLic      = map[string]bool{"cc0": true, "pdm": true, "by": true, "by-sa": true, "by-nc": true, "by-nc-sa": true}
+	luceneRepl      = func() *strings.Replacer {
 		var pairs []string
 		for _, c := range `\+-!(){}[]^"~*?:/&|` {
 			pairs = append(pairs, string(c), `\`+string(c))
@@ -81,10 +82,11 @@ func clean(s string, max int) string {
 	return out
 }
 
-// httpsOnly returns raw when it is an absolute https URL without userinfo, else "".
+// httpsOnly returns raw when the fetcher would accept it (https, port 443, no
+// userinfo), else "".
 func httpsOnly(raw string) string {
 	u, err := url.Parse(raw)
-	if err != nil || u.Scheme != "https" || u.Host == "" || u.Hostname() == "" || u.User != nil {
+	if err != nil || checkURL(u) != nil {
 		return ""
 	}
 	return raw
@@ -214,6 +216,7 @@ func (s *Searcher) openverse(ctx context.Context, title string) ([]found, error)
 			License        string `json:"license"`
 			LicenseVersion string `json:"license_version"`
 			Landing        string `json:"foreign_landing_url"`
+			Filetype       string `json:"filetype"`
 		} `json:"results"`
 	}
 	if err := s.getJSON(ctx, u, &resp); err != nil {
@@ -221,15 +224,24 @@ func (s *Searcher) openverse(ctx context.Context, title string) ([]found, error)
 	}
 	var out []found
 	for _, r := range resp.Results {
-		if !allowedLic[r.License] || httpsOnly(r.URL) == "" {
+		ft := strings.ToLower(r.Filetype)
+		if !allowedLic[r.License] || httpsOnly(r.URL) == "" || (ft != "" && !allowedFiletype[ft]) {
 			continue
 		}
-		creator := clean(r.Creator, MaxTitleRunes)
+		thumb, err := url.Parse(r.Thumbnail)
+		if err != nil {
+			continue
+		}
+		q := thumb.Query()
+		q.Set("compressed", "true") // JPEG; without it the proxy often serves WebP
+		thumb.RawQuery = q.Encode()
+		label := " · " + licenseLabel(r.License, clean(r.LicenseVersion, 16))
+		creator := clean(r.Creator, MaxTitleRunes-utf8.RuneCountInString(label))
 		if creator == "" {
 			creator = unknownCreator
 		}
-		out = append(out, found{source: SourceOpenverse, thumbURL: r.Thumbnail, fullURL: r.URL,
-			title: r.Title, credit: creator + " · " + licenseLabel(r.License, clean(r.LicenseVersion, 16)),
+		out = append(out, found{source: SourceOpenverse, thumbURL: thumb.String(), fullURL: r.URL,
+			title: r.Title, credit: creator + label,
 			license: r.License, landing: r.Landing, width: max(r.Width, 0), height: max(r.Height, 0),
 			dedupeKey: "ov:" + r.URL})
 	}

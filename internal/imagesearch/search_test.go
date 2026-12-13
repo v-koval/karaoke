@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	"image/jpeg"
 	"log"
@@ -16,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 const testProduction = "prod-1"
@@ -44,6 +46,9 @@ type fakeAPI struct {
 	mbStatus, dzStatus, ovStatus  int
 	mbQueries, dzQueries, ovQuery []string
 	hits                          map[string]int
+	thumbQuery                    map[string]string
+	caaHang, caa404               bool
+	release                       chan struct{}
 }
 
 func fixture(t *testing.T, name string) string {
@@ -57,7 +62,7 @@ func fixture(t *testing.T, name string) string {
 
 func newFakeAPI(t *testing.T) *fakeAPI {
 	t.Helper()
-	f := &fakeAPI{jpg: tinyJPEG(t), hits: map[string]int{},
+	f := &fakeAPI{jpg: tinyJPEG(t), hits: map[string]int{}, thumbQuery: map[string]string{}, release: make(chan struct{}),
 		mbBody: fixture(t, "musicbrainz.json"), deezerBody: fixture(t, "deezer.json"), ovBody: fixture(t, "openverse.json")}
 	mux := http.NewServeMux()
 	serveJSON := func(w http.ResponseWriter, status int, body string) {
@@ -98,7 +103,14 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	})
 	mux.HandleFunc("/release-group/{id}/front-250", func(w http.ResponseWriter, r *http.Request) {
 		f.hit(r.URL.Path)
-		if r.PathValue("id") == "33333333-3333-3333-3333-333333333333" {
+		if f.caaHang {
+			select {
+			case <-f.release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		if f.caa404 || r.PathValue("id") == "33333333-3333-3333-3333-333333333333" {
 			http.NotFound(w, r)
 			return
 		}
@@ -107,6 +119,9 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	})
 	mux.HandleFunc("/thumb/{n}", func(w http.ResponseWriter, r *http.Request) {
 		f.hit(r.URL.Path)
+		f.mu.Lock()
+		f.thumbQuery[r.URL.Path] = r.URL.RawQuery
+		f.mu.Unlock()
 		switch r.PathValue("n") {
 		case "424":
 			w.Header().Set("Content-Type", "application/json")
@@ -117,7 +132,16 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 			w.Write([]byte("<!DOCTYPE html><html><body>not an image</body></html>"))
 		case "big":
 			w.Header().Set("Content-Type", "image/jpeg")
-			w.Write(append(append([]byte{}, f.jpg...), make([]byte, 65<<10)...))
+			w.Write(append(append([]byte{}, f.jpg...), make([]byte, 257<<10)...))
+		case "mid":
+			w.Header().Set("Content-Type", "image/jpeg")
+			w.Write(append(append([]byte{}, f.jpg...), make([]byte, 200<<10)...))
+		case "webp":
+			w.Header().Set("Content-Type", "image/webp")
+			w.Write(append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 "), make([]byte, 32)...))
+		case "gif":
+			w.Header().Set("Content-Type", "image/gif")
+			w.Write([]byte("GIF89a\x01\x00\x01\x00"))
 		default:
 			w.Header().Set("Content-Type", "image/jpeg")
 			w.Write(f.jpg)
@@ -125,6 +149,7 @@ func newFakeAPI(t *testing.T) *fakeAPI {
 	})
 	f.srv = httptest.NewTLSServer(mux)
 	t.Cleanup(f.srv.Close)
+	t.Cleanup(func() { close(f.release) }) // runs first: unblocks hanging handlers
 	return f
 }
 
@@ -234,8 +259,14 @@ func TestSearchOpenverse(t *testing.T) {
 	if res.ByTitle[1].LandingURL != "" {
 		t.Errorf("non-https landing URL must be dropped, got %q", res.ByTitle[1].LandingURL)
 	}
-	if f.hits["/thumb/o2"] != 0 || f.hits["/thumb/o3"] != 0 {
-		t.Error("disallowed licence or plain-http picture must not be fetched")
+	if f.hits["/thumb/o2"] != 0 || f.hits["/thumb/o3"] != 0 || f.hits["/thumb/o1g"] != 0 {
+		t.Error("disallowed licence, plain-http or gif picture must not be fetched")
+	}
+	if f.hits["/thumb/o8"] != 0 {
+		t.Error("thumbnails beyond the 4th result must not be fetched")
+	}
+	if q := f.thumbQuery["/thumb/o1"]; q != "compressed=true" {
+		t.Errorf("openverse thumbnail query = %q, want compressed=true", q)
 	}
 }
 
@@ -399,4 +430,134 @@ func TestSearchSpacesMusicBrainzCalls(t *testing.T) {
 	if len(f.mbQueries) != 2 || len(slept) != 1 || slept[0] != MBInterval {
 		t.Fatalf("queries %d, slept %v", len(f.mbQueries), slept)
 	}
+}
+
+func mbGroups(titles ...string) string {
+	var recs []string
+	for i, title := range titles {
+		recs = append(recs, fmt.Sprintf(`{"id":"%08d-0000-0000-0000-000000000000","title":%q,"primary-type":"Album"}`, i+1, title))
+	}
+	return `{"recordings":[{"score":100,"title":"x","releases":[{"release-group":` +
+		strings.Join(recs, `},{"release-group":`) + `}]}]}`
+}
+
+func TestSearchSlowThumbnailsDoNotStarveLaterSources(t *testing.T) {
+	f := newFakeAPI(t)
+	f.caaHang = true
+	s := f.searcher()
+	s.thumbTimeout = 100 * time.Millisecond
+	start := time.Now()
+	res, err := s.Search(context.Background(), testProduction, "Город", "Аквариум")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if el := time.Since(start); el > 3*time.Second {
+		t.Fatalf("search took %s", el)
+	}
+	sameStrings(t, "album", titles(res.Album), []string{"ALBUM B", "Deezer One", "Deezer Two", "Deezer Three"})
+	if len(res.ByTitle) != 4 {
+		t.Fatalf("by_title: %q", titles(res.ByTitle))
+	}
+}
+
+func TestSearchThumbnailAttemptsPerSourceCapped(t *testing.T) {
+	f := newFakeAPI(t)
+	f.caa404 = true
+	f.mbBody = mbGroups("a", "b", "c", "d", "e", "f", "g", "h", "i", "j")
+	if _, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум"); err != nil {
+		t.Fatal(err)
+	}
+	n := 0
+	for p, c := range f.hits {
+		if strings.HasPrefix(p, "/release-group/") {
+			n += c
+		}
+	}
+	if n != 8 {
+		t.Fatalf("CAA thumbnail attempts = %d, want 8", n)
+	}
+}
+
+func TestSearchCreditKeepsLicence(t *testing.T) {
+	f := newFakeAPI(t)
+	f.ovBody = `{"results":[{"title":"t","url":"https://u.example/1.jpg","thumbnail":"{{BASE}}/thumb/ok","license":"by-sa","license_version":"4.0","creator":"` +
+		strings.Repeat("ж", 250) + `"}]}`
+	res, err := f.searcher().Search(context.Background(), testProduction, "Город", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ByTitle) != 1 {
+		t.Fatalf("by_title: %q", titles(res.ByTitle))
+	}
+	c := res.ByTitle[0].Credit
+	if !strings.HasSuffix(c, " · CC BY-SA 4.0") || utf8.RuneCountInString(c) > MaxTitleRunes {
+		t.Fatalf("credit (%d runes) = %q", utf8.RuneCountInString(c), c)
+	}
+}
+
+func TestSearchThumbnailFormats(t *testing.T) {
+	f := newFakeAPI(t)
+	f.ovBody = `{"results":[
+	 {"title":"webp","url":"https://u.example/1.jpg","thumbnail":"{{BASE}}/thumb/webp","license":"by","license_version":"2.0","creator":"a"},
+	 {"title":"gif","url":"https://u.example/2.jpg","thumbnail":"{{BASE}}/thumb/gif","license":"by","license_version":"2.0","creator":"a"},
+	 {"title":"mid","url":"https://u.example/3.jpg","thumbnail":"{{BASE}}/thumb/mid","license":"by","license_version":"2.0","creator":"a"}]}`
+	res, err := f.searcher().Search(context.Background(), testProduction, "Город", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameStrings(t, "by_title", titles(res.ByTitle), []string{"webp", "mid"})
+	if !strings.HasPrefix(res.ByTitle[0].Thumbnail, "data:image/webp;base64,") ||
+		!strings.HasPrefix(res.ByTitle[1].Thumbnail, "data:image/jpeg;base64,") {
+		t.Fatal("unexpected thumbnail MIME")
+	}
+}
+
+func TestSearchTitleDedupeOnlyDeezerAgainstChosen(t *testing.T) {
+	f := newFakeAPI(t)
+	f.mbBody = mbGroups("Same", "Same", "")
+	f.deezerBody = `{"data":[
+	 {"album":{"id":1,"title":"same","cover_medium":"{{BASE}}/thumb/x1","cover_xl":"https://cdn.example/1.jpg","md5_image":"a"}},
+	 {"album":{"id":2,"title":"","cover_medium":"{{BASE}}/thumb/x2","cover_xl":"https://cdn.example/2.jpg","md5_image":"b"}}]}`
+	res, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameStrings(t, "album", titles(res.Album), []string{"Same", "Same", "", ""})
+	if res.Album[3].Source != SourceDeezer {
+		t.Fatalf("4th album: %+v", res.Album[3])
+	}
+}
+
+func TestSearchCancelledParentContext(t *testing.T) {
+	captureLog(t)
+	f := newFakeAPI(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := f.searcher().Search(ctx, testProduction, "Город", "Аквариум"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("want context.Canceled, got %v", err)
+	}
+}
+
+func TestSearchDeezerSkippedWhenCoverArtFills(t *testing.T) {
+	f := newFakeAPI(t)
+	f.mbBody = mbGroups("a", "b", "c", "d", "e")
+	res, err := f.searcher().Search(context.Background(), testProduction, "Город", "Аквариум")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sameStrings(t, "album", titles(res.Album), []string{"a", "b", "c", "d"})
+	if len(f.dzQueries) != 0 {
+		t.Fatalf("deezer called %d times", len(f.dzQueries))
+	}
+}
+
+func TestSearchSpecialCharactersEndToEnd(t *testing.T) {
+	f := newFakeAPI(t)
+	title := `AC/DC & "x" + y`
+	if _, err := f.searcher().Search(context.Background(), testProduction, title, "AC/DC"); err != nil {
+		t.Fatal(err)
+	}
+	sameStrings(t, "musicbrainz", f.mbQueries, []string{`recording:"AC\/DC \& \"x\" \+ y" AND artist:"AC\/DC"`})
+	sameStrings(t, "deezer", f.dzQueries, []string{`artist:"AC/DC" track:"AC/DC & x + y"`})
+	sameStrings(t, "openverse", f.ovQuery, []string{title})
 }

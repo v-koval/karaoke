@@ -34,7 +34,9 @@ const (
 	SearchBudget         = 20 * time.Second
 	MBInterval           = 1100 * time.Millisecond
 	MaxJSONBytes         = 2 << 20
-	MaxThumbBytes        = 64 << 10
+	MaxThumbBytes        = 256 << 10
+	ThumbTimeout         = 4 * time.Second
+	MaxThumbAttempts     = 8 // per source, so a slow host cannot starve later sources
 	MaxTitleRunes        = 200
 )
 
@@ -81,20 +83,21 @@ func (g *gate) wait(ctx context.Context) error {
 // Searcher finds candidates. The API creates one per process, so its gate
 // spaces MusicBrainz requests process-wide.
 type Searcher struct {
-	fetch  *Fetcher
-	signer *Signer
-	ep     Endpoints
-	mbGate *gate // spaces MusicBrainz requests by MBInterval process-wide
+	fetch        *Fetcher
+	signer       *Signer
+	ep           Endpoints
+	mbGate       *gate // spaces MusicBrainz requests by MBInterval process-wide
+	thumbTimeout time.Duration
 }
 
 func NewSearcher(f *Fetcher, s *Signer, ep Endpoints) *Searcher {
-	return &Searcher{fetch: f, signer: s, ep: ep, mbGate: newGate(MBInterval)}
+	return &Searcher{fetch: f, signer: s, ep: ep, mbGate: newGate(MBInterval), thumbTimeout: ThumbTimeout}
 }
 
 // Search runs the sources in order within SearchBudget. It returns
 // ErrUnavailable only when every source failed.
-func (s *Searcher) Search(ctx context.Context, production, title, artist string) (Results, error) {
-	ctx, cancel := context.WithTimeout(ctx, SearchBudget)
+func (s *Searcher) Search(parent context.Context, production, title, artist string) (Results, error) {
+	ctx, cancel := context.WithTimeout(parent, SearchBudget)
 	defer cancel()
 	res := Results{Album: []Candidate{}, ByTitle: []Candidate{}}
 	title, artist = clean(title, MaxTitleRunes), clean(artist, MaxTitleRunes)
@@ -102,52 +105,53 @@ func (s *Searcher) Search(ctx context.Context, production, title, artist string)
 		return res, nil
 	}
 	failed := 0
-	run := func(name string, list []found, err error, into *[]Candidate, limit int, seenTitles map[string]bool) {
+	run := func(name string, list []found, err error, into *[]Candidate, limit int, dedupeTitles bool) {
 		if err != nil {
 			failed++
 			log.Printf("imagesearch: %s failed: %v", name, err)
 			return
 		}
-		s.take(ctx, production, list, into, limit, seenTitles)
+		s.take(ctx, production, list, into, limit, dedupeTitles)
 	}
-	albumTitles := map[string]bool{}
 	list, err := s.musicBrainz(ctx, title, artist)
-	run("musicbrainz", list, err, &res.Album, MaxAlbum, albumTitles)
+	run("musicbrainz", list, err, &res.Album, MaxAlbum, false)
 	if len(res.Album) < MaxAlbum {
 		list, err = s.deezer(ctx, title, artist)
-		run("deezer", list, err, &res.Album, MaxAlbum, albumTitles)
+		run("deezer", list, err, &res.Album, MaxAlbum, true)
 	}
 	list, err = s.openverse(ctx, title)
-	run("openverse", list, err, &res.ByTitle, MaxByTitle, nil)
+	run("openverse", list, err, &res.ByTitle, MaxByTitle, false)
+	if err := parent.Err(); err != nil {
+		return res, err
+	}
 	if failed == 3 {
 		return res, ErrUnavailable
 	}
 	return res, nil
 }
 
-// take turns found results into candidates until into holds limit entries.
-// seenTitles, when non-nil, dedupes by case-insensitive title across sources.
-func (s *Searcher) take(ctx context.Context, production string, list []found, into *[]Candidate, limit int, seenTitles map[string]bool) {
+// take turns found results into candidates until into holds limit entries,
+// trying at most MaxThumbAttempts thumbnails. dedupeTitles skips results whose
+// non-empty title equals (case-insensitively) one already in into.
+func (s *Searcher) take(ctx context.Context, production string, list []found, into *[]Candidate, limit int, dedupeTitles bool) {
 	seen := map[string]bool{}
+	attempts := 0
 	for _, f := range list {
-		if len(*into) >= limit || ctx.Err() != nil {
+		if len(*into) >= limit || attempts >= MaxThumbAttempts || ctx.Err() != nil {
 			return
 		}
 		f.title = clean(f.title, MaxTitleRunes)
 		f.credit = clean(f.credit, MaxTitleRunes)
 		f.landing = httpsOnly(clean(f.landing, 2048))
-		key := strings.ToLower(f.title)
-		if seen[f.dedupeKey] || (seenTitles != nil && seenTitles[key]) || httpsOnly(f.fullURL) == "" {
+		if seen[f.dedupeKey] || (dedupeTitles && hasTitle(*into, f.title)) || httpsOnly(f.fullURL) == "" {
 			continue
 		}
+		attempts++
 		thumb, ok := s.thumbnail(ctx, f.thumbURL)
 		if !ok {
 			continue
 		}
 		seen[f.dedupeKey] = true
-		if seenTitles != nil {
-			seenTitles[key] = true
-		}
 		*into = append(*into, Candidate{
 			Token: s.signer.Sign(Pick{Production: production, Source: f.source, URL: f.fullURL,
 				Title: f.title, Credit: f.credit, License: f.license, Landing: f.landing}),
@@ -157,14 +161,29 @@ func (s *Searcher) take(ctx context.Context, production string, list []found, in
 	}
 }
 
-// thumbnail fetches a small JPEG or PNG and returns it as a data: URL.
+func hasTitle(cs []Candidate, title string) bool {
+	if title == "" {
+		return false
+	}
+	for _, c := range cs {
+		if strings.EqualFold(c.Title, title) {
+			return true
+		}
+	}
+	return false
+}
+
+// thumbnail fetches a small JPEG, PNG or WebP within its own deadline and
+// returns it as a data: URL.
 func (s *Searcher) thumbnail(ctx context.Context, u string) (string, bool) {
+	ctx, cancel := context.WithTimeout(ctx, s.thumbTimeout)
+	defer cancel()
 	body, _, err := s.fetch.Get(ctx, u, MaxThumbBytes)
 	if err != nil {
 		return "", false
 	}
 	mime := http.DetectContentType(body)
-	if mime != "image/jpeg" && mime != "image/png" {
+	if mime != "image/jpeg" && mime != "image/png" && mime != "image/webp" {
 		return "", false
 	}
 	return "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(body), true

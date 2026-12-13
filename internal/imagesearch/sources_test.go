@@ -44,13 +44,17 @@ func TestLicenseLabel(t *testing.T) {
 }
 
 func TestHTTPSOnly(t *testing.T) {
+	allowAnyPort = false
+	defer func() { allowAnyPort = true }()
 	for in, want := range map[string]string{
-		"https://example.org/a":   "https://example.org/a",
-		"http://example.org/a":    "",
-		"javascript:alert(1)":     "",
-		"https:///nohost":         "",
-		"https://u:p@example.org": "",
-		"":                        "",
+		"https://example.org/a":      "https://example.org/a",
+		"http://example.org/a":       "",
+		"javascript:alert(1)":        "",
+		"https:///nohost":            "",
+		"https://u:p@example.org":    "",
+		"":                           "",
+		"https://example.org:443/a":  "https://example.org:443/a",
+		"https://example.org:8443/a": "",
 	} {
 		if got := httpsOnly(in); got != want {
 			t.Errorf("httpsOnly(%q) = %q, want %q", in, got, want)
