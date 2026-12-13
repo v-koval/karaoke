@@ -7,13 +7,14 @@ import httpx
 import pytest
 
 from karaoke_worker import pipeline
-from karaoke_worker.adapters import demucs, mr_mt3
+from karaoke_worker.adapters import basic_pitch, beat_this, demucs, drum_bands, mr_mt3
 from karaoke_worker.adapters.base import StageError
 from karaoke_worker.adapters.ffmpeg import IngestResult
 from karaoke_worker.api_client import ApiClient, ClientConfig, Job, LeaseLost
 from karaoke_worker.contracts import contract_json_dumps
 from karaoke_worker.main import Dispatcher, HandlerResult, JobContext, default_handlers
 from karaoke_worker.pipeline import Settings, artifact_key
+from karaoke_worker.score import beatgrid, stem_presets
 from karaoke_worker.score.model_midi import note_sequence_to_midi_bytes
 
 PROD = "e0af75c1-b57f-4a24-b2ff-a0f775aaf37f"
@@ -1046,3 +1047,223 @@ def test_separate_reuse_rejects_legacy_four_stem_output_of_the_six_stem_model(cl
     _, result = run("separate", client, settings, job)
     assert len(fake_separate.calls) == 2
     assert {k for k in result.output if k != "model"} == set(demucs.SIX_STEMS)
+
+
+# ---- transcribe_score: stem_ensemble ----
+
+REAL_BEAT_TRACK = beat_this.track
+ENSEMBLE_PARAMS = {"demucs_model": "htdemucs_6s", "whisper_model": "small", "score_transcriber": "stem_ensemble"}
+ENSEMBLE_PITCH = {"bass": 40, "guitar": 64, "piano": 60, "other": 67, "vocals": 72}
+
+
+@pytest.fixture
+def separated6(client, settings, ingested, fake_separate):
+    job = make_job("separate", input_hash="ce" * 32,
+                   input={"source_key": SOURCE_KEY, "ingest": {"working_wav": ingested, "duration_ms": 2000}},
+                   parameters={"demucs_model": "htdemucs_6s"})
+    _, result = run("separate", client, settings, job)
+    return ingested, result.output
+
+
+@pytest.fixture
+def fake_ensemble(monkeypatch):
+    calls = {"bp": [], "beats": [], "drums": []}
+
+    def transcribe(stem, out_dir, *, timeout, cancel_event, options=None):
+        out_dir = Path(out_dir)
+        out_dir.mkdir(parents=True)
+        calls["bp"].append((Path(stem).read_bytes(), options, timeout, cancel_event))
+        midi = out_dir / "x_basic_pitch.mid"
+        midi.write_bytes(b"MThd" + Path(stem).read_bytes())
+        return midi
+
+    def read_notes(midi, *, duration_ms):
+        name = Path(midi).read_bytes()[len(b"MThdRIFF "):].decode()
+        return [{"pitch": ENSEMBLE_PITCH[name], "start_ms": 1020, "duration_ms": 300, "velocity": 90}], []
+
+    def track(working, out_dir, cache_dir, **kwargs):
+        calls["beats"].append((Path(working).read_bytes(), Path(cache_dir), kwargs))
+        return beat_this.Beats([0, 500, 1000, 1500], [0])
+
+    def drums(path, *, duration_ms):
+        calls["drums"].append((Path(path).read_bytes(), duration_ms))
+        return [{"pitch": 38, "start_ms": 510, "duration_ms": 80, "velocity": 100}]
+
+    monkeypatch.setattr(basic_pitch, "transcribe", transcribe)
+    monkeypatch.setattr(basic_pitch, "read_notes", read_notes)
+    monkeypatch.setattr(basic_pitch, "version", lambda: "0.4.0")
+    monkeypatch.setattr(beat_this, "track", track)
+    monkeypatch.setattr(beat_this, "version", lambda: "1.1.0")
+    monkeypatch.setattr(drum_bands, "drum_notes", drums)
+    return calls
+
+
+def test_stem_ensemble_builds_six_tracks_on_the_beat_grid(client, storage, settings, separated6, fake_ensemble):
+    ctx, result = run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    out = result.output
+    assert out["score_transcriber"] == "stem_ensemble" and out["track_count"] == 6
+    score = json.loads(storage.objects[out["score"]["storage_key"]])
+    by_name = {t["name"]: t for t in score["tracks"]}
+    assert by_name["Guitar"]["notes"][0]["start_ms"] == 1000        # quantized (20 ms off a 125 ms step)
+    assert by_name["Vocal melody (reference)"]["notes"][0]["start_ms"] == 1020  # vocals never quantized
+    assert by_name["Drums"]["notes"][0]["start_ms"] == 500
+    assert score["tempos"] == [{"time_ms": 0, "bpm": 120.0}]
+    assert out["tempo_bpm"] == 120.0
+    assert {o.describe().get("maximum_frequency") for _, o, _, _ in fake_ensemble["bp"]} >= {400.0, 1400.0, 4200.0}
+    assert [b for b, *_ in fake_ensemble["bp"]] == [b"RIFF " + n.encode() for n in pipeline.ENSEMBLE_STEMS]
+    assert all(t == settings.basic_pitch_timeout and c is ctx.lease_lost for _, _, t, c in fake_ensemble["bp"])
+    raw = sorted(a["storage_key"].rsplit("/", 1)[1] for a in result.assets if a["kind"] == "transcriber_midi")
+    assert raw == ["bass.raw.mid", "guitar.raw.mid", "other.raw.mid", "piano.raw.mid", "vocals.raw.mid"]
+    assert out["model"]["stem_presets"]["version"] == 1 and out["model"]["beat_this"]["checkpoint"] == "final0"
+    assert out["model"]["drum_bands"] == drum_bands.describe() and out["model"]["beatgrid"] == beatgrid.describe()
+    assert out["drum_onsets"] == 1 and out["quantized_notes"] == 4
+    assert fake_ensemble["drums"] == [(b"RIFF drums", 2000)]
+    working, cache_dir, kwargs = fake_ensemble["beats"][0]
+    assert working == b"RIFF normalized" and cache_dir == settings.beat_this_cache_dir
+    assert kwargs == {"duration_ms": 2000, "timeout": settings.beat_this_timeout,
+                      "download_timeout": settings.beat_this_download_timeout, "cancel_event": ctx.lease_lost}
+    assert isinstance(out["resources"]["elapsed_ms"], int) and out["resources"]["peak_rss_bytes"] is None
+    assert storage.checkpoints[-1]["progress"] == 90
+    assert list(settings.workspace_root.iterdir()) == []
+    contract_json_dumps(out)
+
+
+def test_stem_ensemble_requires_six_stem_demucs(client, settings, separated, fake_ensemble):
+    with pytest.raises(StageError) as err:
+        run("transcribe_score", client, settings,
+            score_job(separated, parameters={**ENSEMBLE_PARAMS, "demucs_model": "htdemucs"}))
+    assert (err.value.code, err.value.retryable) == ("invalid_parameter", False)
+    assert fake_ensemble["bp"] == [] and fake_ensemble["beats"] == []
+
+
+def test_stem_ensemble_without_beats_uses_one_tempo_and_warns(client, storage, settings, separated6, fake_ensemble,
+                                                              fake_rhythm, monkeypatch):
+    monkeypatch.setattr(beat_this, "track", lambda *a, **k: beat_this.Beats([700], [700]))
+    _, result = run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    score = json.loads(storage.objects[result.output["score"]["storage_key"]])
+    assert score["tempos"] == [{"time_ms": 0, "bpm": 128.0}]
+    assert "beats_insufficient" in [w["code"] for w in result.warnings]
+    tracks = {t["name"]: t for t in score["tracks"]}
+    assert tracks["Guitar"]["notes"][0]["start_ms"] == 1020 and tracks["Drums"]["notes"][0]["start_ms"] == 510
+    assert fake_rhythm.tempo_calls == [b"RIFF normalized"] and result.output["quantized_notes"] == 0
+
+
+@pytest.mark.parametrize("name", ["piano", "guitar"])
+def test_stem_ensemble_missing_six_stem_artifact_is_stem_missing(client, settings, separated6, fake_ensemble, name):
+    job = score_job(separated6, parameters=ENSEMBLE_PARAMS)
+    job.input["separate"] = {k: v for k, v in job.input["separate"].items() if k != name}
+    with pytest.raises(StageError) as err:
+        run("transcribe_score", client, settings, job)
+    assert (err.value.code, err.value.retryable) == ("stem_missing", False)
+    assert fake_ensemble["bp"] == [] and fake_ensemble["beats"] == []
+
+
+def test_stem_ensemble_missing_base_stem_stays_invalid_input(client, settings, separated6, fake_ensemble):
+    job = score_job(separated6, parameters=ENSEMBLE_PARAMS)
+    job.input["separate"] = {k: v for k, v in job.input["separate"].items() if k != "bass"}
+    with pytest.raises(StageError) as err:
+        run("transcribe_score", client, settings, job)
+    assert err.value.code == "invalid_input"
+
+
+def test_classic_basic_pitch_ignores_six_stem_inputs(client, settings, separated6, fake_bp, fake_rhythm, fake_ensemble):
+    _, result = run("transcribe_score", client, settings, score_job(separated6))
+    assert result.output["score_transcriber"] == "basic_pitch" and result.output["track_count"] == 4
+    assert len(fake_bp.calls) == 3 and fake_ensemble["bp"] == [] and fake_ensemble["beats"] == []
+    assert fake_ensemble["drums"] == [] and "drum_onsets" not in result.output
+
+
+def test_stem_ensemble_reuse_requires_same_presets_classifier_and_grid(client, settings, separated6, fake_ensemble,
+                                                                      monkeypatch):
+    job = score_job(separated6, parameters=ENSEMBLE_PARAMS)
+    _, first = run("transcribe_score", client, settings, job)
+    assert pipeline._score_expect(job, settings) == {"score_transcriber": "stem_ensemble", "model": first.output["model"]}
+    _, again = run("transcribe_score", client, settings, job)
+    assert len(fake_ensemble["beats"]) == 1 and again.output == first.output
+
+    monkeypatch.setattr(stem_presets, "STEM_PRESETS_VERSION", 2)
+    run("transcribe_score", client, settings, job)
+    assert len(fake_ensemble["beats"]) == 2
+    monkeypatch.setattr(drum_bands, "describe", lambda: {"version": 3})
+    run("transcribe_score", client, settings, job)
+    assert len(fake_ensemble["beats"]) == 3
+    monkeypatch.setattr(beatgrid, "SNAP_FRACTION", 0.2)
+    run("transcribe_score", client, settings, job)
+    assert len(fake_ensemble["beats"]) == 4
+    run("transcribe_score", client, settings, job)
+    assert len(fake_ensemble["beats"]) == 4
+
+
+def test_stem_ensemble_never_reuses_a_classic_result(client, settings, separated6, fake_bp, fake_rhythm, fake_ensemble):
+    run("transcribe_score", client, settings,
+        score_job(separated6, parameters={**ENSEMBLE_PARAMS, "score_transcriber": "basic_pitch"}))
+    _, result = run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    assert result.output["score_transcriber"] == "stem_ensemble" and len(fake_ensemble["beats"]) == 1
+
+
+def test_stem_ensemble_without_beat_this_fails_without_fallback(client, storage, settings, separated6, fake_bp,
+                                                                fake_rhythm, fake_ensemble, monkeypatch):
+    job = score_job(separated6, parameters=ENSEMBLE_PARAMS)
+    run("transcribe_score", client, settings, job)
+    puts = len(storage.puts)
+    monkeypatch.setattr(beat_this, "track", REAL_BEAT_TRACK)
+    monkeypatch.setattr(beat_this, "version", lambda: None)
+    assert pipeline._score_expect(job, settings) is None  # never reuses without the pinned package
+    with pytest.raises(StageError) as err:
+        run("transcribe_score", client, settings, job)
+    assert (err.value.code, err.value.retryable) == ("model_unavailable", False)
+    assert len(fake_ensemble["bp"]) == 5 and fake_bp.calls == [] and fake_rhythm.drum_calls == []
+    assert len(storage.puts) == puts
+
+
+def test_stem_ensemble_propagates_beat_tracking_errors(client, settings, separated6, fake_ensemble, monkeypatch):
+    def failed(*a, **k):
+        raise StageError("model_integrity", "checkpoint mismatch", False)
+    monkeypatch.setattr(beat_this, "track", failed)
+    with pytest.raises(StageError) as err:
+        run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    assert err.value.code == "model_integrity" and fake_ensemble["bp"] == []
+
+
+def test_stem_ensemble_warnings_keep_one_stem_prefix(client, settings, separated6, fake_ensemble, monkeypatch):
+    def read_notes(midi, *, duration_ms):
+        name = Path(midi).read_bytes()[len(b"MThdRIFF "):].decode()
+        if name == "other":  # the other preset drops velocities under 25
+            return [{"pitch": 67, "start_ms": 1020, "duration_ms": 300, "velocity": 10}], []
+        return [], ([{"code": "notes_rejected", "message": "1 note dropped"}] if name == "guitar" else [])
+    monkeypatch.setattr(basic_pitch, "read_notes", read_notes)
+    _, result = run("transcribe_score", client, settings, score_job(separated6, parameters=ENSEMBLE_PARAMS))
+    messages = {w["code"]: w["message"] for w in result.warnings}
+    assert messages["notes_rejected"] == "guitar stem: 1 note dropped"
+    assert messages["notes_filtered"] == "other stem: 1 note(s) removed by the other preset"
+    assert [w["code"] for w in result.warnings].count("notes_empty") == 5  # near-silent stems are empty tracks
+
+
+def test_stem_ensemble_lost_lease_stops_between_stems(client, storage, settings, separated6, fake_ensemble, monkeypatch):
+    handler = pipeline.make_handlers(settings, transcriber=object())["transcribe_score"]
+    ctx = JobContext(job=score_job(separated6, parameters=ENSEMBLE_PARAMS), client=client)
+    fake = basic_pitch.transcribe
+
+    def lose(stem, out_dir, **kwargs):
+        midi = fake(stem, out_dir, **kwargs)
+        ctx.lease_lost.set()
+        return midi
+    monkeypatch.setattr(basic_pitch, "transcribe", lose)
+    with pytest.raises(LeaseLost):
+        handler(ctx)
+    assert len(fake_ensemble["bp"]) == 1 and fake_ensemble["drums"] == []
+    assert not any("transcribe_score" in k for k in storage.puts)
+
+
+def test_settings_accept_stem_ensemble(tmp_path):
+    s = Settings.from_env({"SCORE_TRANSCRIBER": "stem_ensemble", "DEMUCS_MODEL": "htdemucs_6s",
+                           "KARAOKE_BEAT_THIS_TIMEOUT_S": "90", "KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S": "20",
+                           "KARAOKE_BEAT_THIS_CACHE_DIR": str(tmp_path)})
+    assert s.score_transcriber == "stem_ensemble"
+    assert (s.beat_this_timeout, s.beat_this_download_timeout, s.beat_this_cache_dir) == (90.0, 20.0, tmp_path)
+    d = Settings()
+    assert (d.beat_this_timeout, d.beat_this_download_timeout, d.beat_this_cache_dir) == (1800.0, 300.0, Path("/models/beat-this"))
+    for env in ({"SCORE_TRANSCRIBER": "stem_ensemble"}, {"SCORE_TRANSCRIBER": "stem_ensemble", "DEMUCS_MODEL": "htdemucs"},
+                {"KARAOKE_BEAT_THIS_TIMEOUT_S": "0"}, {"KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S": "nan"}):
+        with pytest.raises(SystemExit):
+            Settings.from_env(env)

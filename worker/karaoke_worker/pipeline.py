@@ -26,6 +26,21 @@ Each job runs in its own temporary workspace (removed even on failure):
   ``score_transcriber``, full model provenance and resources, plus optional
   ``model_midi``; reuse requires the complete identity to match and is disabled
   when Basic Pitch (or selected MR-MT3) is unavailable.
+* ``score_transcriber=stem_ensemble`` (explicit only, never a fallback; needs
+  ``demucs_model=htdemucs_6s``, else ``invalid_parameter``, and a missing piano
+  or guitar stem fails with ``stem_missing``) tracks beats on ``working.wav``
+  with pinned Beat This!, derives a tempo map and a sixteenth grid
+  (:mod:`karaoke_worker.score.beatgrid`), runs Basic Pitch with per-stem presets
+  (:mod:`karaoke_worker.score.stem_presets`) on bass, guitar, piano, other and
+  vocals (raw MIDI uploaded as ``<stem>.raw.mid``, kind ``transcriber_midi``)
+  and classifies drum hits of the drums stem in house
+  (:mod:`karaoke_worker.adapters.drum_bands`). Pitched stems except vocals,
+  and the drum onsets, are gently quantized; with fewer than two beats the
+  librosa tempo is used, nothing is quantized and ``beats_insufficient`` is
+  warned. It writes the six-track ``ensemble`` layout with the tempo map and
+  adds ``drum_onsets`` (raw classifier hits) and ``quantized_notes`` to the
+  output; its reuse identity also covers Beat This!, the presets, the drum
+  classifier and the grid.
 
 An artifact is ``{"kind", "storage_key", "mime", "size_bytes", "sha256"}``.
 Keys are deterministic: ``productions/{production}/working/{stage}/
@@ -57,12 +72,12 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from . import lyrics, render
-from .adapters import basic_pitch, demucs, ffmpeg, mr_mt3, rhythm, whisper
+from .adapters import basic_pitch, beat_this, demucs, drum_bands, ffmpeg, mr_mt3, rhythm, whisper
 from .adapters.base import StageError
 from .api_client import StorageError
 from .contracts import contract_json_dumps
 from .main import Handler, HandlerResult, JobContext
-from .score import builder, model_draft
+from .score import beatgrid, builder, model_draft, stem_presets
 
 log = logging.getLogger("karaoke_worker.pipeline")
 
@@ -71,6 +86,9 @@ MANIFEST_VERSION = 1
 LYRICS_NAME = "lyrics.json"
 SCORE_BUILDER_VERSION = 2
 SCORE_STEMS = ("bass", "other", "vocals")  # transcribed by Basic Pitch; drums come from onsets
+TRANSCRIBERS = ("basic_pitch", "mr_mt3", "stem_ensemble")
+ENSEMBLE_STEMS = ("bass", "guitar", "piano", "other", "vocals")  # Basic Pitch; drums come from drum_bands
+ENSEMBLE_DEMUCS_MODEL = "htdemucs_6s"
 SCORE_MIMES = {"score": "application/json", "midi": "audio/midi", "musicxml": "application/vnd.recordare.musicxml+xml"}
 ARTIFACT_KEYS = ("kind", "storage_key", "mime", "size_bytes", "sha256")
 
@@ -96,6 +114,9 @@ class Settings:
     mr_mt3_timeout: float = 7200.0
     mr_mt3_download_timeout: float = 300.0
     mr_mt3_cache_dir: Path = Path("/models/mr-mt3")
+    beat_this_timeout: float = 1800.0
+    beat_this_download_timeout: float = 300.0
+    beat_this_cache_dir: Path = Path("/models/beat-this")
     fluidsynth_timeout: float = 1800.0
     other_program: int = 0  # GM program of the "Other" score track
     workspace_root: Path | None = None  # None: the system temporary directory
@@ -126,9 +147,12 @@ class Settings:
         except StageError:
             raise SystemExit("WHISPER_MODEL must be a faster-whisper model size name") from None
         score_transcriber = env.get("SCORE_TRANSCRIBER") or cls.score_transcriber
-        if score_transcriber not in ("basic_pitch", "mr_mt3"):
-            raise SystemExit("SCORE_TRANSCRIBER must be basic_pitch or mr_mt3")
+        if score_transcriber not in TRANSCRIBERS:
+            raise SystemExit("SCORE_TRANSCRIBER must be basic_pitch, mr_mt3 or stem_ensemble")
+        if score_transcriber == "stem_ensemble" and model != ENSEMBLE_DEMUCS_MODEL:
+            raise SystemExit("SCORE_TRANSCRIBER=stem_ensemble requires DEMUCS_MODEL=htdemucs_6s")
         mr_mt3_cache_dir = env.get("KARAOKE_MR_MT3_CACHE_DIR")
+        beat_this_cache_dir = env.get("KARAOKE_BEAT_THIS_CACHE_DIR")
         other_program = env.get("KARAOKE_OTHER_PROGRAM") or "0"
         if not re.fullmatch(r"[0-9]{1,3}", other_program) or int(other_program) > 127:
             raise SystemExit("KARAOKE_OTHER_PROGRAM must be a General MIDI program number 0-127")
@@ -148,6 +172,9 @@ class Settings:
             mr_mt3_timeout=positive("KARAOKE_MR_MT3_TIMEOUT_S", cls.mr_mt3_timeout, float),
             mr_mt3_download_timeout=positive("KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S", cls.mr_mt3_download_timeout, float),
             mr_mt3_cache_dir=Path(mr_mt3_cache_dir) if mr_mt3_cache_dir else cls.mr_mt3_cache_dir,
+            beat_this_timeout=positive("KARAOKE_BEAT_THIS_TIMEOUT_S", cls.beat_this_timeout, float),
+            beat_this_download_timeout=positive("KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S", cls.beat_this_download_timeout, float),
+            beat_this_cache_dir=Path(beat_this_cache_dir) if beat_this_cache_dir else cls.beat_this_cache_dir,
             fluidsynth_timeout=positive("KARAOKE_FLUIDSYNTH_TIMEOUT_S", cls.fluidsynth_timeout, float),
             other_program=int(other_program),
             workspace_root=Path(root) if root else None,
@@ -313,7 +340,12 @@ class _Stage:
 
 def _run(stage_name: str, body: Callable[[_Stage], HandlerResult], settings: Settings, ctx: JobContext,
          expect: Callable[[Any, Settings], Mapping[str, Any] | None] | None = None) -> HandlerResult:
-    """Run one stage; ``expect`` gives the output fields reuse must match, or None to never reuse."""
+    """Run one stage, reusing a verified stored result when allowed.
+
+    ``expect`` (when given) returns the output fields a stored result must
+    match, or None to always recompute. Without ``expect`` any verified stored
+    result is reused (no parameter constraints).
+    """
     ctx.check()
     expected: Mapping[str, Any] | None = {}
     if expect is not None:
@@ -431,13 +463,19 @@ def _score_transcriber(job: Any, settings: Settings) -> str:
     selected = job.parameters.get("score_transcriber")
     if selected is None or selected == "":
         return "basic_pitch"
-    if selected not in ("basic_pitch", "mr_mt3"):
-        raise StageError("invalid_parameter", "score_transcriber must be basic_pitch or mr_mt3", False)
+    if selected not in TRANSCRIBERS:
+        raise StageError("invalid_parameter", "score_transcriber must be basic_pitch, mr_mt3 or stem_ensemble", False)
+    if selected == "stem_ensemble" and (job.parameters.get("demucs_model") or settings.demucs_model) != ENSEMBLE_DEMUCS_MODEL:
+        raise StageError("invalid_parameter", "stem_ensemble requires demucs_model htdemucs_6s", False)
     return selected
 
 
 def _score_model(settings: Settings, transcriber: str) -> dict[str, Any]:
-    """Everything besides the input that decides the score: tool versions and layout."""
+    """Everything besides the input that decides the score: tool versions, settings and layout."""
+    if transcriber == "stem_ensemble":
+        return {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "score_builder": SCORE_BUILDER_VERSION,
+                "layout": "ensemble", "beat_this": beat_this.provenance(), "stem_presets": stem_presets.describe(),
+                "drum_bands": drum_bands.describe(), "beatgrid": beatgrid.describe()}
     model = {"basic_pitch": basic_pitch.version(), "librosa": rhythm_version(), "other_program": settings.other_program,
              "score_builder": SCORE_BUILDER_VERSION}
     if transcriber == "mr_mt3":
@@ -461,23 +499,78 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     duration_ms = ingest_out.get("duration_ms")
     if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
         raise StageError("invalid_input", "transcribe_score input has no positive ingest duration_ms", False)
-    # Deliberately only the four base stems: piano and guitar never feed transcription.
-    inputs = {"working": ingest_out.get("working_wav"), **{name: separate_out.get(name) for name in demucs.STEMS}}
+    transcriber = _score_transcriber(job, settings)
+    # Only stem_ensemble reads piano and guitar; the other transcribers use the four base stems.
+    stem_names = demucs.stems_for(ENSEMBLE_DEMUCS_MODEL) if transcriber == "stem_ensemble" else demucs.STEMS
+    inputs = {"working": ingest_out.get("working_wav"), **{name: separate_out.get(name) for name in stem_names}}
     for name, artifact in inputs.items():
         if not (_is_artifact(artifact) and _safe_working_key(artifact["storage_key"], job.production_id)):
+            if name not in demucs.STEMS and name != "working":
+                raise StageError("stem_missing", f"transcribe_score input has no valid {name} stem", False)
             raise StageError("invalid_input", f"transcribe_score input has no valid {name} artifact", False)
-    transcriber = _score_transcriber(job, settings)
     model = _score_model(settings, transcriber)
     local = {name: _verified(stage, artifact, f"{name}.wav", "working audio" if name == "working" else f"{name} stem")
              for name, artifact in inputs.items()}
     stage.checkpoint(10)
 
     warnings: list[dict] = []
-    tempo_bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
-    warnings += tempo_warnings
-    stage.checkpoint(20)
-    raw_asset = None
-    if transcriber == "mr_mt3":
+    raw_assets: list[dict] = []
+    extra_output: dict[str, Any] = {}
+    if transcriber == "stem_ensemble":
+        beats = beat_this.track(local["working"], stage.ws / "beat_this", settings.beat_this_cache_dir,
+                                duration_ms=duration_ms, timeout=settings.beat_this_timeout,
+                                download_timeout=settings.beat_this_download_timeout, cancel_event=stage.ctx.lease_lost)
+        stage.ctx.check()
+        lines = None
+        if len(beats.beats_ms) >= 2:  # downbeats alone never make a grid
+            try:
+                tempos = beatgrid.tempo_map(beats.beats_ms)
+                lines = beatgrid.grid_lines(beats.beats_ms, duration_ms)
+            except ValueError:
+                raise StageError("invalid_output", "Beat This! beats do not form a usable beat grid", False) from None
+        else:
+            bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
+            tempos = [{"time_ms": 0, "bpm": bpm}]
+            warnings += tempo_warnings
+            warnings.append({"code": "beats_insufficient",
+                             "message": "Beat This! found fewer than two beats; one tempo, no quantization"})
+        tempo_bpm = tempos[0]["bpm"]
+        stage.checkpoint(20)
+        stem_notes: dict[str, list[dict]] = {}
+        quantized = 0
+        for i, name in enumerate(ENSEMBLE_STEMS):
+            preset = stem_presets.PRESETS[name]
+            midi = basic_pitch.transcribe(local[name], stage.ws / "basic_pitch" / name, timeout=settings.basic_pitch_timeout,
+                                          cancel_event=stage.ctx.lease_lost, options=preset.options)
+            stage.ctx.check()
+            notes, stem_warnings = basic_pitch.read_notes(midi, duration_ms=duration_ms)
+            warnings += [{"code": w["code"], "message": f"{name} stem: {w['message']}"} for w in stem_warnings]
+            raw_assets.append(stage.upload(f"{name}.raw.mid", midi, "audio/midi", "transcriber_midi"))
+            notes, preset_warnings = stem_presets.apply(name, notes)  # its messages already name the stem
+            warnings += preset_warnings
+            if lines is not None and preset.quantize:
+                notes, moved = beatgrid.quantize_notes(notes, lines, beatgrid.SNAP_FRACTION, duration_ms=duration_ms)
+                quantized += moved
+            stem_notes[name] = notes
+            stage.checkpoint(25 + 10 * i)
+        stage.ctx.check()
+        drums = drum_bands.drum_notes(local["drums"], duration_ms=duration_ms)
+        stage.ctx.check()
+        extra_output = {"drum_onsets": len(drums), "quantized_notes": quantized}
+        if lines is not None:
+            drums = beatgrid.quantize_onsets(drums, lines, beatgrid.DRUM_SNAP_FRACTION, duration_ms=duration_ms)
+        stem_notes["drums"] = drums
+        try:
+            score, score_warnings = builder.build_score(seed=job.input_hash, duration_ms=duration_ms, tempo_bpm=tempo_bpm,
+                                                        stem_notes=stem_notes, layout="ensemble", tempos=tempos)
+            paths = builder.write_exports(score, stage.ws / "exports")
+        except ValueError:
+            raise StageError("invalid_output", "The ensemble score does not satisfy the score contract", False) from None
+        warnings += score_warnings
+    elif transcriber == "mr_mt3":
+        tempo_bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
+        warnings += tempo_warnings
+        stage.checkpoint(20)
         candidate = mr_mt3.transcribe(local["working"], stage.ws / "mr_mt3", settings.mr_mt3_cache_dir,
                                       timeout=settings.mr_mt3_timeout, download_timeout=settings.mr_mt3_download_timeout,
                                       cancel_event=stage.ctx.lease_lost)
@@ -502,11 +595,16 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
             raise StageError("invalid_output", "The MR-MT3 score does not satisfy the score contract", False) from None
         warnings += score_warnings
         raw_asset = stage.upload("mr_mt3.mid", candidate.midi, "audio/midi", "transcriber_midi")
+        raw_assets.append(raw_asset)
+        extra_output = {"model_midi": raw_asset}
         stage.checkpoint(75, [raw_asset])
         resources = {"peak_rss_bytes": candidate.metadata["peak_rss_bytes"],
                      "elapsed_ms": candidate.metadata["elapsed_ms"]}
     else:
-        stem_notes: dict[str, list[dict]] = {}
+        tempo_bpm, tempo_warnings = rhythm.estimate_tempo(local["working"])
+        warnings += tempo_warnings
+        stage.checkpoint(20)
+        stem_notes = {}
         for i, name in enumerate(SCORE_STEMS):
             notes, stem_warnings = basic_pitch.transcribe_notes(local[name], stage.ws / "basic_pitch" / name,
                                                                 duration_ms=duration_ms, timeout=settings.basic_pitch_timeout,
@@ -526,17 +624,15 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
         warnings += score_warnings
 
     artifacts = [stage.upload(builder.EXPORT_NAMES[kind], paths[kind], SCORE_MIMES[kind], kind) for kind in ("score", "midi", "musicxml")]
-    if raw_asset is not None:
-        artifacts.append(raw_asset)
+    artifacts += raw_assets
     stage.checkpoint(90, artifacts)  # warnings go only with completion, so they are recorded once
-    if transcriber == "basic_pitch":
+    if transcriber in ("basic_pitch", "stem_ensemble"):
         # Baseline timing covers the stage; MR-MT3 deliberately reports inference wall time only.
         resources = {"peak_rss_bytes": None, "elapsed_ms": round((time.monotonic() - started) * 1000)}
     output = {"score": artifacts[0], "midi": artifacts[1], "musicxml": artifacts[2], "tempo_bpm": tempo_bpm,
               "track_count": len(score["tracks"]), "note_count": sum(len(t["notes"]) for t in score["tracks"]),
-              "score_transcriber": transcriber, "model": model, "resources": resources, "warnings": warnings}
-    if raw_asset is not None:
-        output["model_midi"] = raw_asset
+              "score_transcriber": transcriber, "model": model, "resources": resources, "warnings": warnings,
+              **extra_output}
     return stage.finish(output, artifacts, warnings)
 
 
@@ -544,7 +640,8 @@ def _score_expect(job: Any, settings: Settings) -> dict[str, Any] | None:
     """Reuse only the same selected transcriber and complete pinned model identity."""
     transcriber = _score_transcriber(job, settings)
     model = _score_model(settings, transcriber)
-    if model["basic_pitch"] is None or (transcriber == "mr_mt3" and model["mt3_infer"] is None):
+    if (model["basic_pitch"] is None or (transcriber == "mr_mt3" and model["mt3_infer"] is None)
+            or (transcriber == "stem_ensemble" and model["beat_this"]["beat_this"] is None)):
         return None
     return {"score_transcriber": transcriber, "model": model}
 
