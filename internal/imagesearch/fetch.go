@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -24,8 +25,15 @@ const (
 
 var (
 	ErrTooLarge = errors.New("response too large")
-	errRefused  = errors.New("address refused")
-	cgnat       = netip.MustParsePrefix("100.64.0.0/10")
+	// ErrRefused means the dial-time policy rejected the destination address.
+	ErrRefused = errors.New("address refused")
+
+	// refusedPrefixes lists non-public ranges beyond what netip classifies,
+	// including IPv6 forms that embed an IPv4 address.
+	refusedPrefixes = parsePrefixes(
+		"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "198.18.0.0/15", "240.0.0.0/4",
+		"::/96", "64:ff9b::/96", "64:ff9b:1::/48", "2002::/16", "2001::/32", "100::/64", "2001:db8::/32",
+	)
 
 	// allowAnyPort lets tests reach httptest servers on random ports. It is set
 	// only from a _test.go file; production always requires port 443.
@@ -37,14 +45,30 @@ type StatusError struct{ Code int }
 
 func (e *StatusError) Error() string { return fmt.Sprintf("unexpected status %d", e.Code) }
 
+func parsePrefixes(ss ...string) []netip.Prefix {
+	out := make([]netip.Prefix, len(ss))
+	for i, s := range ss {
+		out[i] = netip.MustParsePrefix(s)
+	}
+	return out
+}
+
 // isPublic reports whether a dialled address is a global unicast public one.
 func isPublic(a netip.Addr) bool {
 	a = a.Unmap()
-	return a.IsGlobalUnicast() && !a.IsPrivate() && !a.IsLoopback() && !a.IsLinkLocalUnicast() &&
-		!(a.Is4() && cgnat.Contains(a)) && a != netip.IPv4Unspecified()
+	if !a.IsGlobalUnicast() || a.IsPrivate() || a.IsLoopback() || a.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, p := range refusedPrefixes {
+		if p.Contains(a) {
+			return false
+		}
+	}
+	return true
 }
 
 // Fetcher is a private HTTPS client: no proxy, no cookies, public addresses only.
+// It is safe for concurrent use.
 type Fetcher struct {
 	client    *http.Client
 	transport *http.Transport
@@ -56,7 +80,7 @@ func NewFetcher() *Fetcher {
 	dialer := &net.Dialer{Timeout: 10 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
 		ap, err := netip.ParseAddrPort(address)
 		if err != nil || !f.allowAddr(ap.Addr()) {
-			return errRefused
+			return ErrRefused
 		}
 		return nil
 	}}
@@ -71,6 +95,7 @@ func NewFetcher() *Fetcher {
 	}
 	f.client = &http.Client{Transport: f.transport, Timeout: 20 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			req.Header.Del("Referer") // the previous URL carries the search query
 			if len(via) > MaxRedirects {
 				return errors.New("too many redirects")
 			}
@@ -89,6 +114,9 @@ func checkURL(u *url.URL) error {
 
 // Get fetches rawURL and returns at most limit bytes; a longer body is ErrTooLarge.
 func (f *Fetcher) Get(ctx context.Context, rawURL string, limit int64) ([]byte, string, error) {
+	if limit <= 0 || limit == math.MaxInt64 {
+		return nil, "", errors.New("invalid limit")
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, "", errors.New("invalid URL")
@@ -103,11 +131,21 @@ func (f *Fetcher) Get(ctx context.Context, rawURL string, limit int64) ([]byte, 
 	req.Header.Set("User-Agent", UserAgent)
 	resp, err := f.client.Do(req)
 	if err != nil {
-		return nil, "", errors.New("request failed") // never wrap: url.Error carries the URL
+		// never wrap: url.Error carries the URL
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if errors.Is(err, ErrRefused) {
+			return nil, "", ErrRefused
+		}
+		return nil, "", errors.New("request failed")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, "", &StatusError{Code: resp.StatusCode}
+	}
+	if resp.ContentLength > limit {
+		return nil, "", ErrTooLarge
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {

@@ -43,7 +43,11 @@ type Signer struct {
 	now func() time.Time
 }
 
+// NewSigner panics when the key is shorter than 32 bytes.
 func NewSigner(key []byte, now func() time.Time) *Signer {
+	if len(key) < 32 {
+		panic("imagesearch: signing key must be at least 32 bytes")
+	}
 	if now == nil {
 		now = time.Now
 	}
