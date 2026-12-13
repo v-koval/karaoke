@@ -20,9 +20,8 @@ export function ProductionPage() {
   // The newest state reported by progress polling. It is kept apart from the
   // initially loaded production; a slower initial response never overwrites
   // a newer polled status (see newestStatus).
-  const [live, setLive] = useState<{ status: string; updatedAt?: string } | null>(null)
+  const [live, setLive] = useState<{ status: string; updatedAt?: string; reprocessFailed?: boolean } | null>(null)
   const [progressKey, setProgressKey] = useState(0)
-  const [reprocessFailed, setReprocessFailed] = useState(false)
   const isStaff = auth?.state.status === 'authenticated' && STAFF_ROLES.includes(auth.state.user.role)
 
   useEffect(() => {
@@ -44,6 +43,7 @@ export function ProductionPage() {
   // The initial read and progress polling race; the newer production state
   // (by updated_at) wins, and polling wins ties and unknown timestamps.
   const status = newestStatus(production, live)
+  const reprocessFailed = !!live?.reprocessFailed
 
   return (
     <div className="page">
@@ -61,12 +61,16 @@ export function ProductionPage() {
           </p>
           {EDITABLE.has(status) && (
             <p className="card notice" role="note">
-              {status === 'needs_editing' ? (reprocessFailed ? 'Повторная обработка не удалась, текущая версия сохранена. ' : 'Черновик готов к редактированию. ') : ''}
+              {reprocessFailed
+                ? 'Повторная обработка не удалась, текущая версия сохранена. '
+                : status === 'needs_editing'
+                  ? 'Черновик готов к редактированию. '
+                  : ''}
               <Link to={`/productions/${encodeURIComponent(production.id)}/editor`}>Открыть редактор</Link>
             </p>
           )}
           {production.source_id && isStaff && (
-            <ReprocessPanel productionId={production.id} onStarted={() => setProgressKey((k) => k + 1)} />
+            <ReprocessPanel key={production.id} published={status === 'published'} productionId={production.id} onStarted={() => setProgressKey((k) => k + 1)} />
           )}
         </>
       )}
@@ -75,8 +79,7 @@ export function ProductionPage() {
           key={progressKey}
           productionId={id}
           onStatus={(s, updatedAt, failed) => {
-            setLive({ status: s, updatedAt })
-            setReprocessFailed(!!failed)
+            setLive({ status: s, updatedAt, reprocessFailed: !!failed })
           }}
         />
       )}

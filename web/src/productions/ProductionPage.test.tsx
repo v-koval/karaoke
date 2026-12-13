@@ -114,10 +114,10 @@ describe('ProductionPage', () => {
       available_at: '2026-11-25T10:00:00Z', lease_owner: null, lease_expires_at: null, heartbeat_at: null, warnings: null, error: null, output: null,
       created_at: '2026-11-25T10:00:00Z', updated_at: '2026-11-25T10:00:30Z', completed_at: '2026-11-25T10:00:30Z', ...over,
     })
-    function renderAs(role: string, sourceId: string | null, jobs: unknown[] = []) {
+    function renderAs(role: string, sourceId: string | null, jobs: unknown[] = [], status = 'needs_editing') {
       const mock = stubFetch({
         'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role } },
-        [`GET /v1/productions/${PRODUCTION}`]: { status: 200, body: { ...production('needs_editing'), source_id: sourceId } },
+        [`GET /v1/productions/${PRODUCTION}`]: { status: 200, body: { ...production(status), source_id: sourceId } },
         'GET /v1/jobs': { status: 200, body: { items: jobs } },
         'GET /v1/pipeline/options': { status: 200, body: OPTIONS },
         [`POST /v1/productions/${PRODUCTION}/reprocess`]: { status: 202, body: job({ status: 'queued' }) },
@@ -161,6 +161,20 @@ describe('ProductionPage', () => {
       expect(screen.queryByText(/Черновик готов к редактированию/)).toBeNull()
       expect(screen.getByRole('link', { name: 'Открыть редактор' })).toBeInTheDocument()
       expect(screen.queryByRole('button', { name: 'Повторить' })).toBeNull()
+    })
+
+    it('shows a failed reprocess of a published production as such, not as published at 100%', async () => {
+      renderAs('editor', 'src-1', [job({ status: 'failed', error: { code: 'worker_error', message: 'Сбой модели' } })], 'published')
+      expect(await screen.findByText('Повторная обработка не удалась, текущая версия сохранена')).toBeInTheDocument()
+      expect(screen.queryByRole('progressbar')).toBeNull()
+      expect(screen.queryByText('Опубликовано')).toBeNull()
+      expect(screen.getByRole('note')).toHaveTextContent('Повторная обработка не удалась, текущая версия сохранена.')
+    })
+
+    it('does not call a failed render_package job a failed reprocess', async () => {
+      renderAs('editor', 'src-1', [job({ kind: 'render_package', status: 'failed', error: { code: 'render_error', message: 'Сбой' } })])
+      await screen.findByRole('link', { name: 'Открыть редактор' })
+      expect(screen.queryByText('Повторная обработка не удалась, текущая версия сохранена')).toBeNull()
     })
   })
 })

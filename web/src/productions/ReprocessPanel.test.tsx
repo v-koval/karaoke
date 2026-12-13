@@ -107,4 +107,44 @@ describe('ReprocessPanel', () => {
     view.unmount()
     expect(signal?.aborted).toBe(true)
   })
+
+  it('shows loading text, and aria-controls only once the body is rendered', async () => {
+    stubFetch({ 'GET /v1/pipeline/options': () => new Promise<Response>(() => {}) })
+    render(<ReprocessPanel productionId={P} onStarted={() => {}} />)
+    const toggle = screen.getByRole('button', { name: 'Повторная обработка' })
+    await userEvent.click(toggle)
+    expect(screen.getByText('Загрузка…')).toBeInTheDocument()
+    expect(toggle).not.toHaveAttribute('aria-controls')
+  })
+
+  it('clears the error when the panel is closed', async () => {
+    stubFetch({ 'GET /v1/pipeline/options': { status: 500, body: { code: 'internal', message: 'x' } } })
+    render(<ReprocessPanel productionId={P} onStarted={() => {}} />)
+    const toggle = screen.getByRole('button', { name: 'Повторная обработка' })
+    await userEvent.click(toggle)
+    await screen.findByRole('alert')
+    await userEvent.click(toggle)
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('reconciles a stem_ensemble default with htdemucs_6s', async () => {
+    const opts = { ...OPTIONS, score_transcriber: { default: 'stem_ensemble', allowed: ['basic_pitch', 'stem_ensemble'] } }
+    stubFetch({ 'GET /v1/pipeline/options': { status: 200, body: opts } })
+    render(<ReprocessPanel productionId={P} onStarted={() => {}} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Повторная обработка' }))
+    expect(await screen.findByLabelText('Разделение (Demucs)')).toHaveValue('htdemucs_6s')
+  })
+
+  it('shows the recognized-text hint only while keeping lyrics, and the published hint only when published', async () => {
+    stubFetch({ 'GET /v1/pipeline/options': { status: 200, body: OPTIONS } })
+    const view = render(<ReprocessPanel productionId={P} onStarted={() => {}} />)
+    await userEvent.click(screen.getByRole('button', { name: 'Повторная обработка' }))
+    await screen.findByLabelText('Разделение (Demucs)')
+    expect(screen.getByText(/Распознанный текст будет доступен/)).toBeInTheDocument()
+    await userEvent.click(screen.getByLabelText('Сохранить текущий текст'))
+    expect(screen.queryByText(/Распознанный текст будет доступен/)).toBeNull()
+    expect(screen.queryByText(/Опубликованная версия останется доступной/)).toBeNull()
+    view.rerender(<ReprocessPanel productionId={P} onStarted={() => {}} published />)
+    expect(screen.getByText(/Опубликованная версия останется доступной/)).toBeInTheDocument()
+  })
 })

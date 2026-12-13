@@ -19,7 +19,7 @@ function errorText(err: unknown): string {
 }
 
 /** Manual full reprocess from the source with chosen models (editors and admins). */
-export function ReprocessPanel({ productionId, onStarted }: { productionId: string; onStarted(): void }) {
+export function ReprocessPanel({ productionId, onStarted, published = false }: { productionId: string; onStarted(): void; published?: boolean }) {
   const ids = useId()
   const bodyId = `${ids}-body`
   const [open, setOpen] = useState(false)
@@ -47,7 +47,8 @@ export function ReprocessPanel({ productionId, onStarted }: { productionId: stri
       (o) => {
         setOptions(o)
         setWhisper(o.whisper_model.default)
-        setDemucs(o.demucs_model.default)
+        const sixStems = o.score_transcriber.default === 'stem_ensemble' && o.demucs_model.allowed.includes('htdemucs_6s')
+        setDemucs(sixStems ? 'htdemucs_6s' : o.demucs_model.default)
         setScore(o.score_transcriber.default)
       },
       (err) => {
@@ -58,7 +59,7 @@ export function ReprocessPanel({ productionId, onStarted }: { productionId: stri
   }, [open, options])
 
   const toggle = () => {
-    if (!open) setError('')
+    setError('')
     setOpen(!open)
   }
 
@@ -85,14 +86,15 @@ export function ReprocessPanel({ productionId, onStarted }: { productionId: stri
 
   return (
     <section className="card reprocess-panel">
-      <button type="button" aria-expanded={open} aria-controls={open ? bodyId : undefined} onClick={toggle}>
+      <button type="button" aria-expanded={open} aria-controls={open && options ? bodyId : undefined} onClick={toggle}>
         Повторная обработка
       </button>
+      {open && !options && !error && <p className="muted">Загрузка…</p>}
       {open && options && (
         <div id={bodyId} className="reprocess-body">
           <p className="hint">
             Песня будет заново разделена, распознаны текст и ноты. Старые ревизии сохранятся. Если модели те же, что в прошлый раз, новая ревизия не
-            появится.
+            появится.{published ? ' Опубликованная версия останется доступной.' : ''}
           </p>
           <label htmlFor={`${ids}-demucs`}>Разделение (Demucs)</label>
           <select id={`${ids}-demucs`} value={demucs} onChange={(e) => setDemucs(e.target.value)}>
@@ -109,7 +111,7 @@ export function ReprocessPanel({ productionId, onStarted }: { productionId: stri
           <label>
             <input type="checkbox" checked={keep} onChange={(e) => setKeep(e.target.checked)} /> Сохранить текущий текст
           </label>
-          <p className="hint">Распознанный текст будет доступен в панели «Эталонный текст».</p>
+          {keep && <p className="hint">Распознанный текст будет доступен в панели «Эталонный текст».</p>}
           <div className="actions">
             <button type="button" className="primary" onClick={() => void start()} disabled={busy}>Запустить</button>
           </div>

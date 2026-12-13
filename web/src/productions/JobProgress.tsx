@@ -37,9 +37,9 @@ function isPolling(s: ProgressSnapshot): boolean {
   return s.status === 'processing' || s.status === 'rendering' || (!!s.job && isActiveJob(s.job))
 }
 
-/** A failed pipeline job on an editable production: a failed reprocess that left the current version in place. */
+/** A failed pipeline job on a production with a current revision (needs_editing or published): a failed reprocess that left the current version in place. */
 export function isFailedReprocess(s: ProgressSnapshot): boolean {
-  return s.status === 'needs_editing' && s.job?.status === 'failed' && PIPELINE_KINDS.includes(s.job.kind)
+  return (s.status === 'needs_editing' || s.status === 'published') && s.job?.status === 'failed' && PIPELINE_KINDS.includes(s.job.kind)
 }
 
 function actionErrorText(err: unknown): string {
