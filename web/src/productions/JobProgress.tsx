@@ -135,7 +135,9 @@ export function JobProgress({ productionId, load = loadProgress, actions = defau
       {snap && (
         <>
           {reprocessFailed ? (
-            <p className="job-status status-failed">Повторная обработка не удалась, текущая версия сохранена</p>
+            <p className="job-status status-failed">
+              {snap.status === 'published' ? 'Опубликовано · повторная обработка не удалась, текущая версия сохранена' : 'Повторная обработка не удалась, текущая версия сохранена'}
+            </p>
           ) : (
             <>
               <p className={`job-status status-${snap.status}`}>{statusLabel(snap.status, snap.progress)}</p>

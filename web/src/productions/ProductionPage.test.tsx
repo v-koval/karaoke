@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { createMemoryRouter, RouterProvider } from 'react-router-dom'
 import { describe, expect, it, vi } from 'vitest'
@@ -163,11 +163,11 @@ describe('ProductionPage', () => {
       expect(screen.queryByRole('button', { name: 'Повторить' })).toBeNull()
     })
 
-    it('shows a failed reprocess of a published production as such, not as published at 100%', async () => {
+    it('keeps saying published after a failed reprocess of a published production', async () => {
       renderAs('editor', 'src-1', [job({ status: 'failed', error: { code: 'worker_error', message: 'Сбой модели' } })], 'published')
-      expect(await screen.findByText('Повторная обработка не удалась, текущая версия сохранена')).toBeInTheDocument()
+      expect(await screen.findByText('Опубликовано · повторная обработка не удалась, текущая версия сохранена')).toBeInTheDocument()
+      expect(screen.getByText('Сбой модели')).toBeInTheDocument()
       expect(screen.queryByRole('progressbar')).toBeNull()
-      expect(screen.queryByText('Опубликовано')).toBeNull()
       expect(screen.getByRole('note')).toHaveTextContent('Повторная обработка не удалась, текущая версия сохранена.')
     })
 
@@ -175,6 +175,31 @@ describe('ProductionPage', () => {
       renderAs('editor', 'src-1', [job({ kind: 'render_package', status: 'failed', error: { code: 'render_error', message: 'Сбой' } })])
       await screen.findByRole('link', { name: 'Открыть редактор' })
       expect(screen.queryByText('Повторная обработка не удалась, текущая версия сохранена')).toBeNull()
+    })
+
+    it('does not carry a failed reprocess notice or panel message over to another production', async () => {
+      const B = '22222222-2222-4222-8222-222222222222'
+      const failed = job({ status: 'failed', error: { code: 'worker_error', message: 'Сбой модели' } })
+      stubFetch({
+        'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+        [`GET /v1/productions/${PRODUCTION}`]: { status: 200, body: { ...production('needs_editing'), source_id: 'src-1' } },
+        [`GET /v1/productions/${B}`]: { status: 200, body: { ...production('needs_editing'), id: B, title: 'Другая', source_id: 'src-2' } },
+        [`GET /v1/jobs?production_id=${PRODUCTION}`]: { status: 200, body: { items: [failed] } },
+        [`GET /v1/jobs?production_id=${B}`]: { status: 200, body: { items: [] } },
+        'GET /v1/pipeline/options': { status: 200, body: OPTIONS },
+        [`POST /v1/productions/${PRODUCTION}/reprocess`]: { status: 202, body: job({ status: 'queued' }) },
+      })
+      const router = createMemoryRouter(routes, { initialEntries: [`/productions/${PRODUCTION}`] })
+      render(<RouterProvider router={router} />)
+      expect(await screen.findByText('Повторная обработка не удалась, текущая версия сохранена')).toBeInTheDocument()
+      await userEvent.click(await screen.findByRole('button', { name: 'Повторная обработка' }))
+      await userEvent.click(await screen.findByRole('button', { name: 'Запустить' }))
+      await screen.findByText(/Повторная обработка запущена/)
+      await act(async () => { await router.navigate(`/productions/${B}`) })
+      expect(await screen.findByRole('heading', { name: 'Другая' })).toBeInTheDocument()
+      expect(screen.queryByText(/Повторная обработка не удалась/)).toBeNull()
+      expect(screen.queryByText(/Повторная обработка запущена/)).toBeNull()
+      expect(screen.getByRole('note')).toHaveTextContent('Черновик готов к редактированию')
     })
   })
 })
