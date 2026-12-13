@@ -1,12 +1,13 @@
 import { Fragment, useEffect, useId, useRef, useState } from 'react'
 import { ApiError, isAbort } from '../api/client'
+import { getRecognizedLyrics } from '../api/pipeline'
 import { lyricsSearchEnabled, searchLyrics, type LyricsCandidate } from '../api/lyricsSearch'
 import { alignReference, LOW_MATCH_RATIO, type AlignmentResult, type PreviewWord } from './lyricsAlign'
 import { REFERENCE_APPLIED, type LyricsAction, type LyricsResult } from './lyricsReducer'
 import type { Lyrics } from './types'
 
-// Reference lyrics: find (LRCLIB, only on the button, through the API) or
-// paste a text, check it against the recognized words, preview, apply as one
+// Reference lyrics: take the text recognized by the last reprocess, find it
+// (LRCLIB, only on the button, through the API) or paste a text, check it against the recognized words, preview, apply as one
 // undoable lyrics edit. The reference text itself is never stored.
 
 interface ReferencePanelProps {
@@ -68,6 +69,8 @@ export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePane
   const [checked, setChecked] = useState<Checked | null>(null)
   const searchCtrl = useRef<AbortController | null>(null)
   const statusFailed = useRef(false)
+  // undefined: not asked yet; null: none (or the request failed).
+  const [recognized, setRecognized] = useState<string | null | undefined>(undefined)
   const textRef = useRef<HTMLTextAreaElement>(null)
   const result = checked?.result ?? null
 
@@ -81,6 +84,14 @@ export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePane
     })
     return () => ctrl.abort()
   }, [open, enabled])
+  useEffect(() => {
+    if (!open || recognized !== undefined) return
+    const ctrl = new AbortController()
+    getRecognizedLyrics(productionId, ctrl.signal).then(setRecognized, (err) => {
+      if (!isAbort(err)) setRecognized(null)
+    })
+    return () => ctrl.abort()
+  }, [open, recognized, productionId])
   useEffect(() => () => searchCtrl.current?.abort(), [])
   // A preview belongs to the lyrics it was checked against.
   useEffect(() => setChecked(null), [lyrics])
@@ -148,6 +159,20 @@ export function ReferencePanel({ productionId, lyrics, dispatch }: ReferencePane
       </button>
       {open && (
         <div id={bodyId} className="reference-body">
+          {recognized && (
+            <div className="reference-recognized">
+              <button
+                type="button"
+                onClick={() => {
+                  setText(recognized)
+                  clearCheck()
+                }}
+              >
+                Распознано при повторной обработке
+              </button>
+              <p className="hint">Текст, который распознала последняя повторная обработка с сохранённым текстом</p>
+            </div>
+          )}
           {enabled && (
             <div className="reference-search">
               <button type="button" onClick={() => void search()} disabled={searching}>

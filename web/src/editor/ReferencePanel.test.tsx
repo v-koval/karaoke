@@ -10,6 +10,8 @@ import type { Lyrics } from './types'
 const PROD = '0b8f8c3e-6a7d-4f1e-9a2b-3c4d5e6f7a8b'
 const STATUS = 'GET /v1/lyrics-search/status'
 const SEARCH = `GET /v1/productions/${PROD}/lyrics-search`
+const RECOGNIZED = `GET /v1/productions/${PROD}/recognized-lyrics`
+const RECOGNIZED_PATH = `/v1/productions/${PROD}/recognized-lyrics`
 const SEARCH_PATH = `/v1/productions/${PROD}/lyrics-search`
 const A = '219f3c3b-99b0-4970-a1ed-315f1630bb6b'
 const B = '7c1d2e3f-4a5b-4c6d-8e7f-9a0b1c2d3e4f'
@@ -221,5 +223,47 @@ describe('ReferencePanel', () => {
       await new Promise((r) => setTimeout(r, 0))
     })
     expect(consoleError).not.toHaveBeenCalled()
+  })
+
+  it('offers the recognized text of the last reprocess as a source', async () => {
+    const { user } = await setup({
+      [STATUS]: { status: 200, body: { enabled: false } },
+      [RECOGNIZED]: { status: 200, body: { text: 'Распознанная строка' } },
+    })
+    await user.click(await screen.findByRole('button', { name: 'Распознано при повторной обработке' }))
+    expect(screen.getByLabelText('Эталонный текст песни')).toHaveValue('Распознанная строка')
+  })
+
+  it('hides the recognized source when there is none', async () => {
+    const { fetchMock } = await setup({
+      [STATUS]: { status: 200, body: { enabled: false } },
+      [RECOGNIZED]: { status: 404, body: { code: 'recognized_lyrics_not_found', message: 'x' } },
+    })
+    await screen.findByLabelText('Эталонный текст песни')
+    await vi.waitFor(() => expect(callsTo(fetchMock, 'GET', RECOGNIZED_PATH)).toHaveLength(1))
+    expect(screen.queryByRole('button', { name: 'Распознано при повторной обработке' })).toBeNull()
+  })
+
+  it('a server error hides the recognized source without breaking the panel', async () => {
+    const { fetchMock } = await setup({
+      [STATUS]: { status: 200, body: { enabled: false } },
+      [RECOGNIZED]: { status: 500, body: { code: 'internal', message: 'x' } },
+    })
+    await screen.findByLabelText('Эталонный текст песни')
+    await vi.waitFor(() => expect(callsTo(fetchMock, 'GET', RECOGNIZED_PATH)).toHaveLength(1))
+    expect(screen.queryByRole('button', { name: 'Распознано при повторной обработке' })).toBeNull()
+    expect(screen.getByRole('button', { name: 'Сверить' })).toBeInTheDocument()
+  })
+
+  it('does not refetch the recognized text when the panel is reopened', async () => {
+    const { fetchMock, user } = await setup({
+      [STATUS]: { status: 200, body: { enabled: false } },
+      [RECOGNIZED]: { status: 200, body: { text: 'Распознанная строка' } },
+    })
+    await screen.findByRole('button', { name: 'Распознано при повторной обработке' })
+    await user.click(panelToggle())
+    await user.click(panelToggle())
+    expect(await screen.findByRole('button', { name: 'Распознано при повторной обработке' })).toBeInTheDocument()
+    expect(callsTo(fetchMock, 'GET', RECOGNIZED_PATH)).toHaveLength(1)
   })
 })
