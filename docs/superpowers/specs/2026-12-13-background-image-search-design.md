@@ -183,9 +183,13 @@ visualizer, title, artist, credit, font_dir)`), 720×720 drawn at 2×:
 - the image scaled to cover the square (centre crop, LANCZOS);
 - a scrim: the theme `background` colour as a linear alpha gradient from 25 %
   at the top-right corner to 80 % at the bottom-left corner;
+- a soft disc behind the wave: the theme `background` colour as a radial
+  alpha gradient centred on the wave centre, 65 % alpha up to the longest
+  possible ray (radius 176) and fading linearly to 0 % at radius 216, so the
+  wave reads over any picture;
 - a soft shadow under the wave and the text: the same shapes drawn in the
   theme `background` colour at 85 % alpha, Gaussian blur radius 4 px (at 1×),
-  so the foreground stays legible over bright parts of the picture;
+  so the foreground edges stay legible over bright parts of the picture;
 - the same wave (rays from the final mix) and title/artist block as the
   generated cover, same layout constants;
 - when `credit` is non-empty: DejaVu Sans 14 px, theme foreground at 70 %
