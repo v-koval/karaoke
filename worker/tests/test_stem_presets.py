@@ -71,3 +71,9 @@ def test_cap_polyphony_on_many_overlapping_notes_is_fast():
     for x in out:
         active = [y for y in out if y["start_ms"] <= x["start_ms"] < y["start_ms"] + y["duration_ms"]]
         assert len(active) <= 6
+
+
+def test_cap_polyphony_equal_velocity_new_note_does_not_cut_an_active_one():
+    active = [n(60 + i, 0, 1000, 70) for i in range(6)]
+    out = sp.cap_polyphony([*active, n(90, 500, 300, 70)], 6)
+    assert out == active  # only a louder note may cut off a sounding one

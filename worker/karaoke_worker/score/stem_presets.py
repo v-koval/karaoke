@@ -79,7 +79,8 @@ def cap_polyphony(notes: list[dict], limit: int) -> list[dict]:
             kept.append(copy)
             active.append(copy)
             continue
-        weakest = min([*active, note], key=lambda x: (x["velocity"], x["pitch"]))
+        # The new note loses ties: only a louder note cuts off a sounding one.
+        weakest = min([*active, note], key=lambda x: (x["velocity"], x is not note, x["pitch"]))
         if weakest is note:
             continue
         weakest["duration_ms"] = note["start_ms"] - weakest["start_ms"]
