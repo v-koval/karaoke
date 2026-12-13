@@ -461,7 +461,7 @@ func (e *env) renderSeparatedPackage(t *testing.T, jobID string, mutate func(r *
 	production := in["production"].(map[string]any)
 	inputStems := in["stems"].(map[string]any)
 	publicStems := map[string]any{}
-	for _, name := range []string{"drums", "bass", "other"} {
+	for name := range inputStems {
 		stem := inputStems[name].(map[string]any)
 		publicStems[name] = map[string]any{"sha256": stem["sha256"], "size_bytes": stem["size_bytes"]}
 	}
@@ -1638,6 +1638,44 @@ func TestDifferentAccompanimentConfigurationsPublishDistinctImmutableVersions(t 
 				t.Fatalf("old package %s file %s changed", packageID, path)
 			}
 		}
+	}
+}
+
+func TestSixStemSeparatedPackageVerification(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	for name, mutate := range map[string]func(r *rendered){
+		"five stems match":    nil,
+		"manifest drops both": func(r *rendered) {
+			stems := r.manifest["accompaniment"].(map[string]any)["stems"].(map[string]any)
+			delete(stems, "piano")
+			delete(stems, "guitar")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := e.production(t, owner, 3)
+			e.bindRevisionSource(t, p)
+			inputHash := randHex(32)
+			e.insertSeparation(t, p, inputHash, p.SourceKey, "htdemucs_6s", sixStemOutput(p.ID, inputHash, strings.Repeat("c", 64)), time.Now())
+			rec, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+			if rec.Code != http.StatusAccepted || res.Job == nil {
+				t.Fatalf("render %d %s", rec.Code, rec.Body)
+			}
+			tok := e.lease(t, res.Job.ID)
+			r := e.renderSeparatedPackage(t, res.Job.ID, mutate)
+			err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+			if mutate == nil {
+				if err != nil {
+					t.Fatalf("five-stem package rejected: %v", err)
+				}
+				return
+			}
+			var je *jobs.Error
+			if !asJobsError(err, &je) || je.Code != "invalid_output" {
+				t.Fatalf("want invalid_output, got %v", err)
+			}
+		})
 	}
 }
 

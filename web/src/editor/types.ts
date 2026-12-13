@@ -111,6 +111,8 @@ export interface ManifestV2 {
       drums: PublicStem
       bass: PublicStem
       other: PublicStem
+      piano?: PublicStem
+      guitar?: PublicStem
     }
   }
   renderer_versions: {

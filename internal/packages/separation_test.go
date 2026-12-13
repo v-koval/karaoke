@@ -88,3 +88,42 @@ func TestParseSeparationSnapshotRejectsForeignOrIncompleteOutput(t *testing.T) {
 		})
 	}
 }
+
+func sixStemOutput(productionID, inputHash, sha string) map[string]any {
+	out := separationOutput(productionID, inputHash, sha)
+	out["model"] = "htdemucs_6s"
+	for _, name := range []string{"piano", "guitar"} {
+		out[name] = map[string]any{
+			"kind": "stem_" + name, "mime": "audio/wav", "size_bytes": int64(1), "sha256": sha,
+			"storage_key": "productions/" + productionID + "/working/separate/" + inputHash + "/" + name + ".wav",
+		}
+	}
+	return out
+}
+
+func TestParseSeparationSnapshotAcceptsSixStemModel(t *testing.T) {
+	production, inputHash, sha := "85ed175b-2677-4093-8b61-700fd0c975eb", strings.Repeat("a", 64), strings.Repeat("b", 64)
+	got, err := parseSeparationSnapshot(production, inputHash, sha, "htdemucs_6s", sixStemOutput(production, inputHash, sha))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Stems) != 5 {
+		t.Fatalf("stems %#v", got.Stems)
+	}
+	for _, name := range []string{"drums", "bass", "other", "piano", "guitar"} {
+		if got.Stems[name].Kind != "stem_"+name {
+			t.Errorf("%s missing: %#v", name, got.Stems[name])
+		}
+	}
+}
+
+func TestParseSeparationSnapshotRejectsHalfOfTheExtraStems(t *testing.T) {
+	production, inputHash, sha := "85ed175b-2677-4093-8b61-700fd0c975eb", strings.Repeat("a", 64), strings.Repeat("b", 64)
+	for _, drop := range []string{"piano", "guitar"} {
+		out := sixStemOutput(production, inputHash, sha)
+		delete(out, drop)
+		if _, err := parseSeparationSnapshot(production, inputHash, sha, "htdemucs_6s", out); err == nil {
+			t.Fatalf("snapshot without %s accepted", drop)
+		}
+	}
+}

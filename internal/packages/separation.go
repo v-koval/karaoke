@@ -72,7 +72,8 @@ func parseStemDescriptor(name, productionID, inputHash string, value any) (stemD
 	return d, nil
 }
 
-// parseSeparationSnapshot copies only drums, bass and other. Persisted vocals
+// parseSeparationSnapshot copies drums, bass and other, plus piano and guitar
+// when the model produced both. Persisted vocals
 // are deliberately ignored; every other unexpected output is rejected.
 func parseSeparationSnapshot(productionID, inputHash, sourceSHA, expectedModel string, output map[string]any) (separationSnapshot, error) {
 	snapshot := separationSnapshot{SourceSHA256: sourceSHA, DemucsModel: expectedModel, MixVersion: DemucsNoVocalsMixVersion,
@@ -83,12 +84,21 @@ func parseSeparationSnapshot(productionID, inputHash, sourceSHA, expectedModel s
 	}
 	for key := range output {
 		switch key {
-		case "model", "vocals", "drums", "bass", "other":
+		case "model", "vocals", "drums", "bass", "other", "piano", "guitar":
 		default:
 			return separationSnapshot{}, fmt.Errorf("unexpected separation output %q", key)
 		}
 	}
-	for _, name := range []string{"drums", "bass", "other"} {
+	names := []string{"drums", "bass", "other"}
+	_, piano := output["piano"]
+	_, guitar := output["guitar"]
+	switch {
+	case piano && guitar:
+		names = append(names, "piano", "guitar")
+	case piano || guitar:
+		return separationSnapshot{}, fmt.Errorf("separation output has only one of piano and guitar")
+	}
+	for _, name := range names {
 		value, ok := output[name]
 		if !ok {
 			return separationSnapshot{}, fmt.Errorf("separation output is missing %s", name)

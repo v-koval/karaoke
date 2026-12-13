@@ -211,3 +211,26 @@ func TestManifestV2UsesV1SafePathPattern(t *testing.T) {
 		}
 	}
 }
+
+func TestManifestV2AcceptsFiveStemsAndRejectsOneExtra(t *testing.T) {
+	v := validator(t)
+	stem := map[string]any{"sha256": strings.Repeat("c", 64), "size_bytes": 10}
+	stemsOf := func(m map[string]any) map[string]any {
+		return m["accompaniment"].(map[string]any)["stems"].(map[string]any)
+	}
+	five := validManifestV2()
+	stemsOf(five)["piano"] = stem
+	stemsOf(five)["guitar"] = stem
+	raw, _ := json.Marshal(five)
+	if _, err := v.Validate("manifest_v2", raw); err != nil {
+		t.Fatalf("five stems rejected: %v", err)
+	}
+	for _, only := range []string{"piano", "guitar"} {
+		one := validManifestV2()
+		stemsOf(one)[only] = stem
+		raw, _ := json.Marshal(one)
+		if _, err := v.Validate("manifest_v2", raw); !IsValidation(err) {
+			t.Fatalf("%s without its pair accepted: %v", only, err)
+		}
+	}
+}

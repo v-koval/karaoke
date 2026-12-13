@@ -27,8 +27,11 @@
           "properties": {
             "drums": {"$ref": "#/$defs/publicStem"},
             "bass": {"$ref": "#/$defs/publicStem"},
-            "other": {"$ref": "#/$defs/publicStem"}
-          }
+            "other": {"$ref": "#/$defs/publicStem"},
+            "piano": {"$ref": "#/$defs/publicStem"},
+            "guitar": {"$ref": "#/$defs/publicStem"}
+          },
+          "dependentRequired": {"piano": ["guitar"], "guitar": ["piano"]}
         }
       }
     },

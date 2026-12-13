@@ -262,10 +262,15 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 		}
 	} else {
 		acc := doc.Accompaniment
-		if acc.Mode != in.AccompanimentMode || acc.DemucsModel != in.DemucsModel || acc.MixVersion != in.MixVersion || len(in.Stems) != 3 {
+		names := []string{"drums", "bass", "other"}
+		if len(in.Stems) == 5 {
+			names = append(names, "piano", "guitar")
+		}
+		if acc.Mode != in.AccompanimentMode || acc.DemucsModel != in.DemucsModel || acc.MixVersion != in.MixVersion ||
+			len(in.Stems) != len(names) || len(acc.Stems) != len(names) {
 			return nil, badOutput("the manifest accompaniment does not match the render request")
 		}
-		for _, name := range []string{"drums", "bass", "other"} {
+		for _, name := range names {
 			got, ok := acc.Stems[name]
 			want, inputOK := in.Stems[name]
 			if !ok || !inputOK || got.SHA256 != want.SHA256 || got.SizeBytes != want.SizeBytes {
