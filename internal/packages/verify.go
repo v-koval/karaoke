@@ -262,11 +262,8 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 		}
 	} else {
 		acc := doc.Accompaniment
-		names := []string{"drums", "bass", "other"}
-		if len(in.Stems) == 5 {
-			names = append(names, "piano", "guitar")
-		}
-		if acc.Mode != in.AccompanimentMode || acc.DemucsModel != in.DemucsModel || acc.MixVersion != in.MixVersion ||
+		names, stemsOK := separatedStemNames(func(name string) bool { _, ok := in.Stems[name]; return ok })
+		if !stemsOK || acc.Mode != in.AccompanimentMode || acc.DemucsModel != in.DemucsModel || acc.MixVersion != in.MixVersion ||
 			len(in.Stems) != len(names) || len(acc.Stems) != len(names) {
 			return nil, badOutput("the manifest accompaniment does not match the render request")
 		}
@@ -375,4 +372,18 @@ func (v *Verifier) verifyObject(ctx context.Context, key string, f jobs.PackageF
 		return "", badOutput("package file %s does not match its recorded SHA-256", f.Path)
 	}
 	return info.ETag, nil
+}
+
+// separatedStemNames returns the stem names a separated accompaniment carries:
+// drums, bass and other, plus piano and guitar when both are present. Exactly
+// one of piano and guitar is invalid (ok false).
+func separatedStemNames(has func(string) bool) (names []string, ok bool) {
+	names = []string{"drums", "bass", "other"}
+	switch piano, guitar := has("piano"), has("guitar"); {
+	case piano && guitar:
+		names = append(names, "piano", "guitar")
+	case piano || guitar:
+		return names, false
+	}
+	return names, true
 }

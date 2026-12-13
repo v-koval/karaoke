@@ -156,11 +156,16 @@ type separatedRenderFixture struct {
 // than their mere presence, controls the signing scope.
 func (e *env) enqueueSeparatedRender(t *testing.T, p prod, rev, kind string) separatedRenderFixture {
 	t.Helper()
+	return e.enqueueSeparatedRenderStems(t, p, rev, kind, []string{"drums", "bass", "other"})
+}
+
+func (e *env) enqueueSeparatedRenderStems(t *testing.T, p prod, rev, kind string, names []string) separatedRenderFixture {
+	t.Helper()
 	id, hash := e.enqueueRender(t, p, rev, kind)
 	separationHash := randHex(32)
 	descriptors := map[string]any{}
 	stems := map[string]string{}
-	for i, name := range []string{"drums", "bass", "other"} {
+	for i, name := range names {
 		key := WorkingPrefix(p.ID) + "separate/" + separationHash + "/" + name + ".wav"
 		stems[name] = key
 		descriptors[name] = map[string]any{
@@ -273,6 +278,38 @@ func TestSeparatedRenderPreviewSignScope(t *testing.T) {
 			l := leased{ProductionID: p.ID, Kind: "render_preview", InputHash: f.hash, Input: f.malformedInput(t, tc.mutate)}
 			if _, get := allowedKeys(l, f.stems["drums"]); get {
 				t.Fatal("malformed separated input widened preview stem access")
+			}
+		})
+	}
+}
+
+func TestSixStemSeparatedRenderSignScope(t *testing.T) {
+	e := newEnv(t)
+	ed := e.user(t, "editor")
+	p := e.production(t, ed)
+	rev := e.revision(t, p, ed, 1)
+	f := e.enqueueSeparatedRenderStems(t, p, rev, "render_preview", []string{"drums", "bass", "other", "piano", "guitar"})
+	var allowed []SignInput
+	for _, name := range []string{"drums", "bass", "other", "piano", "guitar"} {
+		allowed = append(allowed, SignInput{Key: f.stems[name], Operation: "GET"})
+	}
+	vocals := strings.TrimSuffix(f.stems["drums"], "drums.wav") + "vocals.wav"
+	assertSeparatedSignScope(t, e, f, allowed, []SignInput{{Key: vocals, Operation: "GET"}})
+
+	for _, drop := range []string{"piano", "guitar"} {
+		t.Run("only "+drop+" denies all", func(t *testing.T) {
+			raw := f.malformedInput(t, func(in map[string]any) {
+				other := "guitar"
+				if drop == "guitar" {
+					other = "piano"
+				}
+				delete(in["stems"].(map[string]any), other)
+			})
+			l := leased{ProductionID: p.ID, Kind: "render_preview", InputHash: f.hash, Input: raw}
+			for name, key := range f.stems {
+				if _, get := allowedKeys(l, key); get {
+					t.Fatalf("half extra stems allowed %s", name)
+				}
 			}
 		})
 	}

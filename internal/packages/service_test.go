@@ -1679,6 +1679,31 @@ func TestSixStemSeparatedPackageVerification(t *testing.T) {
 	}
 }
 
+func TestThreeStemRequestRejectsFiveStemManifest(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	owner := e.user(t, "editor")
+	p := e.production(t, owner, 3)
+	e.bindRevisionSource(t, p)
+	e.validSeparation(t, p, strings.Repeat("c", 64), time.Now())
+	rec, res := e.requestRender(t, owner, p.Revision, separatedRenderBody())
+	if rec.Code != http.StatusAccepted || res.Job == nil {
+		t.Fatalf("render %d %s", rec.Code, rec.Body)
+	}
+	tok := e.lease(t, res.Job.ID)
+	r := e.renderSeparatedPackage(t, res.Job.ID, func(r *rendered) {
+		stems := r.manifest["accompaniment"].(map[string]any)["stems"].(map[string]any)
+		for _, name := range []string{"piano", "guitar"} {
+			stems[name] = map[string]any{"sha256": strings.Repeat("ab", 32), "size_bytes": 1}
+		}
+	})
+	err := e.jobs.Complete(ctx, res.Job.ID, jobs.CompleteInput{LeaseToken: tok, Output: r.output})
+	var je *jobs.Error
+	if !asJobsError(err, &je) || je.Code != "invalid_output" {
+		t.Fatalf("want invalid_output, got %v", err)
+	}
+}
+
 func TestSeparatedPublicationVerificationFailuresCreateNoPackageOrFinalAssets(t *testing.T) {
 	e := newEnv(t)
 	ctx := context.Background()

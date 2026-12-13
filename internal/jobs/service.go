@@ -767,8 +767,9 @@ func allowedKeys(l leased, key string) (putOK, getOK bool) {
 	}
 }
 
-// separatedStemAllowed permits only the three distinct, non-empty immutable
-// stem descriptors. The whole descriptor set must be well formed so missing,
+// separatedStemAllowed permits only the distinct, non-empty immutable stem
+// descriptors: drums, bass and other, plus piano and guitar when both are
+// present (exactly one of them denies everything). The whole descriptor set must be well formed so missing,
 // extra, or duplicated descriptors cannot accidentally widen access.
 func separatedStemAllowed(l leased, key string) bool {
 	prefix := WorkingPrefix(l.ProductionID) + "separate/"
@@ -780,12 +781,24 @@ func separatedStemAllowed(l leased, key string) bool {
 			StorageKey string `json:"storage_key"`
 		} `json:"stems"`
 	}
-	if json.Unmarshal(l.Input, &input) != nil || len(input.Stems) != 3 {
+	if json.Unmarshal(l.Input, &input) != nil {
 		return false
 	}
-	seen := make(map[string]bool, 3)
+	names := []string{"drums", "bass", "other"}
+	_, piano := input.Stems["piano"]
+	_, guitar := input.Stems["guitar"]
+	switch {
+	case piano && guitar:
+		names = append(names, "piano", "guitar")
+	case piano || guitar:
+		return false
+	}
+	if len(input.Stems) != len(names) {
+		return false
+	}
+	seen := make(map[string]bool, len(names))
 	matched := false
-	for _, name := range []string{"drums", "bass", "other"} {
+	for _, name := range names {
 		stem, ok := input.Stems[name]
 		if !ok || stem.StorageKey == "" || seen[stem.StorageKey] || !underPrefix(stem.StorageKey, prefix) {
 			return false
