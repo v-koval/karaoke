@@ -55,6 +55,7 @@ function EditorBody({ productionId }: { productionId: string }) {
   const [soloed, setSoloed] = useState<ReadonlySet<string>>(new Set())
   const [reloadError, setReloadError] = useState(false)
   const [lyricLine, setLyricLine] = useState<string | null>(null)
+  const toggleLyricLine = useCallback((id: string) => setLyricLine((cur) => (cur === id ? null : id)), [])
   const [publishing, setPublishing] = useState(false)
   const publishTrigger = useRef<HTMLButtonElement>(null)
   const closePublish = useCallback(() => {
@@ -313,7 +314,7 @@ function EditorBody({ productionId }: { productionId: string }) {
                     canRedo={!!rev.lyricsHistory?.future.length}
                     dispatch={rev.dispatchLyrics}
                     selectedLineId={lyricLine}
-                    onSelectLine={(id) => setLyricLine((cur) => (cur === id ? null : id))}
+                    onSelectLine={toggleLyricLine}
                   />
                 </section>
               )}

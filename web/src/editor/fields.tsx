@@ -65,6 +65,7 @@ export function TextField({
   value,
   disabled,
   className,
+  hideLabel,
   commitEmpty,
   onCommit,
 }: BaseProps & {
@@ -78,6 +79,7 @@ export function TextField({
       label={label}
       disabled={disabled}
       className={className}
+      hideLabel={hideLabel}
       inputProps={{ type: 'text' }}
       value={value}
       commitEmpty={commitEmpty}

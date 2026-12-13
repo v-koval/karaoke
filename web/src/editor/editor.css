@@ -626,11 +626,40 @@
   padding: 0;
   list-style: none;
   display: grid;
+  gap: 0.35rem;
+}
+
+/* One column grid shared by the header and every line: number, text, start, end, actions. */
+.lyrics-line-grid {
+  display: grid;
+  grid-template-columns: 2.75rem minmax(0, 1fr) 7.5rem 7.5rem var(--row-actions);
   gap: 0.5rem;
+  align-items: center;
+}
+
+/* Words: text, start, end, actions; the time and action columns line up with the line above. */
+.word-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 7.5rem 7.5rem var(--row-actions);
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.lyrics-editor {
+  /* Four 2rem buttons and their gaps; lines and words share it so the time columns line up. */
+  --row-actions: 8.75rem;
+}
+
+/* Matches a line's border and side padding so the headings sit over their fields. */
+.lyrics-grid-head {
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 0 calc(0.5rem + 1px) 0.2rem;
 }
 
 .lyrics-line {
-  padding: 0.5rem;
+  padding: 0.35rem 0.5rem;
   border: 1px solid var(--border);
   border-radius: var(--radius);
   min-width: 0;
@@ -646,15 +675,34 @@
   border-left: 4px solid var(--danger);
 }
 
-.lyrics-line-head {
+.lyrics-line .field,
+.lyrics-words .field {
+  margin: 0;
+  min-width: 0;
+}
+
+.lyrics-line input {
+  padding-block: 0.3rem;
+}
+
+.line-meta {
   display: flex;
-  flex-wrap: wrap;
-  gap: 0.5rem;
-  align-items: center;
-  font-size: 0.875rem;
+  flex-direction: column;
+  align-items: flex-start;
+  line-height: 1.15;
 }
 
 .line-number {
+  font-weight: 600;
+}
+
+.confidence {
+  font-size: 0.6875rem;
+  color: var(--muted);
+}
+
+.confidence.low {
+  color: var(--danger);
   font-weight: 600;
 }
 
@@ -663,39 +711,122 @@
   font-size: 0.8125rem;
 }
 
-.lyrics-line-fields,
-.word-row {
+.row-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.25rem;
+}
+
+.row-actions .icon-button,
+.icon-gap {
+  width: 2rem;
+  height: 2rem;
+  min-width: 2rem;
+  padding: 0;
+  font-size: 0.95rem;
+}
+
+.icon-gap {
+  display: inline-block;
+}
+
+.row-actions .words-toggle {
+  width: auto;
+  min-width: 3rem;
+  padding: 0 0.45rem;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+
+.words-toggle[aria-expanded='true'] {
+  border-color: var(--accent);
+}
+
+.icon-button.danger-icon:hover:not(:disabled) {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.lyrics-words {
   display: grid;
-  gap: 0.4rem;
-  grid-template-columns: minmax(0, 1fr);
-  align-items: end;
+  gap: 0.3rem;
+  margin: 0.4rem 0 0.1rem calc(2.75rem + 0.5rem);
+  padding: 0 0 0 0.6rem;
+  border: 0;
+  border-left: 2px solid var(--border);
+  min-width: 0;
 }
 
-@media (min-width: 768px) {
-  .lyrics-line-fields {
-    grid-template-columns: minmax(0, 3fr) minmax(0, 1fr) minmax(0, 1fr);
+.lyrics-words .lyrics-grid-head {
+  padding: 0 0 0.1rem;
+}
+
+.word-row {
+  padding-left: 0;
+}
+
+.word-row.low-confidence {
+  padding-left: 0.4rem;
+}
+
+/* Phones: text on its own row, the two times below, then the buttons; no column headers. */
+@media (max-width: 767px) {
+  .lyrics-grid-head {
+    display: none;
   }
-  .word-row {
-    grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) minmax(0, 1fr) auto;
+
+  .lyrics-line-grid {
+    grid-template-columns: 2.75rem minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-areas:
+      'meta text text'
+      'meta start end'
+      'meta actions actions';
+  }
+
+  .lyrics-line-grid > .line-meta {
+    grid-area: meta;
+    align-self: start;
+  }
+
+  .lyrics-line-grid > .line-text {
+    grid-area: text;
+  }
+
+  .lyrics-line-grid > .row-actions {
+    grid-area: actions;
+    justify-content: flex-start;
+  }
+
+  .word-grid {
+    grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  }
+
+  .lyrics-line-grid > .row-actions,
+  .word-grid > .row-actions {
+    width: auto;
+  }
+
+  .word-grid > .field:first-child,
+  .word-grid > .row-actions {
+    grid-column: 1 / -1;
+  }
+
+  .word-grid > .row-actions {
+    justify-content: flex-start;
+  }
+
+  .lyrics-words {
+    margin-left: 0.25rem;
   }
 }
 
-.lyrics-line .actions,
 .metadata-form .actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.4rem;
   align-items: center;
   margin-top: 0.4rem;
-}
-
-.lyrics-words {
-  display: grid;
-  gap: 0.5rem;
-}
-
-.word-row {
-  padding-left: 0.4rem;
 }
 
 /* Preview */

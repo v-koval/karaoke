@@ -7,6 +7,11 @@ import { EditorPage } from './EditorPage'
 import { stubCanvas } from './testCanvas'
 import { makeRevision, PRODUCTION, REV1, REV2, REV3 } from './testFixtures'
 
+// These tests mount the whole editor (all three tabs, canvas, preview). Alone the
+// longest takes ~1.5 s, but under the full parallel suite it approached the 5 s
+// default and a timeout then cascaded into later tests. Give them headroom.
+vi.setConfig({ testTimeout: 20_000 })
+
 const LIST = `GET /v1/productions/${PRODUCTION}/revisions`
 const POST1 = `POST /v1/revisions/${REV1}/children`
 const POST_PATH = `/v1/revisions/${REV1}/children`

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react'
-import { NumberField, TextField } from './fields'
+import { memo, useEffect, useRef, useState, type ButtonHTMLAttributes } from 'react'
+import { TextField, TimeField } from './fields'
 import {
   isLowConfidence,
   LANGUAGES,
@@ -10,6 +10,7 @@ import {
   type LyricsResult,
 } from './lyricsReducer'
 import { useMediaTime } from './mediaClock'
+import { formatTime } from './timeFormat'
 import type { Line, Lyrics } from './types'
 
 export interface LyricsEditorProps {
@@ -35,7 +36,11 @@ const LANGUAGE_NAMES: Record<Lyrics['language'], string> = { ru: 'Русский
  * half), merged with the next one or deleted; a word left empty is deleted,
  * and lines can be deleted.
  */
-export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineId, onSelectLine }: LyricsEditorProps) {
+/**
+ * Memoized: the editor page re-renders on every score edit, and the lyrics
+ * list (kept mounted in a hidden tab) only needs to follow lyrics changes.
+ */
+export const LyricsEditor = memo(function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineId, onSelectLine }: LyricsEditorProps) {
   const [notice, setNotice] = useState<string | null>(null)
   const activeLine = useMediaTime((ms) => lyricAt(lyrics, ms).line)
   const rootRef = useRef<HTMLDivElement>(null)
@@ -118,7 +123,15 @@ export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineI
       {lyrics.lines.length === 0 ? (
         <p className="muted">В тексте нет строк.</p>
       ) : (
-        <ol className="lyrics-lines">
+        <>
+          <div className="lyrics-grid-head lyrics-line-grid" aria-hidden="true">
+            <span>№</span>
+            <span>Текст</span>
+            <span>Начало</span>
+            <span>Конец</span>
+            <span />
+          </div>
+          <ol className="lyrics-lines">
           {lyrics.lines.map((line, i) => (
             <LineRow
               key={line.id}
@@ -133,17 +146,41 @@ export function LyricsEditor({ lyrics, canUndo, canRedo, dispatch, selectedLineI
               act={act}
             />
           ))}
-        </ol>
+          </ol>
+        </>
       )}
     </div>
   )
-}
+})
 
 /** Where focus goes after a delete or merge: the word at wordIndex, else the line's place. */
 type FocusTarget = { lineIndex: number; lineId?: string; wordIndex?: number }
 
 function LowConfidence() {
   return <span className="confidence-flag">низкая уверенность</span>
+}
+
+type IconButtonProps = { label: string; icon: string; onClick(): void } & Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'onClick' | 'type'>
+
+/** A square icon button whose full name is both its accessible name and its tooltip. */
+function IconButton({ label, icon, onClick, className, ...rest }: IconButtonProps) {
+  return (
+    <button type="button" className={`icon-button${className ? ` ${className}` : ''}`} aria-label={label} title={label} onClick={onClick} {...rest}>
+      <span aria-hidden="true">{icon}</span>
+    </button>
+  )
+}
+
+/** Keeps a missing button's place so the action columns stay aligned. */
+function Gap() {
+  return <span className="icon-gap" aria-hidden="true" />
+}
+
+const READONLY_HINT = 'Меняется через слова строки'
+
+/** Refuses a time past the end of the song before it reaches the reducer. */
+function withinSong(duration: number, ms: number, apply: () => string | null): string | null {
+  return ms > duration ? `Время должно быть не позже ${formatTime(duration)}` : apply()
 }
 
 function LineRow({
@@ -169,6 +206,7 @@ function LineRow({
 }) {
   const low = isLowConfidence(line.confidence)
   const wordsId = `words-${line.id}`
+  const percent = Math.round(line.confidence * 100)
   return (
     <li
       className={`lyrics-line${active ? ' active' : ''}${low ? ' low-confidence' : ''}${open ? ' open' : ''}`}
@@ -176,105 +214,140 @@ function LineRow({
       aria-current={active ? 'true' : undefined}
       data-line-id={line.id}
     >
-      <div className="lyrics-line-head">
-        <span className="line-number">{number}</span>
-        {low && <LowConfidence />}
-        <span className="muted confidence">уверенность {Math.round(line.confidence * 100)}%</span>
-      </div>
-      <div className="lyrics-line-fields">
+      <div className="lyrics-line-grid">
+        <div className="line-meta">
+          <span className="line-number">{number}</span>
+          <span className={`confidence${low ? ' low' : ''}`} title={`Уверенность распознавания ${percent}%`}>
+            {percent}%
+          </span>
+          {low && (
+            <span className="visually-hidden">
+              <LowConfidence />
+            </span>
+          )}
+        </div>
         {line.words.length === 0 ? (
-          <TextField className="line-text" label={`Текст строки ${number}`} value={line.text} onCommit={(text) => run({ type: 'line/text', lineId: line.id, text })} />
+          <TextField
+            className="line-text"
+            hideLabel
+            label={`Текст строки ${number}`}
+            value={line.text}
+            onCommit={(text) => run({ type: 'line/text', lineId: line.id, text })}
+          />
         ) : (
           <div className="field line-text">
-            <label htmlFor={`line-text-${line.id}`}>Текст строки {number}</label>
+            <label htmlFor={`line-text-${line.id}`} className="visually-hidden">
+              Текст строки {number}
+            </label>
             <input
               id={`line-text-${line.id}`}
               type="text"
               className="line-text-readonly"
               readOnly
+              title={READONLY_HINT}
               value={line.words.map((w) => w.text).join(' ')}
               aria-describedby={`line-text-hint-${line.id}`}
             />
-            <span id={`line-text-hint-${line.id}`} className="muted field-hint">
-              Меняется через слова строки
+            <span id={`line-text-hint-${line.id}`} className="visually-hidden">
+              {READONLY_HINT}
             </span>
           </div>
         )}
-        <NumberField
-          label={`Начало строки ${number}, мс`}
+        <TimeField
+          hideLabel
+          label={`Начало строки ${number}`}
           value={line.start_ms}
-          min={0}
-          max={duration}
-          onCommit={(v) => run({ type: 'line/timing', lineId: line.id, startMs: v })}
+          onCommit={(v) => withinSong(duration, v, () => run({ type: 'line/timing', lineId: line.id, startMs: v }))}
         />
-        <NumberField
-          label={`Конец строки ${number}, мс`}
+        <TimeField
+          hideLabel
+          label={`Конец строки ${number}`}
           value={line.end_ms}
-          min={0}
-          max={duration}
-          onCommit={(v) => run({ type: 'line/timing', lineId: line.id, endMs: v })}
+          onCommit={(v) => withinSong(duration, v, () => run({ type: 'line/timing', lineId: line.id, endMs: v }))}
         />
-      </div>
-      <div className="actions">
-        <button type="button" data-words-toggle="" aria-expanded={open} aria-controls={open ? wordsId : undefined} onClick={onToggle}>
-          Слова строки {number}
-        </button>
-        {!isLast && (
-          <button type="button" onClick={() => act(mergeLinesAction(line.id))}>
-            Объединить строку {number} со следующей
+        <div className="row-actions">
+          <button
+            type="button"
+            className="icon-button words-toggle"
+            data-words-toggle=""
+            aria-label={`Слова строки ${number}`}
+            title={`Слова строки ${number}`}
+            aria-expanded={open}
+            aria-controls={open ? wordsId : undefined}
+            onClick={onToggle}
+          >
+            <span aria-hidden="true">
+              {open ? '▾' : '▸'} {line.words.length}
+            </span>
           </button>
-        )}
-        <button type="button" onClick={() => act({ type: 'line/delete', lineId: line.id })}>
-          Удалить строку {number}
-        </button>
+          {isLast ? (
+            <Gap />
+          ) : (
+            <IconButton label={`Объединить строку ${number} со следующей`} icon="⤓" onClick={() => act(mergeLinesAction(line.id))} />
+          )}
+          <IconButton label={`Удалить строку ${number}`} icon="×" className="danger-icon" onClick={() => act({ type: 'line/delete', lineId: line.id })} />
+        </div>
       </div>
       {open && (
         <fieldset className="lyrics-words" id={wordsId} aria-label={`Слова строки ${number}`}>
-          <legend>Слова строки {number}</legend>
-          {line.words.length === 0 && <p className="muted">В строке нет слов.</p>}
-          {line.words.map((w, k) => (
-            // Delete and merge change the word count, so the fields remount with
-            // the shifted values and no stale draft survives.
-            <div key={`${line.words.length}:${k}`} data-word-row="" className={`word-row${isLowConfidence(w.confidence) ? ' low-confidence' : ''}`}>
-              <TextField
-                label={`Слово ${k + 1}`}
-                value={w.text}
-                commitEmpty
-                onCommit={(text) => run({ type: 'word/text', lineId: line.id, index: k, text })}
-              />
-              <NumberField
-                label={`Начало слова ${k + 1}, мс`}
-                value={w.start_ms}
-                min={0}
-                max={duration}
-                onCommit={(v) => run({ type: 'word/timing', lineId: line.id, index: k, startMs: v })}
-              />
-              <NumberField
-                label={`Конец слова ${k + 1}, мс`}
-                value={w.end_ms}
-                min={0}
-                max={duration}
-                onCommit={(v) => run({ type: 'word/timing', lineId: line.id, index: k, endMs: v })}
-              />
-              {isLowConfidence(w.confidence) && <LowConfidence />}
-              {k > 0 && (
-                <button type="button" onClick={() => act(splitLineAction(line.id, w.start_ms))}>
-                  Разделить строку перед словом {k + 1}
-                </button>
-              )}
-              {k < line.words.length - 1 && (
-                <button type="button" onClick={() => act({ type: 'word/merge', lineId: line.id, index: k })}>
-                  Объединить слово {k + 1} со следующим
-                </button>
-              )}
-              <button type="button" onClick={() => act({ type: 'word/insert', lineId: line.id, index: k })}>
-                Добавить слово после {k + 1}
-              </button>
-              <button type="button" onClick={() => act({ type: 'word/delete', lineId: line.id, index: k })}>
-                Удалить слово {k + 1}
-              </button>
+          <legend className="visually-hidden">Слова строки {number}</legend>
+          {line.words.length === 0 ? (
+            <p className="muted">В строке нет слов.</p>
+          ) : (
+            <div className="lyrics-grid-head word-grid" aria-hidden="true">
+              <span>Слово</span>
+              <span>Начало</span>
+              <span>Конец</span>
+              <span />
             </div>
-          ))}
+          )}
+          {line.words.map((w, k) => {
+            const lowWord = isLowConfidence(w.confidence)
+            return (
+              // Delete and merge change the word count, so the fields remount with
+              // the shifted values and no stale draft survives.
+              <div key={`${line.words.length}:${k}`} data-word-row="" className={`word-row word-grid${lowWord ? ' low-confidence' : ''}`}>
+                <TextField
+                  hideLabel
+                  label={`Слово ${k + 1}`}
+                  value={w.text}
+                  commitEmpty
+                  onCommit={(text) => run({ type: 'word/text', lineId: line.id, index: k, text })}
+                />
+                <TimeField
+                  hideLabel
+                  label={`Начало слова ${k + 1}`}
+                  value={w.start_ms}
+                  onCommit={(v) => withinSong(duration, v, () => run({ type: 'word/timing', lineId: line.id, index: k, startMs: v }))}
+                />
+                <TimeField
+                  hideLabel
+                  label={`Конец слова ${k + 1}`}
+                  value={w.end_ms}
+                  onCommit={(v) => withinSong(duration, v, () => run({ type: 'word/timing', lineId: line.id, index: k, endMs: v }))}
+                />
+                <div className="row-actions">
+                  {lowWord && (
+                    <span className="visually-hidden">
+                      <LowConfidence />
+                    </span>
+                  )}
+                  {k > 0 ? (
+                    <IconButton label={`Разделить строку перед словом ${k + 1}`} icon="✂" onClick={() => act(splitLineAction(line.id, w.start_ms))} />
+                  ) : (
+                    <Gap />
+                  )}
+                  {k < line.words.length - 1 ? (
+                    <IconButton label={`Объединить слово ${k + 1} со следующим`} icon="⤓" onClick={() => act({ type: 'word/merge', lineId: line.id, index: k })} />
+                  ) : (
+                    <Gap />
+                  )}
+                  <IconButton label={`Добавить слово после ${k + 1}`} icon="+" onClick={() => act({ type: 'word/insert', lineId: line.id, index: k })} />
+                  <IconButton label={`Удалить слово ${k + 1}`} icon="×" className="danger-icon" onClick={() => act({ type: 'word/delete', lineId: line.id, index: k })} />
+                </div>
+              </div>
+            )
+          })}
         </fieldset>
       )}
     </li>

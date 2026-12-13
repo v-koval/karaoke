@@ -9,6 +9,7 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 import { accompanimentLabels, type AccompanimentMode } from '../src/accompaniment'
 import type { Package } from '../src/api/packages'
 import { OUTPUT, real, saveResult, SOUNDFONT_NAME, staffApi, verifyPackage, watchErrors, type PublishedResult } from './support/realStack'
+import { formatTime, parseTime } from '../src/editor/timeFormat'
 
 const FIXTURES: { file: string; language: 'ru' | 'en'; picture: 'visualizer' | 'source' }[] = [
   { file: 'ru-audio.wav', language: 'ru', picture: 'visualizer' },
@@ -116,12 +117,12 @@ for (const fx of FIXTURES) {
       const line1 = page.getByRole('listitem', { name: 'Строка 1', exact: true })
       if ((await line1.count()) > 0) {
         await line1.getByRole('button', { name: 'Слова строки 1' }).click()
-        const start = Number(await line1.getByLabel('Начало слова 1, мс').inputValue())
-        const endField = line1.getByLabel('Конец слова 1, мс')
-        const oldEnd = Number(await endField.inputValue())
+        const start = parseTime(await line1.getByLabel('Начало слова 1', { exact: true }).inputValue())!
+        const endField = line1.getByLabel('Конец слова 1', { exact: true })
+        const oldEnd = parseTime(await endField.inputValue())!
         const end = start + Math.floor((oldEnd - start) / 2)
         expect(end).toBeGreaterThan(start)
-        await endField.fill(String(end))
+        await endField.fill(formatTime(end))
         await endField.press('Enter')
         word = { text: await line1.getByLabel('Слово 1', { exact: true }).inputValue(), startMs: start, endMs: end, oldEndMs: oldEnd }
       } else {

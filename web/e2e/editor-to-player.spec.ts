@@ -27,8 +27,8 @@ test('edit a note and a cue, review and publish, then play the package in sync',
   // One cue edit: the second word of line 1 now starts at 1.1 s instead of 1.5 s.
   const line1 = page.getByRole('listitem', { name: 'Строка 1', exact: true })
   await line1.getByRole('button', { name: 'Слова строки 1' }).click()
-  const wordStart = line1.getByLabel('Начало слова 2, мс')
-  await wordStart.fill('1100')
+  const wordStart = line1.getByLabel('Начало слова 2', { exact: true })
+  await wordStart.fill('0:01.100')
   await wordStart.press('Enter')
 
   // Publish: explicit review, a SoundFont, pending edits saved first.

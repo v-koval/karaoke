@@ -107,12 +107,12 @@ describe('LyricsEditor keyboard-only editing', () => {
   it('edits line timing in numeric fields and keeps an invalid value visible with the reason', async () => {
     const user = userEvent.setup()
     render(<Harness />)
-    const end = await typeInto(user, 'Конец строки 1, мс', '5200')
-    expect(end).toHaveValue(5200)
+    const end = await typeInto(user, 'Конец строки 1', '5200')
+    expect(end).toHaveValue('5200')
     expect(end).toHaveAttribute('aria-invalid', 'true')
     expect(screen.getByRole('alert')).toHaveTextContent(/следующей/)
     expect(doc().lines[0].end_ms).toBe(4000)
-    await typeInto(user, 'Конец строки 1, мс', '4500')
+    await typeInto(user, 'Конец строки 1', '4500')
     expect(doc().lines[0].end_ms).toBe(4500)
     expect(screen.queryByRole('alert')).toBeNull()
   })
@@ -126,8 +126,8 @@ describe('LyricsEditor keyboard-only editing', () => {
     await typeInto(user, 'Слово 2', 'ДВА')
     expect(doc().lines[0].words[1].text).toBe('ДВА')
     expect(doc().lines[0].text).toBe('Раз ДВА три')
-    await typeInto(user, 'Начало слова 2, мс', '1900')
-    await typeInto(user, 'Конец слова 2, мс', '2900')
+    await typeInto(user, 'Начало слова 2', '1900')
+    await typeInto(user, 'Конец слова 2', '2900')
     expect(doc().lines[0].words[1]).toMatchObject({ start_ms: 1900, end_ms: 2900, confidence: 0.4 })
   })
 
@@ -227,7 +227,7 @@ describe('LyricsEditor deleting and merging', () => {
     await press(user, 'Удалить слово 1')
     expect(doc().lines[0].words.map((w) => w.text)).toEqual(['два', 'три'])
     expect(screen.getByLabelText('Слово 1')).toHaveValue('два')
-    expect(screen.getByLabelText('Начало слова 1, мс')).toHaveValue(2000)
+    expect(screen.getByLabelText('Начало слова 1')).toHaveValue('0:02.000')
   })
 
   it('deletes a cleared word, leaves no empty field and offers undo', async () => {
@@ -315,7 +315,7 @@ describe('LyricsEditor adding a word', () => {
     const added = screen.getByLabelText('Слово 2')
     expect(added).toHaveFocus()
     expect(added).toHaveValue('')
-    expect(screen.getByLabelText('Начало слова 2, мс')).toHaveValue(1400)
+    expect(screen.getByLabelText('Начало слова 2')).toHaveValue('0:01.400')
     await user.keyboard('и{Enter}')
     expect(doc().lines[0].words.map((w) => w.text)).toEqual(['Раз', 'и', 'два', 'три'])
     expect(doc().lines[0].words[0].end_ms).toBe(1400)
@@ -345,3 +345,37 @@ describe('LyricsEditor adding a word', () => {
     expect(doc().lines[0].words).toHaveLength(3)
   })
 })
+
+describe('LyricsEditor compact grid', () => {
+  it('shows line and word times as m:ss.mmm and accepts m:ss input', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    expect(screen.getByLabelText('Конец строки 1')).toHaveValue('0:04.000')
+    await typeInto(user, 'Конец строки 1', '0:04.5')
+    expect(doc().lines[0].end_ms).toBe(4500)
+    expect(screen.getByLabelText('Конец строки 1')).toHaveValue('0:04.500')
+  })
+
+  it('names icon buttons in full and leaves gaps for missing ones', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    const last = screen.getByRole('listitem', { name: `Строка ${doc().lines.length}` })
+    expect(within(last).queryByRole('button', { name: /Объединить строку/ })).toBeNull()
+    expect(last.querySelector('.row-actions .icon-gap')).not.toBeNull()
+    const remove = screen.getByRole('button', { name: 'Удалить строку 1' })
+    expect(remove).toHaveAttribute('title', 'Удалить строку 1')
+    expect(remove).toHaveTextContent('×')
+    await press(user, 'Слова строки 1')
+    const words = screen.getByRole('group', { name: 'Слова строки 1' })
+    const rows = words.querySelectorAll('[data-word-row]')
+    expect(within(rows[0] as HTMLElement).queryByRole('button', { name: /Разделить/ })).toBeNull()
+    expect(within(rows[rows.length - 1] as HTMLElement).queryByRole('button', { name: /Объединить слово/ })).toBeNull()
+    expect(within(rows[1] as HTMLElement).getByRole('button', { name: 'Разделить строку перед словом 2' })).toBeInTheDocument()
+  })
+
+  it('shows the word count on the words toggle', () => {
+    render(<Harness />)
+    expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveTextContent('▸ 3')
+  })
+})
+
