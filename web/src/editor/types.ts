@@ -62,6 +62,7 @@ export interface Visualizer {
   foreground: string
   show_wave: boolean
   cover_asset?: string
+  cover_style?: 'image' | 'overlay'
 }
 
 export interface Manifest {

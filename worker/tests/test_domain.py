@@ -424,7 +424,7 @@ def test_schema_errors_sort_array_indexes_numerically():
 
 def test_cross_language_fixture_size():
     # Keep in step with internal/contracts/validate_test.go.
-    assert len(CROSS["cases"]) == 33
+    assert len(CROSS["cases"]) == 34
 
 
 def test_contracts_dir_env_overrides_repository_layout(tmp_path, monkeypatch):
@@ -474,3 +474,18 @@ def test_worker_number_literals_stay_within_the_api_exponent_bound():
     assert exponents and all(-400 <= e <= 400 for e in exponents), exponents
     with pytest.raises(ValueError):
         contract_json_dumps({"x": float("inf")})
+
+
+@pytest.mark.parametrize("style", ["image", "overlay"])
+def test_visualizer_accepts_cover_style(style):
+    from karaoke_worker.domain import validate_visualizer
+    validate_visualizer({"schema_version": 1, "theme": "dark", "background": "#000000",
+                         "foreground": "#FFFFFF", "show_wave": True, "cover_style": style})
+
+
+@pytest.mark.parametrize("bad", ["blur", "", "Overlay", 1, None])
+def test_visualizer_rejects_unknown_cover_style(bad):
+    from karaoke_worker.domain import validate_visualizer
+    with pytest.raises(ValueError, match=r"visualizer contract at \$\.cover_style"):
+        validate_visualizer({"schema_version": 1, "theme": "dark", "background": "#000000",
+                             "foreground": "#FFFFFF", "show_wave": True, "cover_style": bad})

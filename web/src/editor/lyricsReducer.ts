@@ -422,5 +422,6 @@ export function validateVisualizer(v: Visualizer): LocalFieldError[] {
   if (typeof v.foreground !== 'string' || !COLOR_RE.test(v.foreground)) push('$.foreground', 'Цвет текста должен быть в формате #RRGGBB')
   if (typeof v.show_wave !== 'boolean') push('$.show_wave', 'Показ волны должен быть да или нет')
   if (v.cover_asset !== undefined && !isUuid(v.cover_asset)) push('$.cover_asset', 'Обложка должна быть UUID ассета в нижнем регистре')
+  if (v.cover_style !== undefined && v.cover_style !== 'image' && v.cover_style !== 'overlay') push('$.cover_style', 'Стиль обложки должен быть image или overlay')
   return errors
 }

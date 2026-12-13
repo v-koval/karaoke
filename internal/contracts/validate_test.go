@@ -242,7 +242,7 @@ func applyPointer(t *testing.T, doc any, pointer string, value any, del bool) an
 func TestCrossLanguageFieldPaths(t *testing.T) {
 	v := validator(t)
 	f := loadCross(t)
-	if len(f.Cases) != 33 {
+	if len(f.Cases) != 34 {
 		t.Fatalf("only %d cases", len(f.Cases))
 	}
 	for _, c := range f.Cases {
@@ -553,6 +553,22 @@ func TestNumberLiteralsUpTo64CharactersStayValid(t *testing.T) {
 	} {
 		if _, err := v.Validate("score", []byte(s)); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestVisualizerCoverStyle(t *testing.T) {
+	v := validator(t)
+	base := strings.TrimSuffix(visualizerOK, "}")
+	for _, style := range []string{"image", "overlay"} {
+		if _, err := v.Validate("visualizer", []byte(base+`,"cover_style":"`+style+`"}`)); err != nil {
+			t.Errorf("cover_style %q: %v", style, err)
+		}
+	}
+	for _, bad := range []string{`"blur"`, `""`, `"Overlay"`, `1`, `null`} {
+		_, err := v.Validate("visualizer", []byte(base+`,"cover_style":`+bad+`}`))
+		if f := firstField(t, err); f.Path != "$.cover_style" {
+			t.Errorf("cover_style %s: field %+v", bad, f)
 		}
 	}
 }

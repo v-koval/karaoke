@@ -308,6 +308,16 @@ describe('validateVisualizer', () => {
     expect(errs.map((e) => e.path).sort()).toEqual(['$.background', '$.cover_asset', '$.foreground', '$.theme'])
     expect(errs.every((e) => e.document === 'visualizer')).toBe(true)
   })
+  it('accepts an absent, image or overlay cover_style', () => {
+    expect(validateVisualizer({ ...vis(), cover_style: 'image' })).toEqual([])
+    expect(validateVisualizer({ ...vis(), cover_asset: NEW, cover_style: 'overlay' })).toEqual([])
+  })
+  it('rejects any other cover_style', () => {
+    for (const bad of ['blur', '', 'Overlay', 1, null]) {
+      const errs = validateVisualizer({ ...vis(), cover_style: bad as 'image' })
+      expect(errs.map((e) => e.path)).toEqual(['$.cover_style'])
+    }
+  })
 })
 
 describe('confidence and media time lookup', () => {

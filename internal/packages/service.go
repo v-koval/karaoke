@@ -604,11 +604,14 @@ func (s *Service) RequestRender(ctx context.Context, actor auth.User, revisionID
 //     revisions are 409 stale_revision) and the production renderable
 //     (needs_editing, published or rendering) with a live source and duration;
 //   - a synth score without audible notes needs allow_empty_score (422 empty_score);
-//   - a visualizer cover_asset must be an image asset of this production.
+//   - a visualizer cover_asset must be an image asset of this production;
+//     the job's cover style is "overlay" only when cover_style says so and a
+//     cover is set (else "image"), and its credit is the Openverse attribution.
 //
 // render_config_hash = SHA-256 of the canonical JSON of the revision ID and
 // content hash, the source hash, the SoundFont or separated-stem snapshot, the
-// production metadata, the cover hash and the renderer version.
+// production metadata, the cover hash, style and credit (only with a cover)
+// and the renderer version.
 func (s *Service) plan(actor auth.User, revisionID, mode string, sf SoundFont, allowEmpty bool, rc renderContext,
 	coverOf func(string) (*coverAsset, error), resolve separationResolver) (string, string, []byte, error) {
 	if rc.CurrentRevision == nil || *rc.CurrentRevision != revisionID {
@@ -635,6 +638,7 @@ func (s *Service) plan(actor auth.User, revisionID, mode string, sf SoundFont, a
 	}
 	var vis struct {
 		CoverAsset string `json:"cover_asset"`
+		CoverStyle string `json:"cover_style"`
 	}
 	_ = json.Unmarshal(rc.Visualizer, &vis)
 	var cover *coverAsset
@@ -645,6 +649,10 @@ func (s *Service) plan(actor auth.User, revisionID, mode string, sf SoundFont, a
 		}
 		if cover == nil {
 			return "", "", nil, invalid("invalid_cover", "The visualizer cover_asset is not an image asset of this production")
+		}
+		cover.Style = "image"
+		if vis.CoverStyle == "overlay" {
+			cover.Style = "overlay"
 		}
 	}
 	var snapshot separationSnapshot
@@ -661,6 +669,9 @@ func (s *Service) plan(actor auth.User, revisionID, mode string, sf SoundFont, a
 	}
 	configInput := map[string]any{"revision_id": revisionID, "revision_sha256": rc.RevisionSHA, "source_sha256": *rc.SourceSHA,
 		"production": production, "cover_sha256": coverSHA, "renderer_version": s.opts.RendererVersion}
+	if cover != nil {
+		configInput["cover_style"], configInput["cover_credit"] = cover.Style, cover.Credit
+	}
 	if mode == AccompanimentSynth {
 		configInput["soundfont"] = map[string]any{"id": sf.ID, "version": sf.Version, "sha256": sf.SHA256}
 	} else {

@@ -304,11 +304,16 @@ type renderContext struct {
 	LyricsModel                                          *string
 }
 
+// coverAsset is the render job's cover: the image asset, how to draw it
+// (style "image" or "overlay") and the attribution to draw (credit, set only
+// for Openverse pictures).
 type coverAsset struct {
 	StorageKey string `json:"storage_key"`
 	MIME       string `json:"mime"`
 	SizeBytes  int64  `json:"size_bytes"`
 	SHA256     string `json:"sha256"`
+	Style      string `json:"style"`
+	Credit     string `json:"credit"`
 }
 
 // renderPlan computes the job from the locked context; it returns either a
@@ -369,9 +374,10 @@ ORDER BY completed_at DESC NULLS LAST LIMIT 1`, productionID).Scan(&rc.LyricsMod
 	}
 	cover := func(id string) (*coverAsset, error) {
 		var c coverAsset
-		err := tx.QueryRow(ctx, `SELECT storage_key, mime, size_bytes, sha256 FROM assets
-WHERE id = $1::uuid AND production_id = $2::uuid AND mime IN ('image/jpeg', 'image/png') AND starts_with(storage_key, 'productions/' || $2 || '/')`,
-			id, productionID).Scan(&c.StorageKey, &c.MIME, &c.SizeBytes, &c.SHA256)
+		err := tx.QueryRow(ctx, `SELECT a.storage_key, a.mime, a.size_bytes, a.sha256, CASE WHEN cs.source = 'openverse' THEN cs.credit ELSE '' END
+FROM assets a LEFT JOIN cover_sources cs ON cs.asset_id = a.id
+WHERE a.id = $1::uuid AND a.production_id = $2::uuid AND a.mime IN ('image/jpeg', 'image/png') AND starts_with(a.storage_key, 'productions/' || $2 || '/')`,
+			id, productionID).Scan(&c.StorageKey, &c.MIME, &c.SizeBytes, &c.SHA256, &c.Credit)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}

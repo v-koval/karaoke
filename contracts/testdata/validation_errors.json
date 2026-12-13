@@ -76,6 +76,8 @@
      "path": "$"},
     {"name": "visualizer_uppercase_cover_uuid", "contract": "visualizer", "set": [["/cover_asset", "D0F43CF6-FB6C-4F17-B5FD-366084C2A502"]],
      "path": "$.cover_asset"},
+    {"name": "visualizer_unknown_cover_style", "contract": "visualizer", "set": [["/cover_style", "blur"]],
+     "path": "$.cover_style"},
     {"name": "overflowing_score_duration", "contract": "score", "set": [["/duration_ms", 1e9999999]],
      "path": "$.duration_ms"},
     {"name": "overflowing_note_start", "contract": "score", "set": [["/tracks/0/notes/0/start_ms", 1e200000]],
