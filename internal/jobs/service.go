@@ -769,8 +769,10 @@ func allowedKeys(l leased, key string) (putOK, getOK bool) {
 
 // separatedStemAllowed permits only the distinct, non-empty immutable stem
 // descriptors: drums, bass and other, plus piano and guitar when both are
-// present (exactly one of them denies everything). The whole descriptor set must be well formed so missing,
-// extra, or duplicated descriptors cannot accidentally widen access.
+// present (exactly one of them denies everything). The whole descriptor set
+// must be well formed so missing, extra, or duplicated descriptors cannot
+// accidentally widen access. Keep the stem-set rule in step with
+// separatedStemNames in internal/packages/verify.go (jobs cannot import it).
 func separatedStemAllowed(l leased, key string) bool {
 	prefix := WorkingPrefix(l.ProductionID) + "separate/"
 	if !underPrefix(key, prefix) {
