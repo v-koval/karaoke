@@ -39,7 +39,8 @@ function stubViewport(width: number) {
 
 let router: ReturnType<typeof createMemoryRouter>
 
-async function open(extra: Record<string, RouteReply | RouteReply[]> = {}) {
+/** Opens the editor on the «Текст» tab (most tests edit lyrics) or another one. */
+async function open(extra: Record<string, RouteReply | RouteReply[]> = {}, tab = 'Текст') {
   const fetchMock = stubFetch(routes(extra))
   router = createMemoryRouter(
     [
@@ -50,6 +51,7 @@ async function open(extra: Record<string, RouteReply | RouteReply[]> = {}) {
   )
   render(<RouterProvider router={router} />)
   await settle()
+  if (screen.queryByRole('tab', { name: tab })) fireEvent.click(screen.getByRole('tab', { name: tab }))
   return fetchMock
 }
 
@@ -79,6 +81,7 @@ describe('EditorPage lyrics, settings and preview', () => {
     expect(screen.queryByRole('application', { name: /Пианоролл/ })).toBeNull()
     expect(screen.getByLabelText('Текст строки 1')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Отрендерить фрагмент' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'Оформление' }))
     expect(screen.getByLabelText('Название')).toBeInTheDocument()
     expect(screen.getByRole('radio', { name: 'Тёмная' })).toBeInTheDocument()
   })
@@ -95,7 +98,7 @@ describe('EditorPage lyrics, settings and preview', () => {
   })
 
   it('autosaves visualizer edits', async () => {
-    const fetchMock = await open()
+    const fetchMock = await open({}, 'Оформление')
     fireEvent.click(screen.getByRole('radio', { name: 'Светлая' }))
     await settle(500)
     expect(body(callsTo(fetchMock, 'POST', POST_PATH)[0]).visualizer.theme).toBe('light')
@@ -144,7 +147,7 @@ describe('EditorPage metadata', () => {
   it('saves title, artist and language through PATCH and explains the language snapshot', async () => {
     const fetchMock = await open({
       [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ title: 'Калинка-малинка', language: 'en' }) },
-    })
+    }, 'Оформление')
     expect(screen.getByText(/не переписывает уже распознанный текст/)).toBeInTheDocument()
     fireEvent.change(screen.getByLabelText('Название'), { target: { value: 'Калинка-малинка' } })
     fireEvent.change(screen.getByLabelText('Язык исполнения'), { target: { value: 'en' } })
@@ -158,7 +161,7 @@ describe('EditorPage metadata', () => {
   })
 
   it('shows a refused metadata save', async () => {
-    await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 422, body: { code: 'validation_failed', message: 'title is required' } } })
+    await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 422, body: { code: 'validation_failed', message: 'title is required' } } }, 'Оформление')
     fireEvent.change(screen.getByLabelText('Название'), { target: { value: ' ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
     await settle()
@@ -166,7 +169,7 @@ describe('EditorPage metadata', () => {
   })
 
   it('blocks leaving with unsaved metadata and saves it on "save and exit"', async () => {
-    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ artist: 'Хор' }) } })
+    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ artist: 'Хор' }) } }, 'Оформление')
     fireEvent.change(screen.getByLabelText('Исполнитель'), { target: { value: 'Хор' } })
     act(() => {
       void router.navigate(`/productions/${PRODUCTION}`)
@@ -193,7 +196,7 @@ const leaveDialog = () => screen.queryByRole('dialog', { name: 'Есть нес�
 
 describe('EditorPage metadata normalization and draining', () => {
   it('adopts server-normalized values after a save so nothing stays falsely dirty', async () => {
-    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ title: 'Song' }) } })
+    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: { status: 200, body: production({ title: 'Song' }) } }, 'Оформление')
     fireEvent.change(titleInput(), { target: { value: 'Song ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
     await settle()
@@ -210,7 +213,7 @@ describe('EditorPage metadata normalization and draining', () => {
 
   it('keeps a title typed while the save was in flight and stays dirty', async () => {
     const first = deferredResponse()
-    await open({ [`PATCH ${PRODUCTION_PATH}`]: () => first.promise })
+    await open({ [`PATCH ${PRODUCTION_PATH}`]: () => first.promise }, 'Оформление')
     fireEvent.change(titleInput(), { target: { value: 'Song ' } })
     fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
     await settle()
@@ -229,7 +232,7 @@ describe('EditorPage metadata normalization and draining', () => {
   it('save and exit waits for metadata typed during an in-flight save to be saved too', async () => {
     const first = deferredResponse()
     const second = deferredResponse()
-    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: [() => first.promise, () => second.promise] })
+    const fetchMock = await open({ [`PATCH ${PRODUCTION_PATH}`]: [() => first.promise, () => second.promise] }, 'Оформление')
     fireEvent.change(titleInput(), { target: { value: 'A' } })
     fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
     await settle()
@@ -256,7 +259,7 @@ describe('EditorPage metadata normalization and draining', () => {
     const first = deferredResponse()
     const fetchMock = await open({
       [`PATCH ${PRODUCTION_PATH}`]: [() => first.promise, { status: 500, body: { code: 'internal_error', message: 'Сбой сервера' } }],
-    })
+    }, 'Оформление')
     fireEvent.change(titleInput(), { target: { value: 'A' } })
     fireEvent.click(screen.getByRole('button', { name: 'Сохранить метаданные' }))
     await settle()

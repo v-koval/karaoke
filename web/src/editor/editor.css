@@ -893,3 +893,44 @@
 .ref-replaced ins, .ref-inserted { text-decoration: underline; font-weight: 600; }
 .reference-unplaced { opacity: 0.6; font-style: italic; }
 .ref-tag { font-size: 0.85em; }
+
+/* Editor sections as tabs: Оформление / Текст / Музыка. */
+.editor-tabs {
+  margin-top: 1.25rem;
+}
+
+.editor-tablist {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.editor-tab {
+  min-height: 2.5rem;
+  margin-bottom: -1px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: var(--radius) var(--radius) 0 0;
+  background: transparent;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.editor-tab:hover:not([aria-selected='true']) {
+  color: var(--text);
+  border-color: transparent;
+}
+
+.editor-tab[aria-selected='true'] {
+  background: var(--surface);
+  border-color: var(--border);
+  border-bottom: 1px solid var(--surface);
+  color: var(--text);
+  box-shadow: inset 0 3px 0 var(--accent);
+}
+
+.editor-tabpanel > :first-child,
+.editor-tabpanel > .editor-settings > .editor-section:first-child {
+  margin-top: 0.75rem;
+}

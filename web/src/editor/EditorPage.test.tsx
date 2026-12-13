@@ -49,10 +49,12 @@ function renderEditor() {
 
 let router: ReturnType<typeof renderEditor>
 
-async function open(extra: Record<string, RouteReply | RouteReply[]> = {}) {
+/** Opens the editor on the «Музыка» tab (most tests edit notes) or another one. */
+async function open(extra: Record<string, RouteReply | RouteReply[]> = {}, tab: string | null = 'Музыка') {
   const fetchMock = stubFetch(routes(extra))
   router = renderEditor()
   await settle()
+  if (tab && screen.queryByRole('tab', { name: tab })) fireEvent.click(screen.getByRole('tab', { name: tab }))
   return fetchMock
 }
 
@@ -78,6 +80,34 @@ beforeEach(() => {
 })
 afterEach(() => {
   vi.useRealTimers()
+})
+
+describe('EditorPage tabs', () => {
+  it('puts the preview above three tabs and opens «Оформление» first', async () => {
+    await open({}, null)
+    const tabs = screen.getAllByRole('tab')
+    expect(tabs.map((t) => t.textContent)).toEqual(['Оформление', 'Текст', 'Музыка'])
+    expect(screen.getByRole('tab', { name: 'Оформление' })).toHaveAttribute('aria-selected', 'true')
+    const preview = screen.getByRole('heading', { name: 'Предпросмотр' })
+    expect(preview.compareDocumentPosition(screen.getByRole('tablist')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    const panel = screen.getByRole('tabpanel')
+    expect(within(panel).getByRole('heading', { name: 'Оформление' })).toBeInTheDocument()
+    expect(within(panel).getByRole('heading', { name: 'Метаданные постановки' })).toBeInTheDocument()
+    expect(screen.queryByRole('application')).toBeNull()
+  })
+
+  it('shows the lyrics on «Текст» and the piano roll on «Музыка», keeping state across switches', async () => {
+    await open({}, null)
+    fireEvent.click(screen.getByRole('tab', { name: 'Текст' }))
+    expect(within(screen.getByRole('tabpanel')).getByRole('heading', { name: 'Текст и тайминг' })).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'Музыка' }))
+    const music = screen.getByRole('tabpanel')
+    expect(within(music).getByRole('toolbar', { name: 'Инструменты нот' })).toBeInTheDocument()
+    expect(within(music).getByRole('application')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('tab', { name: 'Оформление' }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Музыка' }))
+    expect(screen.getByRole('application')).toBeInTheDocument()
+  })
 })
 
 describe('EditorPage states', () => {

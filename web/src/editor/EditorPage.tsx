@@ -5,6 +5,7 @@ import { PublishDialog } from '../packages/PublishDialog'
 import { LeaveGuard } from './LeaveGuard'
 import { LyricsEditor } from './LyricsEditor'
 import { LyricsTimeline } from './LyricsTimeline'
+import { EditorTabs } from './EditorTabs'
 import { createMediaClock, MediaClockContext } from './mediaClock'
 import { MetadataForm } from './MetadataForm'
 import { NoteInspector } from './NoteInspector'
@@ -264,84 +265,6 @@ function EditorBody({ productionId }: { productionId: string }) {
         </div>
       )}
 
-      {!wide ? (
-        <p className="card notice" role="note">
-          Пианоролл доступен на экранах шириной от 768 px (планшет или компьютер). На телефоне доступны текст, тайминг,
-          предпросмотр и оформление; редактирование нот здесь недоступно.
-        </p>
-      ) : score.tracks.length === 0 ? (
-        <p className="card notice">В партитуре нет дорожек.</p>
-      ) : (
-        <div className="editor-layout">
-          <TrackPanel
-            score={score}
-            activeTrackId={activeTrackId}
-            onActivate={(trackId) => {
-              setActiveId(trackId)
-              setSelection([])
-            }}
-            soloed={soloed}
-            onToggleSolo={toggleSolo}
-            dispatch={rev.dispatch}
-          />
-          <div className="editor-main">
-            <div className="editor-toolbar" role="toolbar" aria-label="Инструменты нот">
-              <button type="button" onClick={undo} disabled={!rev.history?.past.length}>
-                Отменить
-              </button>
-              <button type="button" onClick={redo} disabled={!rev.history?.future.length}>
-                Повторить
-              </button>
-              <button type="button" onClick={addNote}>
-                Добавить ноту
-              </button>
-              <button type="button" onClick={copy} disabled={selection.length === 0}>
-                Копировать
-              </button>
-              <button
-                type="button"
-                onClick={() => rev.dispatch({ type: 'notes/quantized', notes: selection })}
-                disabled={selection.length === 0}
-                title="Сдвинуть начало выбранных нот к ближайшей доле, сохранив длительность"
-              >
-                Квантовать
-              </button>
-              <button type="button" onClick={remove} disabled={selection.length === 0}>
-                Удалить
-              </button>
-            </div>
-            <PianoRoll
-              score={score}
-              activeTrackId={activeTrackId}
-              selection={selection}
-              onSelect={setSelection}
-              dispatch={rev.dispatch}
-              soloed={soloed}
-            />
-          </div>
-          <div className="editor-side">
-            <NoteInspector score={score} selection={selection} dispatch={rev.dispatch} />
-            <TempoEditor score={score} dispatch={rev.dispatch} />
-          </div>
-        </div>
-      )}
-
-      {lyrics && (
-        <section className="editor-section lyrics-section" aria-labelledby="lyrics-heading">
-          <h2 id="lyrics-heading">Текст и тайминг</h2>
-          <ReferencePanel productionId={productionId} lyrics={lyrics} dispatch={rev.dispatchLyrics} />
-          <LyricsTimeline lyrics={lyrics} selectedLineId={lyricLine} onSelectLine={setLyricLine} dispatch={rev.dispatchLyrics} />
-          <LyricsEditor
-            lyrics={lyrics}
-            canUndo={!!rev.lyricsHistory?.past.length}
-            canRedo={!!rev.lyricsHistory?.future.length}
-            dispatch={rev.dispatchLyrics}
-            selectedLineId={lyricLine}
-            onSelectLine={(id) => setLyricLine((cur) => (cur === id ? null : id))}
-          />
-        </section>
-      )}
-
       <section className="editor-section" aria-labelledby="preview-heading">
         <h2 id="preview-heading">Предпросмотр</h2>
         <PreviewPanel
@@ -353,18 +276,121 @@ function EditorBody({ productionId }: { productionId: string }) {
         />
       </section>
 
-      <div className="editor-settings">
-        {visualizer && (
-          <section className="editor-section" aria-labelledby="visualizer-heading">
-            <h2 id="visualizer-heading">Оформление</h2>
-            <VisualizerSettings productionId={productionId} title={production?.title ?? ''} artist={production?.artist ?? ''} visualizer={visualizer} onChange={rev.setVisualizer} />
-          </section>
-        )}
-        <section className="editor-section" aria-labelledby="metadata-heading">
-          <h2 id="metadata-heading">Метаданные постановки</h2>
-          {production ? <MetadataForm production={production} onSaved={onMetadataSaved} /> : <p className="muted">Загрузка метаданных…</p>}
-        </section>
-      </div>
+      <EditorTabs
+        label="Разделы редактора"
+        tabs={[
+          {
+            id: 'design',
+            label: 'Оформление',
+            panel: (
+              <div className="editor-settings">
+                {visualizer && (
+                  <section className="editor-section" aria-labelledby="visualizer-heading">
+                    <h2 id="visualizer-heading">Оформление</h2>
+                    <VisualizerSettings productionId={productionId} title={production?.title ?? ''} artist={production?.artist ?? ''} visualizer={visualizer} onChange={rev.setVisualizer} />
+                  </section>
+                )}
+                <section className="editor-section" aria-labelledby="metadata-heading">
+                  <h2 id="metadata-heading">Метаданные постановки</h2>
+                  {production ? <MetadataForm production={production} onSaved={onMetadataSaved} /> : <p className="muted">Загрузка метаданных…</p>}
+                </section>
+              </div>
+            ),
+          },
+          {
+            id: 'text',
+            label: 'Текст',
+            panel: (
+              <>
+              {lyrics && (
+                <section className="editor-section lyrics-section" aria-labelledby="lyrics-heading">
+                  <h2 id="lyrics-heading">Текст и тайминг</h2>
+                  <ReferencePanel productionId={productionId} lyrics={lyrics} dispatch={rev.dispatchLyrics} />
+                  <LyricsTimeline lyrics={lyrics} selectedLineId={lyricLine} onSelectLine={setLyricLine} dispatch={rev.dispatchLyrics} />
+                  <LyricsEditor
+                    lyrics={lyrics}
+                    canUndo={!!rev.lyricsHistory?.past.length}
+                    canRedo={!!rev.lyricsHistory?.future.length}
+                    dispatch={rev.dispatchLyrics}
+                    selectedLineId={lyricLine}
+                    onSelectLine={(id) => setLyricLine((cur) => (cur === id ? null : id))}
+                  />
+                </section>
+              )}
+              </>
+            ),
+          },
+          {
+            id: 'music',
+            label: 'Музыка',
+            panel: (
+              <>
+              {!wide ? (
+                <p className="card notice" role="note">
+                  Пианоролл доступен на экранах шириной от 768 px (планшет или компьютер). На телефоне доступны текст, тайминг,
+                  предпросмотр и оформление; редактирование нот здесь недоступно.
+                </p>
+              ) : score.tracks.length === 0 ? (
+                <p className="card notice">В партитуре нет дорожек.</p>
+              ) : (
+                <div className="editor-layout">
+                  <TrackPanel
+                    score={score}
+                    activeTrackId={activeTrackId}
+                    onActivate={(trackId) => {
+                      setActiveId(trackId)
+                      setSelection([])
+                    }}
+                    soloed={soloed}
+                    onToggleSolo={toggleSolo}
+                    dispatch={rev.dispatch}
+                  />
+                  <div className="editor-main">
+                    <div className="editor-toolbar" role="toolbar" aria-label="Инструменты нот">
+                      <button type="button" onClick={undo} disabled={!rev.history?.past.length}>
+                        Отменить
+                      </button>
+                      <button type="button" onClick={redo} disabled={!rev.history?.future.length}>
+                        Повторить
+                      </button>
+                      <button type="button" onClick={addNote}>
+                        Добавить ноту
+                      </button>
+                      <button type="button" onClick={copy} disabled={selection.length === 0}>
+                        Копировать
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => rev.dispatch({ type: 'notes/quantized', notes: selection })}
+                        disabled={selection.length === 0}
+                        title="Сдвинуть начало выбранных нот к ближайшей доле, сохранив длительность"
+                      >
+                        Квантовать
+                      </button>
+                      <button type="button" onClick={remove} disabled={selection.length === 0}>
+                        Удалить
+                      </button>
+                    </div>
+                    <PianoRoll
+                      score={score}
+                      activeTrackId={activeTrackId}
+                      selection={selection}
+                      onSelect={setSelection}
+                      dispatch={rev.dispatch}
+                      soloed={soloed}
+                    />
+                  </div>
+                  <div className="editor-side">
+                    <NoteInspector score={score} selection={selection} dispatch={rev.dispatch} />
+                    <TempoEditor score={score} dispatch={rev.dispatch} />
+                  </div>
+                </div>
+              )}
+              </>
+            ),
+          },
+        ]}
+      />
     </div>
     </MediaClockContext.Provider>
   )
