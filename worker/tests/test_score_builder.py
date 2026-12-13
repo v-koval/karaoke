@@ -103,3 +103,63 @@ def test_json_export_rejects_nan(tmp_path):
     score["tempos"][0]["bpm"] = float("nan")
     with pytest.raises(ValueError):
         builder.write_exports(score, tmp_path)
+
+
+ENSEMBLE_TEMPOS = [{"time_ms": 0, "bpm": 120.0}, {"time_ms": 1000, "bpm": 150.0}]
+
+
+def ensemble(**kw):
+    args = dict(seed=SEED, duration_ms=2000, tempo_bpm=120.0, layout="ensemble", tempos=ENSEMBLE_TEMPOS,
+                stem_notes={"guitar": [n(64, 0, 500)], "other": [n(60, 1000, 500)]})
+    args.update(kw)
+    return builder.build_score(**args)
+
+
+def test_ensemble_layout_tracks_channels_and_programs():
+    score, _ = ensemble()
+    got = [(t["name"], t["channel"], t["program"], t["muted"]) for t in score["tracks"]]
+    assert got == [("Bass", 0, 33, False), ("Guitar", 1, 27, False), ("Piano", 3, 0, False), ("Other", 4, 48, False),
+                   ("Drums", 9, 0, False), ("Vocal melody (reference)", 2, 53, True)]
+    assert score["tempos"] == [{"time_ms": 0, "bpm": 120.0}, {"time_ms": 1000, "bpm": 150.0}]
+
+
+def test_classic_layout_is_unchanged():
+    score, _ = builder.build_score(seed=SEED, duration_ms=2000, tempo_bpm=120.0, stem_notes={})
+    assert [t["name"] for t in score["tracks"]] == ["Bass", "Other", "Drums", "Vocal melody (reference)"]
+    assert score["tempos"] == [{"time_ms": 0, "bpm": 120.0}]
+
+
+def test_ensemble_score_validates_and_empty_tracks_warn():
+    score, warnings = ensemble()
+    validate_score(score)
+    assert {w["message"] for w in warnings} >= {"No notes were detected for the Piano track"}
+
+
+def test_unknown_layout_is_rejected():
+    with pytest.raises(ValueError):
+        builder.build_score(seed=SEED, duration_ms=2000, tempo_bpm=120.0, stem_notes={}, layout="quartet")
+
+
+def test_tempos_are_copied():
+    tempos = [dict(t) for t in ENSEMBLE_TEMPOS]
+    score, _ = ensemble(tempos=tempos)
+    tempos[1]["bpm"] = 999.0
+    tempos.append({"time_ms": 1500, "bpm": 90.0})
+    assert score["tempos"] == ENSEMBLE_TEMPOS
+
+
+def test_ensemble_exports_keep_tempo_change_channel_and_program(tmp_path):
+    import mido
+    from music21 import converter, tempo as m21tempo
+
+    score, _ = ensemble()
+    paths = builder.write_exports(score, tmp_path)
+    mid = mido.MidiFile(file=__import__("io").BytesIO(paths["midi"].read_bytes()))
+    tempos = [m.tempo for t in mid.tracks for m in t if m.type == "set_tempo"]
+    assert tempos == [500000, 400000]
+    msgs = [m for t in mid.tracks for m in t]
+    assert any(m.type == "program_change" and m.channel == 4 and m.program == 48 for m in msgs)
+    assert any(m.type == "note_on" and m.channel == 4 for m in msgs)
+    assert not any(getattr(m, "channel", None) == 2 and m.type == "note_on" for m in msgs)
+    parsed = converter.parse(paths["musicxml"].read_bytes(), format="musicxml")
+    assert sorted({m.number for m in parsed.recurse().getElementsByClass(m21tempo.MetronomeMark)}) == [120, 150]

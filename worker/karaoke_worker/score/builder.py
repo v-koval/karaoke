@@ -11,9 +11,22 @@ Drums (drums onsets)       drums    9        0                        no
 Vocal melody (reference)   pitched  2        53 (GM Voice Oohs)       yes
 =========================  =======  =======  =======================  =====
 
+The ``ensemble`` layout (stem_ensemble transcriber) has six tracks:
+
+=========================  =======  =======  =======================  =====
+track                      kind     channel  program                  muted
+=========================  =======  =======  =======================  =====
+Bass                       pitched  0        33 (GM Electric Bass)    no
+Guitar                     pitched  1        27 (GM Electric Guitar)  no
+Piano                      pitched  3        0 (GM Grand Piano)       no
+Other                      pitched  4        48 (GM String Ensemble)  no
+Drums                      drums    9        0                        no
+Vocal melody (reference)   pitched  2        53 (GM Voice Oohs)       yes
+=========================  =======  =======  =======================  =====
+
 The vocal melody is a muted reference for editing: it stays in the canonical
 JSON but never sounds in MIDI/MusicXML exports or renders. The score has one
-tempo at 0 ms, ``duration_ms`` from ingest and PPQ 480. Notes are sorted by
+tempo at 0 ms (or the given tempo map), ``duration_ms`` from ingest and PPQ 480. Notes are sorted by
 ``(start_ms, pitch, duration_ms, velocity)`` and get UUIDv5 ids of the seed
 (the job input hash), the track role and their index, so a recomputation of
 the same input yields identical ids. An empty stem keeps a valid empty track
@@ -40,7 +53,21 @@ ROLES = ("bass", "other", "drums", "vocals")
 EXPORT_NAMES = {"score": "score.json", "midi": "score.mid", "musicxml": "score.musicxml"}
 
 
-def _layout(other_program: int) -> dict[str, dict[str, Any]]:
+ENSEMBLE_ROLES = ("bass", "guitar", "piano", "other", "drums", "vocals")
+
+
+def _layout(other_program: int, layout: str = "classic") -> dict[str, dict[str, Any]]:
+    if layout == "ensemble":
+        return {
+            "bass": {"name": "Bass", "kind": "pitched", "channel": 0, "program": 33, "muted": False},
+            "guitar": {"name": "Guitar", "kind": "pitched", "channel": 1, "program": 27, "muted": False},
+            "piano": {"name": "Piano", "kind": "pitched", "channel": 3, "program": 0, "muted": False},
+            "other": {"name": "Other", "kind": "pitched", "channel": 4, "program": 48, "muted": False},
+            "drums": {"name": "Drums", "kind": "drums", "channel": 9, "program": 0, "muted": False},
+            "vocals": {"name": "Vocal melody (reference)", "kind": "pitched", "channel": 2, "program": 53, "muted": True},
+        }
+    if layout != "classic":
+        raise ValueError(f"unknown score layout {layout!r}")
     return {
         "bass": {"name": "Bass", "kind": "pitched", "channel": 0, "program": 33, "muted": False},
         "other": {"name": "Other", "kind": "pitched", "channel": 1, "program": other_program, "muted": False},
@@ -58,12 +85,14 @@ def note_id(seed: str, role: str, index: int) -> str:
 
 
 def build_score(*, seed: str, duration_ms: int, tempo_bpm: float, stem_notes: Mapping[str, list[dict]],
-                other_program: int = 0) -> tuple[dict, list[dict]]:
+                other_program: int = 0, layout: str = "classic",
+                tempos: list[dict] | None = None) -> tuple[dict, list[dict]]:
     """Return ``(score, warnings)``; the score passes domain validation."""
-    layout = _layout(other_program)
+    specs = _layout(other_program, layout)
+    roles = ENSEMBLE_ROLES if layout == "ensemble" else ROLES
     tracks, warnings = [], []
-    for role in ROLES:
-        spec = layout[role]
+    for role in roles:
+        spec = specs[role]
         raw = sorted(stem_notes.get(role, []), key=lambda n: (n["start_ms"], n["pitch"], n["duration_ms"], n["velocity"]))
         notes = [{"id": note_id(seed, role, i), "pitch": n["pitch"], "start_ms": n["start_ms"], "duration_ms": n["duration_ms"],
                   "velocity": n["velocity"]} for i, n in enumerate(raw)]
@@ -73,7 +102,8 @@ def build_score(*, seed: str, duration_ms: int, tempo_bpm: float, stem_notes: Ma
                        "program": spec["program"], "volume": DEFAULT_VOLUME, "pan": DEFAULT_PAN, "muted": spec["muted"],
                        "notes": notes})
     score = {"schema_version": SCHEMA_VERSION, "duration_ms": duration_ms, "ppq": PPQ,
-             "tempos": [{"time_ms": 0, "bpm": tempo_bpm}], "tracks": tracks}
+             "tempos": [dict(t) for t in tempos] if tempos else [{"time_ms": 0, "bpm": tempo_bpm}],
+             "tracks": tracks}
     validate_score(score)
     return score, warnings
 
