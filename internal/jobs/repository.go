@@ -424,8 +424,14 @@ ON CONFLICT DO NOTHING`, l.ProductionID, l.RevisionID, n.Kind, n.InputHash, []by
 			if err := attachDraftRevision(ctx, tx, l, *draft); err != nil {
 				return err
 			}
-			_, err = tx.Exec(ctx, `UPDATE productions SET status = 'needs_editing', last_error = NULL, updated_at = now()
-WHERE id = $1::uuid AND status = 'processing'`, l.ProductionID)
+			// A published production whose current revision is now a newer draft
+			// goes back to needs_editing; the published revision is untouched.
+			_, err = tx.Exec(ctx, `UPDATE productions SET
+  status = 'needs_editing'::production_status,
+  last_error = CASE WHEN status = 'processing' THEN NULL ELSE last_error END,
+  updated_at = now()
+WHERE id = $1::uuid AND (status = 'processing'
+  OR (status = 'published' AND published_revision_id IS DISTINCT FROM current_revision_id))`, l.ProductionID)
 		}
 		return err
 	})
@@ -583,6 +589,7 @@ type reprocessParams struct {
 	WhisperModel     string `json:"whisper_model"`
 }
 
+// parseReprocess reads the job parameters, which are always strings (written by productions.Reprocess).
 func parseReprocess(raw json.RawMessage) reprocessParams {
 	var p reprocessParams
 	_ = json.Unmarshal(raw, &p)
@@ -630,20 +637,29 @@ WHERE p.id = $1::uuid AND s.storage_key = $2`, productionID, in.SourceKey).Scan(
 	var owner string
 	var current *string
 	if err := tx.QueryRow(ctx, `SELECT created_by::text, current_revision_id::text FROM productions WHERE id = $1::uuid`, productionID).
-			Scan(&owner, &current); err != nil {
+		Scan(&owner, &current); err != nil {
 		return err
 	}
 	rp := parseReprocess(l.Parameters)
 	summary := newSourceSummary
 	if rp.Reprocess == "true" {
-		summary = reprocessSummary(rp)
-		if rp.KeepLyrics == "true" && current != nil {
+		if rp.KeepLyrics == "true" {
+			// Lyrics are kept only from a revision made from the same source audio.
 			var kept []byte
-			if err := tx.QueryRow(ctx, `SELECT lyrics FROM revisions WHERE id = $1::uuid`, *current).Scan(&kept); err != nil {
-				return err
+			if current != nil {
+				err := tx.QueryRow(ctx, `SELECT lyrics FROM revisions WHERE id = $1::uuid AND source_sha256 IS NOT DISTINCT FROM $2`,
+					*current, d.SourceSHA256).Scan(&kept)
+				if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+					return err
+				}
 			}
-			d.Lyrics = kept
+			if kept != nil {
+				d.Lyrics = kept
+			} else {
+				rp.KeepLyrics = "false"
+			}
 		}
+		summary = reprocessSummary(rp)
 	}
 	var id string
 	if current == nil {

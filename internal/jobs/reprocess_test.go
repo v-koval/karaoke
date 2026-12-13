@@ -2,10 +2,11 @@ package jobs
 
 import (
 	"context"
-
-	"karaoke/internal/auth"
+	"errors"
 	"strings"
 	"testing"
+
+	"karaoke/internal/auth"
 )
 
 // enqueueScoreWith is enqueueScore with explicit job parameters.
@@ -77,23 +78,116 @@ func TestReprocessKeepWithoutRevisionUsesRecognizedLyrics(t *testing.T) {
 	}
 }
 
-func TestReprocessOfPublishedProductionStaysPublished(t *testing.T) {
+// publish marks the production's current revision as published.
+func (e *env) publish(t *testing.T, p prod) {
+	t.Helper()
+	e.exec(t, `UPDATE productions SET status = 'published', published_revision_id = current_revision_id WHERE id = $1::uuid`, p.ID)
+}
+
+func TestReprocessOfPublishedProductionLeavesADraftToEdit(t *testing.T) {
 	e := newEnv(t)
 	p, _ := e.editedProduction(t)
-	e.exec(t, `UPDATE productions SET status = 'published' WHERE id = $1::uuid`, p.ID)
+	e.publish(t, p)
+	published := e.currentRevision(t, p.ID)
 	id := e.enqueueScoreWith(t, p, testLyrics("Recognized"), reprocessWith("true"))
 	if err := e.completeScore(t, p, id, testScore(62)); err != nil {
 		t.Fatal(err)
 	}
-	if status, _ := e.productionStatus(t, p.ID); status != "published" {
+	if status, _ := e.productionStatus(t, p.ID); status != "needs_editing" {
 		t.Fatalf("after completion %s", status)
 	}
-	id2 := e.enqueueScoreWith(t, p, testLyrics("x"), reprocessWith("true"))
-	if _, err := e.svc.Cancel(context.Background(), e.owner(t, p), id2); err != nil {
+	var pub *string
+	e.must(t, e.pool.QueryRow(context.Background(), `SELECT published_revision_id::text FROM productions WHERE id = $1::uuid`, p.ID).Scan(&pub))
+	if pub == nil || *pub != published || e.currentRevision(t, p.ID) == published {
+		t.Fatalf("published %v current %s", pub, e.currentRevision(t, p.ID))
+	}
+}
+
+func TestCancellingReprocessOfPublishedProductionStaysPublished(t *testing.T) {
+	e := newEnv(t)
+	p, _ := e.editedProduction(t)
+	e.publish(t, p)
+	id := e.enqueueScoreWith(t, p, testLyrics("x"), reprocessWith("true"))
+	if _, err := e.svc.Cancel(context.Background(), e.owner(t, p), id); err != nil {
 		t.Fatal(err)
 	}
 	if status, _ := e.productionStatus(t, p.ID); status != "published" {
 		t.Fatalf("after cancel %s", status)
+	}
+}
+
+func (e *env) must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestReprocessWithIdenticalResultKeepsPublished(t *testing.T) {
+	e := newEnv(t)
+	p, _ := e.editedProduction(t)
+	e.publish(t, p)
+	cur := e.currentRevision(t, p.ID)
+	id := e.enqueueScoreWith(t, p, testLyrics("Recognized"), reprocessWith("true"))
+	if err := e.completeScore(t, p, id, testScore(60)); err != nil { // same score, kept lyrics
+		t.Fatal(err)
+	}
+	if status, _ := e.productionStatus(t, p.ID); status != "published" || e.currentRevision(t, p.ID) != cur || len(e.revisions(t, p.ID)) != 1 {
+		t.Fatalf("status %s revisions %d", status, len(e.revisions(t, p.ID)))
+	}
+}
+
+func TestReprocessDoesNotKeepLyricsOfAnotherSource(t *testing.T) {
+	e := newEnv(t)
+	p, _ := e.editedProduction(t)
+	e.exec(t, `UPDATE revisions SET source_sha256 = $2 WHERE production_id = $1::uuid`, p.ID, strings.Repeat("cd", 32))
+	e.exec(t, `UPDATE productions SET status='processing' WHERE id=$1::uuid`, p.ID)
+	id := e.enqueueScoreWith(t, p, testLyrics("Recognized"), reprocessWith("true"))
+	if err := e.completeScore(t, p, id, testScore(62)); err != nil {
+		t.Fatal(err)
+	}
+	revs := e.revisions(t, p.ID)
+	last := revs[len(revs)-1]
+	if len(revs) != 2 || !jsonEqual(t, last.Lyrics, testLyrics("Recognized")) || !strings.HasSuffix(last.Summary, "текст новый") {
+		t.Fatalf("lyrics %v summary %q", last.Lyrics, last.Summary)
+	}
+}
+
+func TestReprocessKeepingLyricsWithSameScoreAttachesNothing(t *testing.T) {
+	e := newEnv(t)
+	p, _ := e.editedProduction(t)
+	cur := e.currentRevision(t, p.ID)
+	e.exec(t, `UPDATE productions SET status='processing' WHERE id=$1::uuid`, p.ID)
+	id := e.enqueueScoreWith(t, p, testLyrics("Recognized"), reprocessWith("true"))
+	if err := e.completeScore(t, p, id, testScore(60)); err != nil {
+		t.Fatal(err)
+	}
+	if e.currentRevision(t, p.ID) != cur || len(e.revisions(t, p.ID)) != 1 {
+		t.Fatal("a revision was attached")
+	}
+	if status, _ := e.productionStatus(t, p.ID); status != "needs_editing" {
+		t.Fatalf("status %s", status)
+	}
+}
+
+func TestExhaustedReprocessLeaseKeepsAnEditableProduction(t *testing.T) {
+	e := newEnv(t)
+	p, _ := e.editedProduction(t)
+	e.exec(t, `UPDATE productions SET status='processing' WHERE id=$1::uuid`, p.ID)
+	id := e.enqueueScoreWith(t, p, testLyrics("y"), reprocessWith("true"))
+	if c := e.claim(t); c.ID != id {
+		t.Fatalf("claimed %s", c.ID)
+	}
+	e.exec(t, `UPDATE jobs SET attempts = max_attempts WHERE id = $1::uuid`, id)
+	e.expire(t, id)
+	if _, err := e.svc.RequeueExpired(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if j := e.job(t, id); j.Status != "failed" {
+		t.Fatalf("job %s", j.Status)
+	}
+	if status, _ := e.productionStatus(t, p.ID); status != "needs_editing" {
+		t.Fatalf("status %s", status)
 	}
 }
 
@@ -185,8 +279,15 @@ func TestFailedReprocessKeepsAnEditableProduction(t *testing.T) {
 	if status, _ := e.productionStatus(t, p.ID); status != "needs_editing" {
 		t.Fatalf("status %s", status)
 	}
-	if j := e.job(t, id); j.Status != "failed" {
+	if _, le := e.productionStatus(t, p.ID); le != nil {
+		t.Fatalf("last_error %v", le)
+	}
+	if j := e.job(t, id); j.Status != "failed" || j.Error["code"] != "boom" {
 		t.Fatalf("job %+v", j)
+	}
+	// The production is editable, so the failed reprocess cannot be retried.
+	if _, err := e.svc.Retry(context.Background(), e.owner(t, p), id); !errors.Is(err, ErrConflict) || codeOf(err) != "invalid_production_state" {
+		t.Fatalf("retry: %v", err)
 	}
 }
 
