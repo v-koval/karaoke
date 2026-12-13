@@ -62,7 +62,7 @@ def test_grid_lines_split_beats_into_sixteenths_and_cover_the_song():
 
 def test_grid_lines_never_exceed_duration_and_start_at_zero():
     lines = beatgrid.grid_lines([730, 1230, 1730], duration_ms=2000)
-    assert lines[0] == 0 or lines[0] < 125
+    assert lines[0] == 105  # beats extrapolate back to -270, 230, 730 -> first line at or after 0
     assert max(lines) <= 2000 and min(lines) >= 0
     assert lines == sorted(set(lines))
 
@@ -88,7 +88,7 @@ def test_quantize_snaps_inside_tolerance_only():
 
 def test_quantize_keeps_at_least_one_step_and_the_audio_end():
     lines = list(range(0, 1001, 100))
-    out, _ = beatgrid.quantize_notes([{"pitch": 60, "start_ms": 995, "duration_ms": 5, "velocity": 90},
+    out, _ = beatgrid.quantize_notes([{"pitch": 60, "start_ms": 1000, "duration_ms": 5, "velocity": 90},
                                       {"pitch": 64, "start_ms": 500, "duration_ms": 20, "velocity": 90}], lines, 0.30, duration_ms=1000)
     assert out == [{"pitch": 64, "start_ms": 500, "duration_ms": 100, "velocity": 90}]  # the first started at the end
 
@@ -115,7 +115,7 @@ def test_quantize_without_lines_only_clips_and_resolves():
     out, moved = beatgrid.quantize_notes(notes, [], 0.30, duration_ms=1000)
     assert out == [{"pitch": 60, "start_ms": 100, "duration_ms": 300, "velocity": 70},
                    {"pitch": 60, "start_ms": 400, "duration_ms": 600, "velocity": 70}]
-    assert moved == 1
+    assert moved == 0  # clipping alone is not a quantization move
 
 
 def test_notes_keep_extra_keys():
@@ -126,3 +126,74 @@ def test_notes_keep_extra_keys():
     drums = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 1020, "duration_ms": 80, "velocity": 100, "tag": "k"}],
                                      lines, 0.25, duration_ms=2000)
     assert drums[0]["tag"] == "k"
+
+
+def test_fill_at_the_start_does_not_seed_a_phantom_tempo():
+    beats = [0, 1000, 2000] + steady(2500, 500, 20)
+    assert beatgrid.tempo_map(beats) == [{"time_ms": 0, "bpm": 120.0}]
+
+
+def test_run_starting_at_time_zero_overwrites_the_seed_tempo():
+    beats = steady(0, 600, 6) + steady(3500, 500, 20)
+    assert beatgrid.tempo_map(beats) == [{"time_ms": 0, "bpm": 100.0}, {"time_ms": 3000, "bpm": 120.0}]
+
+
+def test_bpm_is_clamped():
+    assert beatgrid.tempo_map(steady(0, 100, 10)) == [{"time_ms": 0, "bpm": 400.0}]
+
+
+def test_tempos_equal_after_clamp_are_merged():
+    beats = steady(0, 100, 10) + steady(950, 50, 10)
+    assert beatgrid.tempo_map(beats) == [{"time_ms": 0, "bpm": 400.0}]
+
+
+def test_two_consecutive_changes():
+    beats = steady(0, 500, 17) + steady(8400, 400, 10) + steady(12300, 300, 10)
+    assert beatgrid.tempo_map(beats) == [{"time_ms": 0, "bpm": 120.0}, {"time_ms": 8000, "bpm": 150.0},
+                                         {"time_ms": 12000, "bpm": 200.0}]
+
+
+def test_snap_uses_the_gap_containing_the_time():
+    lines = [0, 100, 200, 400]
+    n = lambda start: [{"pitch": 60, "start_ms": start, "duration_ms": 100, "velocity": 90}]
+    # 160 sits in the 100 ms gap (tolerance 30), so 200 is too far
+    assert beatgrid.quantize_notes(n(160), lines, 0.30, duration_ms=400)[0][0]["start_ms"] == 160
+    # 390 sits in the 200 ms gap (tolerance 60)
+    out = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 390, "duration_ms": 5, "velocity": 1}], lines, 0.30, duration_ms=1000)
+    assert out[0]["start_ms"] == 400
+    out = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 430, "duration_ms": 5, "velocity": 1}], lines, 0.30, duration_ms=1000)
+    assert out[0]["start_ms"] == 400  # past the last line: the last gap applies
+    out = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 160, "duration_ms": 5, "velocity": 1}], lines, 0.30, duration_ms=1000)
+    assert out[0]["start_ms"] == 160
+
+
+def test_grid_lines_with_a_tiny_edge_interval_stay_bounded():
+    lines = beatgrid.grid_lines([300000, 300001, 300500], duration_ms=600000)
+    assert lines == sorted(set(lines)) and lines[0] >= 0 and lines[-1] <= 600000
+    assert len(lines) < 100000
+
+
+def test_moved_counts_only_snapped_notes():
+    lines = list(range(0, 2001, 100))
+    notes = [{"pitch": 60, "start_ms": 1000, "duration_ms": 200, "velocity": 90},
+             {"pitch": 62, "start_ms": 1250, "duration_ms": 250, "velocity": 90}]
+    _, moved = beatgrid.quantize_notes(notes, lines, 0.30, duration_ms=2000)
+    assert moved == 0
+
+
+def test_note_snapping_onto_the_audio_end_keeps_its_start():
+    lines = list(range(0, 2001, 100))
+    out, _ = beatgrid.quantize_notes([{"pitch": 60, "start_ms": 1990, "duration_ms": 1995, "velocity": 90}],
+                                     lines, 0.30, duration_ms=2000)
+    assert out == [{"pitch": 60, "start_ms": 1990, "duration_ms": 10, "velocity": 90}]
+    out = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 1990, "duration_ms": 50, "velocity": 90}],
+                                   lines, 0.30, duration_ms=2000)
+    assert out == [{"pitch": 36, "start_ms": 1990, "duration_ms": 10, "velocity": 90}]
+
+
+def test_quantize_onsets_clips_at_duration_and_drops_late_onsets():
+    lines = list(range(0, 2001, 100))
+    out = beatgrid.quantize_onsets([{"pitch": 36, "start_ms": 1950, "duration_ms": 200, "velocity": 90},
+                                    {"pitch": 38, "start_ms": 2000, "duration_ms": 50, "velocity": 90}],
+                                   lines, 0.25, duration_ms=2000)
+    assert out == [{"pitch": 36, "start_ms": 1950, "duration_ms": 50, "velocity": 90}]

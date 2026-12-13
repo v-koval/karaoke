@@ -6,16 +6,25 @@ beat intervals. Notes snap to the nearest grid line only when they are
 within the snap fraction of the local grid step, so swing and triplets stay
 where they were played. After quantization same-pitch notes never share an
 onset or overlap (the MIDI export needs that).
+
+Notes are at least one grid step long unless the next same-pitch note
+clips them (no overlap wins), or the audio end does. Drift under
+TEMPO_CHANGE_RATIO is deliberately not written to the tempo map.
 """
 from __future__ import annotations
 
 import bisect
+import math
 import statistics
 from typing import Sequence
 
 VERSION = 1
 TEMPO_CHANGE_RATIO = 0.02
 TEMPO_HOLD_BEATS = 4
+TEMPO_SEED_BEATS = 4 * TEMPO_HOLD_BEATS
+SEED_TOLERANCE = 0.05
+MIN_BEAT_MS = 60000.0 / 400.0
+MAX_BEAT_MS = 60000.0 / 20.0
 GRID_DIVISIONS = 4
 SNAP_FRACTION = 0.30
 DRUM_SNAP_FRACTION = 0.25
@@ -39,10 +48,17 @@ def _intervals(beats_ms: Sequence[int], who: str) -> list[int]:
     return intervals
 
 
+def _seed(window: Sequence[int]) -> float:
+    """Opening tempo: median of the window, refined by the mean of the intervals close to it (outliers such as a fill are left out)."""
+    median = statistics.median_low(60000.0 / i for i in window)
+    close = [i for i in window if abs(60000.0 / i - median) / median <= SEED_TOLERANCE]
+    return 60000.0 / (sum(close) / len(close))
+
+
 def tempo_map(beats_ms: Sequence[int]) -> list[dict]:
     intervals = _intervals(beats_ms, "tempo_map")
     local = [60000.0 / i for i in intervals]
-    current = statistics.median(local[:TEMPO_HOLD_BEATS])
+    current = _seed(intervals[:TEMPO_SEED_BEATS])
     tempos = [{"time_ms": 0, "bpm": _bpm(current)}]
     run_start = None
     for i, bpm in enumerate(local):
@@ -59,7 +75,7 @@ def tempo_map(beats_ms: Sequence[int]) -> list[dict]:
             time_ms = beats_ms[run_start]
             if time_ms > tempos[-1]["time_ms"]:
                 tempos.append({"time_ms": time_ms, "bpm": _bpm(current)})
-            else:
+            else:  # run begins at time 0: it replaces the seed tempo
                 tempos[-1]["bpm"] = _bpm(current)
         run_start = None
     merged = [tempos[0]]
@@ -75,11 +91,12 @@ def grid_lines(beats_ms: Sequence[int], duration_ms: int, divisions: int = GRID_
     if duration_ms <= 0:
         raise ValueError("duration_ms must be positive")
     beats = [float(b) for b in beats_ms]
-    first, last = float(intervals[0]), float(intervals[-1])
-    while beats[0] > 0:
-        beats.insert(0, beats[0] - first)
-    while beats[-1] < duration_ms:
-        beats.append(beats[-1] + last)
+    first = min(MAX_BEAT_MS, max(MIN_BEAT_MS, float(intervals[0])))
+    last = min(MAX_BEAT_MS, max(MIN_BEAT_MS, float(intervals[-1])))
+    before = math.ceil(beats[0] / first) if beats[0] > 0 else 0
+    after = math.ceil((duration_ms - beats[-1]) / last) if beats[-1] < duration_ms else 0
+    beats = ([beats[0] - k * first for k in range(before, 0, -1)] + beats
+             + [beats[-1] + k * last for k in range(1, after + 1)])
     lines = set()
     for a, b in zip(beats, beats[1:]):
         for j in range(divisions):
@@ -95,7 +112,8 @@ def _snap(t: int, lines: Sequence[int], fraction: float) -> tuple[int, int]:
     i = bisect.bisect_left(lines, t)
     candidates = [j for j in (i - 1, i) if 0 <= j < len(lines)]
     k = min(candidates, key=lambda j: (abs(lines[j] - t), lines[j]))
-    step = lines[k + 1] - lines[k] if k + 1 < len(lines) else lines[k] - lines[k - 1]
+    j = min(max(i, 1), len(lines) - 1)  # the gap containing t, the neighbouring gap at the ends
+    step = lines[j] - lines[j - 1]
     return (lines[k] if abs(lines[k] - t) <= fraction * step else t), step
 
 
@@ -122,12 +140,15 @@ def quantize_notes(notes: Sequence[dict], lines: Sequence[int], fraction: float,
         start0, end0 = n["start_ms"], n["start_ms"] + n["duration_ms"]
         start, step = _snap(start0, lines, fraction)
         end, _ = _snap(end0, lines, fraction)
+        if start >= duration_ms > start0:
+            start = start0  # never let a snap push a note past the audio end
+        snapped = start != start0 or end != end0
         if step:
             end = max(end, start + step)
         end = min(end, duration_ms)
         if start >= duration_ms or end <= start:
             continue
-        moved += start != start0 or end != end0
+        moved += snapped
         out.append({**n, "start_ms": start, "duration_ms": end - start})
     return resolve_same_pitch(out), moved
 
@@ -136,6 +157,8 @@ def quantize_onsets(notes: Sequence[dict], lines: Sequence[int], fraction: float
     out = []
     for n in notes:
         start, _ = _snap(n["start_ms"], lines, fraction)
+        if start >= duration_ms > n["start_ms"]:
+            start = n["start_ms"]
         if start >= duration_ms:
             continue
         out.append({**n, "start_ms": start, "duration_ms": max(1, min(n["duration_ms"], duration_ms - start))})
