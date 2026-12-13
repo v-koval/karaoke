@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,31 @@ var (
 	whisperModelRe = regexp.MustCompile(`^[a-z0-9][a-z0-9.-]{0,47}$`)
 	demucsModelRe  = regexp.MustCompile(`^[a-z0-9][a-z0-9_]{0,31}$`)
 )
+
+var scoreTranscribers = map[string]bool{"basic_pitch": true, "mr_mt3": true, "stem_ensemble": true}
+
+func modelList(name, def string, valid func(string) bool) ([]string, error) {
+	raw := os.Getenv(name)
+	if strings.TrimSpace(raw) == "" {
+		return []string{def}, nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, part := range strings.Split(raw, ",") {
+		v := strings.TrimSpace(part)
+		if v == "" || !valid(v) {
+			return nil, fmt.Errorf("%s has an invalid entry %q", name, v)
+		}
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	if !seen[def] {
+		return nil, fmt.Errorf("%s must contain the default %q", name, def)
+	}
+	return out, nil
+}
 
 // MAX_DURATION_MS is converted to a participant media TTL by adding five
 // minutes. Keep that conversion positive and the resulting SigV4 URL within
@@ -58,6 +84,15 @@ type Config struct {
 	WhisperModel     string
 	DemucsModel      string
 	ScoreTranscriber string
+	// PipelineWhisperModels, PipelineDemucsModels and PipelineScoreTranscribers
+	// are what an editor may choose for a manual reprocess
+	// (PIPELINE_WHISPER_MODELS, PIPELINE_DEMUCS_MODELS,
+	// PIPELINE_SCORE_TRANSCRIBERS; comma-separated, default: just the
+	// configured default). Each list contains its default; list only models
+	// installed on the worker.
+	PipelineWhisperModels     []string
+	PipelineDemucsModels      []string
+	PipelineScoreTranscribers []string
 	// SecureCookies forces Secure session/CSRF cookies (SECURE_COOKIES=true)
 	// when TLS terminates at a proxy in front of the API.
 	SecureCookies bool
@@ -287,8 +322,26 @@ func Load() (Config, error) {
 		return Config{}, fmt.Errorf("DEMUCS_MODEL must be a short lowercase model name such as htdemucs")
 	}
 	c.ScoreTranscriber = withDefault("SCORE_TRANSCRIBER", "basic_pitch")
-	if c.ScoreTranscriber != "basic_pitch" && c.ScoreTranscriber != "mr_mt3" {
-		return Config{}, fmt.Errorf("SCORE_TRANSCRIBER must be basic_pitch or mr_mt3")
+	if !scoreTranscribers[c.ScoreTranscriber] {
+		return Config{}, fmt.Errorf("SCORE_TRANSCRIBER must be basic_pitch, mr_mt3 or stem_ensemble")
+	}
+	if c.ScoreTranscriber == "stem_ensemble" && c.DemucsModel != "htdemucs_6s" {
+		return Config{}, fmt.Errorf("SCORE_TRANSCRIBER=stem_ensemble requires DEMUCS_MODEL=htdemucs_6s")
+	}
+	var listErr error
+	if c.PipelineWhisperModels, listErr = modelList("PIPELINE_WHISPER_MODELS", c.WhisperModel, func(v string) bool {
+		return whisperModelRe.MatchString(v) && !strings.Contains(v, "..")
+	}); listErr != nil {
+		return Config{}, listErr
+	}
+	if c.PipelineDemucsModels, listErr = modelList("PIPELINE_DEMUCS_MODELS", c.DemucsModel, demucsModelRe.MatchString); listErr != nil {
+		return Config{}, listErr
+	}
+	if c.PipelineScoreTranscribers, listErr = modelList("PIPELINE_SCORE_TRANSCRIBERS", c.ScoreTranscriber, func(v string) bool { return scoreTranscribers[v] }); listErr != nil {
+		return Config{}, listErr
+	}
+	if slices.Contains(c.PipelineScoreTranscribers, "stem_ensemble") && !slices.Contains(c.PipelineDemucsModels, "htdemucs_6s") {
+		return Config{}, fmt.Errorf("PIPELINE_SCORE_TRANSCRIBERS with stem_ensemble requires htdemucs_6s in PIPELINE_DEMUCS_MODELS")
 	}
 	switch os.Getenv("SECURE_COOKIES") {
 	case "", "false":

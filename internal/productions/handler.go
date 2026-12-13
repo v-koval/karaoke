@@ -20,6 +20,7 @@ func NewHandler(api API) *Handler { return &Handler{api: api} }
 
 func (h *Handler) Register(mux *http.ServeMux) {
 	staff := func(f http.HandlerFunc) http.Handler { return auth.RequireEditor(f) }
+	mux.Handle("GET /v1/pipeline/options", staff(h.pipelineOptions))
 	mux.Handle("POST /v1/productions", staff(h.create))
 	mux.Handle("GET /v1/productions", staff(h.list))
 	mux.Handle("GET /v1/productions/{id}", staff(h.get))
@@ -231,4 +232,13 @@ func (h *Handler) listCovers(w http.ResponseWriter, r *http.Request) {
 		items = []ListedCover{}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"items": items})
+}
+
+func (h *Handler) pipelineOptions(w http.ResponseWriter, r *http.Request) {
+	o, err := h.api.PipelineOptions(r.Context(), actor(r))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, o)
 }

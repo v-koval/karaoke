@@ -51,6 +51,10 @@ type fakeAPI struct {
 	lastCover CoverUploadRequest
 }
 
+func (f *fakeAPI) PipelineOptions(_ context.Context, u auth.User) (PipelineOptions, error) {
+	f.lastUser = u
+	return PipelineOptions{}, f.err
+}
 func (f *fakeAPI) Create(_ context.Context, u auth.User, in CreateInput) (Production, error) {
 	f.lastUser = u
 	return Production{ID: "p1", Title: in.Title, Status: "uploaded"}, f.err
@@ -103,7 +107,7 @@ func newHarness(t *testing.T) *harness {
 	t.Helper()
 	store := sessionStore{sessions: map[string]auth.SessionRecord{}}
 	toks := map[string][2]string{}
-	for _, role := range []string{"admin", "editor"} {
+	for _, role := range []string{"admin", "editor", "participant"} {
 		tok, th, _ := auth.NewToken()
 		csrf, ch, _ := auth.NewToken()
 		store.sessions[string(th)] = auth.SessionRecord{User: auth.User{ID: role + "-id", Email: role + "@x", Role: role}, Active: true, CSRFHash: ch, ExpiresAt: time.Now().Add(time.Hour)}

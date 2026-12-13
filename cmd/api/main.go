@@ -124,7 +124,8 @@ func run() error {
 		return err
 	}
 	productionSvc := productions.NewService(productions.NewRepository(pool), store, productions.Options{MaxSourceBytes: cfg.MaxSourceBytes,
-		WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel, ScoreTranscriber: cfg.ScoreTranscriber})
+		WhisperModel: cfg.WhisperModel, DemucsModel: cfg.DemucsModel, ScoreTranscriber: cfg.ScoreTranscriber,
+		AllowedWhisperModels: cfg.PipelineWhisperModels, AllowedDemucsModels: cfg.PipelineDemucsModels, AllowedScoreTranscribers: cfg.PipelineScoreTranscribers})
 	jobSvc := jobs.NewService(jobs.NewRepository(pool), store, jobs.Options{MaxDurationMS: cfg.MaxDurationMS, Objects: store,
 		ValidateDraft: validator.ValidateDraft, VerifyPackage: packages.NewVerifier(store, validator).Verify})
 	catalogRepo := catalog.NewRepository(pool)

@@ -10,6 +10,7 @@ import (
 	"mime"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -47,6 +48,11 @@ type Options struct {
 	WhisperModel     string
 	DemucsModel      string
 	ScoreTranscriber string
+	// Allowed* are what a manual reprocess may select (default: just the
+	// default above).
+	AllowedWhisperModels     []string
+	AllowedDemucsModels      []string
+	AllowedScoreTranscribers []string
 }
 
 type Service struct {
@@ -68,7 +74,28 @@ func NewService(repo *Repository, store ObjectStore, opts Options) *Service {
 	if opts.ScoreTranscriber == "" {
 		opts.ScoreTranscriber = "basic_pitch"
 	}
+	if len(opts.AllowedWhisperModels) == 0 {
+		opts.AllowedWhisperModels = []string{opts.WhisperModel}
+	}
+	if len(opts.AllowedDemucsModels) == 0 {
+		opts.AllowedDemucsModels = []string{opts.DemucsModel}
+	}
+	if len(opts.AllowedScoreTranscribers) == 0 {
+		opts.AllowedScoreTranscribers = []string{opts.ScoreTranscriber}
+	}
 	return &Service{repo: repo, store: store, opts: opts, now: time.Now}
+}
+
+// PipelineOptions lists the reprocess choices (admins and editors).
+func (s *Service) PipelineOptions(_ context.Context, actor auth.User) (PipelineOptions, error) {
+	if !isStaff(actor) {
+		return PipelineOptions{}, ErrForbidden
+	}
+	return PipelineOptions{
+		WhisperModel:     ModelChoice{Default: s.opts.WhisperModel, Allowed: slices.Clone(s.opts.AllowedWhisperModels)},
+		DemucsModel:      ModelChoice{Default: s.opts.DemucsModel, Allowed: slices.Clone(s.opts.AllowedDemucsModels)},
+		ScoreTranscriber: ModelChoice{Default: s.opts.ScoreTranscriber, Allowed: slices.Clone(s.opts.AllowedScoreTranscribers)},
+	}, nil
 }
 
 var (

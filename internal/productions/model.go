@@ -92,7 +92,20 @@ type SignedURL struct {
 }
 
 // API is the behaviour the HTTP handler needs; *Service implements it.
+// ModelChoice is one reprocess setting: its configured default and what an editor may pick.
+type ModelChoice struct {
+	Default string   `json:"default"`
+	Allowed []string `json:"allowed"`
+}
+
+type PipelineOptions struct {
+	WhisperModel     ModelChoice `json:"whisper_model"`
+	DemucsModel      ModelChoice `json:"demucs_model"`
+	ScoreTranscriber ModelChoice `json:"score_transcriber"`
+}
+
 type API interface {
+	PipelineOptions(ctx context.Context, actor auth.User) (PipelineOptions, error)
 	Create(ctx context.Context, actor auth.User, in CreateInput) (Production, error)
 	List(ctx context.Context, actor auth.User) ([]Production, error)
 	Get(ctx context.Context, actor auth.User, id string) (Production, error)

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -38,6 +39,9 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("ASR_WHISPER_MODEL", "")
 	t.Setenv("DEMUCS_MODEL", "")
 	t.Setenv("SCORE_TRANSCRIBER", "")
+	t.Setenv("PIPELINE_WHISPER_MODELS", "")
+	t.Setenv("PIPELINE_DEMUCS_MODELS", "")
+	t.Setenv("PIPELINE_SCORE_TRANSCRIBERS", "")
 	t.Setenv("SECURE_COOKIES", "")
 	t.Setenv("DELETION_JANITOR_INTERVAL", "")
 	t.Setenv("LYRICS_SEARCH_ENABLED", "")
@@ -821,5 +825,47 @@ func TestParticipantDeploymentEnvironment(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestPipelineAllowedLists(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("SCORE_TRANSCRIBER", "basic_pitch")
+	t.Setenv("PIPELINE_SCORE_TRANSCRIBERS", "basic_pitch, stem_ensemble")
+	t.Setenv("PIPELINE_DEMUCS_MODELS", "htdemucs,htdemucs_6s")
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(c.PipelineScoreTranscribers, []string{"basic_pitch", "stem_ensemble"}) ||
+		!reflect.DeepEqual(c.PipelineDemucsModels, []string{"htdemucs", "htdemucs_6s"}) ||
+		!reflect.DeepEqual(c.PipelineWhisperModels, []string{c.WhisperModel}) {
+		t.Fatalf("lists %v %v %v", c.PipelineScoreTranscribers, c.PipelineDemucsModels, c.PipelineWhisperModels)
+	}
+	for name, env := range map[string][2]string{
+		"default missing":     {"PIPELINE_SCORE_TRANSCRIBERS", "stem_ensemble"},
+		"unknown transcriber": {"PIPELINE_SCORE_TRANSCRIBERS", "basic_pitch,magic"},
+		"ensemble without 6s": {"PIPELINE_DEMUCS_MODELS", "htdemucs"},
+		"bad demucs name":     {"PIPELINE_DEMUCS_MODELS", "htdemucs,Bad Name"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(env[0], env[1])
+			if _, err := Load(); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
+
+func TestStemEnsembleRequiresSixStemDemucs(t *testing.T) {
+	setValidEnv(t)
+	t.Setenv("SCORE_TRANSCRIBER", "stem_ensemble")
+	t.Setenv("DEMUCS_MODEL", "htdemucs")
+	if _, err := Load(); err == nil {
+		t.Fatal("stem_ensemble with htdemucs accepted")
+	}
+	t.Setenv("DEMUCS_MODEL", "htdemucs_6s")
+	if _, err := Load(); err != nil {
+		t.Fatal(err)
 	}
 }
