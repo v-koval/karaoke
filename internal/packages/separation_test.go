@@ -127,3 +127,20 @@ func TestParseSeparationSnapshotRejectsHalfOfTheExtraStems(t *testing.T) {
 		}
 	}
 }
+
+func TestParseSeparationSnapshotBindsExtraStemsToTheSixStemModel(t *testing.T) {
+	production, inputHash, sha := "85ed175b-2677-4093-8b61-700fd0c975eb", strings.Repeat("a", 64), strings.Repeat("b", 64)
+	// A legacy four-stem output recorded under htdemucs_6s must not become a
+	// silent three-stem accompaniment.
+	legacy := separationOutput(production, inputHash, sha)
+	legacy["model"] = "htdemucs_6s"
+	if _, err := parseSeparationSnapshot(production, inputHash, sha, "htdemucs_6s", legacy); err == nil {
+		t.Fatal("htdemucs_6s output without piano and guitar accepted")
+	}
+	// Four-stem models never produce piano or guitar.
+	foreign := sixStemOutput(production, inputHash, sha)
+	foreign["model"] = "htdemucs"
+	if _, err := parseSeparationSnapshot(production, inputHash, sha, "htdemucs", foreign); err == nil {
+		t.Fatal("htdemucs output with piano and guitar accepted")
+	}
+}

@@ -1030,3 +1030,19 @@ def test_separate_six_stem_model_uploads_six_stems(client, storage, settings, in
     _, result = run("separate", client, settings, job)
     assert result.output["model"] == "htdemucs_6s"
     assert {k for k in result.output if k != "model"} == {"vocals", "drums", "bass", "other", "piano", "guitar"}
+
+
+def test_separate_reuse_rejects_legacy_four_stem_output_of_the_six_stem_model(client, storage, settings, ingested, fake_separate):
+    job = make_job("separate", input_hash="ce" * 32,
+                   input={"source_key": SOURCE_KEY, "ingest": {"working_wav": ingested, "duration_ms": 2000}},
+                   parameters={"demucs_model": "htdemucs_6s"})
+    run("separate", client, settings, job)
+    key = f"productions/{PROD}/working/separate/{'ce' * 32}/stage.json"
+    manifest = json.loads(storage.objects[key])
+    for name in ("piano", "guitar"):
+        del manifest["output"][name]
+    manifest["artifacts"] = [a for a in manifest["artifacts"] if not a["storage_key"].endswith(("piano.wav", "guitar.wav"))]
+    storage.objects[key] = json.dumps(manifest).encode()
+    _, result = run("separate", client, settings, job)
+    assert len(fake_separate.calls) == 2
+    assert {k for k in result.output if k != "model"} == set(demucs.SIX_STEMS)

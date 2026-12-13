@@ -673,3 +673,12 @@ def test_mix_command_sums_five_stems(tmp_path, monkeypatch):
     graph = command[command.index("-filter_complex") + 1]
     assert "[drums][bass][other][piano][guitar]amix=inputs=5:" in graph
     assert "weights=1 1 1 1 1," in graph
+
+
+def test_parser_rejects_stem_count_that_does_not_match_the_model():
+    six_with_three = valid_separated_input()
+    six_with_three["demucs_model"] = "htdemucs_6s"
+    assert_invalid_input(six_with_three)
+    four_with_five = five_stem_input()
+    four_with_five["demucs_model"] = "htdemucs"
+    assert_invalid_input(four_with_five)

@@ -93,6 +93,10 @@ func parseSeparationSnapshot(productionID, inputHash, sourceSHA, expectedModel s
 	if !ok {
 		return separationSnapshot{}, fmt.Errorf("separation output has only one of piano and guitar")
 	}
+	// Only the six-stem model writes piano and guitar, and it always does.
+	if (expectedModel == "htdemucs_6s") != (len(names) == 5) {
+		return separationSnapshot{}, fmt.Errorf("separation stems do not match model %q", expectedModel)
+	}
 	for _, name := range names {
 		value, ok := output[name]
 		if !ok {

@@ -3,7 +3,9 @@
 The input parser accepts only the server-produced snapshot for the exact
 accompaniment stems: drums, bass and other (plus piano and guitar from six-stem
 models). The mixer never opens a vocals or full-source input; its
-complete filter graph is versioned by :data:`MIX_VERSION`.
+complete filter graph is versioned by :data:`MIX_VERSION`. That version names
+the algorithm (unity-weight sum of every non-vocal stem, then the limiter); the
+graph itself is built per stem set, with three or five inputs.
 """
 
 from __future__ import annotations
@@ -14,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
-from .adapters import ffmpeg
+from .adapters import demucs, ffmpeg
 from .adapters.base import StageError, run_bounded
 from .package import frames_for
 
@@ -86,10 +88,12 @@ def parse_separated_input(job_input: Mapping[str, Any], *, production_id: str) -
         raise _invalid("Separated accompaniment has an unsupported mix version")
     stems = job_input.get("stems")
     order = stem_set(stems) if isinstance(stems, Mapping) else None
-    if order is None or len(stems) != len(order):
+    if order is None:
         raise _invalid(
             "Separated accompaniment needs exactly drums, bass and other, optionally with both piano and guitar"
         )
+    if len(order) != len(demucs.stems_for(demucs_model)) - 1:  # every model stem but vocals
+        raise _invalid("The separated stems do not match the stems the Demucs model produces")
 
     descriptors = []
     separation_input_hash = None
@@ -149,7 +153,9 @@ def mix_no_vocals(
     workdir.mkdir(parents=True, exist_ok=True)
     start_frames = frames_for(start_ms)
     frames = frames_for(duration_ms)
-    names = BASE_STEMS + EXTRA_STEMS if all(n in stems for n in EXTRA_STEMS) else BASE_STEMS
+    names = stem_set(n for n in stems if n in BASE_STEMS + EXTRA_STEMS)  # vocals and others are never mixed
+    if names is None:
+        raise _invalid("The mix needs drums, bass and other, optionally with both piano and guitar")
     command = ["ffmpeg", "-nostdin", "-y"]
     for name in names:
         command.extend(["-i", str(stems[name])])

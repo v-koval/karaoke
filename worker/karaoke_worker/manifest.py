@@ -18,6 +18,7 @@ from typing import Any, Mapping
 
 from .adapters.base import StageError
 from .contracts import contract_json_dumps, validate_contract
+from .separated import stem_set
 
 FORMAT_VERSION = 1
 MANIFEST_NAME = "manifest.json"
@@ -114,7 +115,9 @@ def build_manifest_v2(*, package_id: str, revision_id: str, title: str, artist: 
                       stems: Mapping[str, Mapping[str, Any]], renderer_versions: Mapping[str, str],
                       root: Path) -> dict:
     """Build a v2 manifest without exposing private stem storage descriptors."""
-    names = ("drums", "bass", "other", "piano", "guitar") if all(n in stems for n in ("piano", "guitar"))         else ("drums", "bass", "other")
+    names = stem_set(stems)
+    if names is None:
+        raise StageError("invalid_input", "The manifest needs drums, bass and other, optionally with both piano and guitar", False)
     public_stems = {
         name: {"sha256": stems[name]["sha256"], "size_bytes": stems[name]["size_bytes"]}
         for name in names

@@ -38,6 +38,8 @@ CONFIG = "c0" * 32
 PREVIEW_HASH = "d1" * 32
 SEPARATION_HASH = "12" * 32
 STEM_BYTES = {name: f"RIFF {name} fixture".encode() for name in separated.STEM_NAMES}
+FIVE_STEM_BYTES = {name: f"RIFF {name} fixture".encode() for name in separated.BASE_STEMS + separated.EXTRA_STEMS}
+REAL_MIX_NO_VOCALS = separated.mix_no_vocals
 VIS = {"schema_version": 1, "theme": "dark", "background": "#101828", "foreground": "#F4F4F5", "show_wave": True}
 LYRICS = {"schema_version": 1, "duration_ms": 4000, "language": "ru", "lines": [
     {"id": "219f3c3b-99b0-4970-a1ed-315f1630bb6b", "text": "Привет <мир>", "start_ms": 0, "end_ms": 500, "confidence": 0.9,
@@ -117,11 +119,12 @@ def preview_job(start=500, end=2500):
                parameters={}, attempt=1, lease_token="lease")
 
 
-def separated_preview_job(api, start=1000, end=2500, stem_bytes=None):
+def separated_preview_job(api, start=1000, end=2500, stem_bytes=None, demucs_model="htdemucs"):
     stem_bytes = STEM_BYTES if stem_bytes is None else stem_bytes
-    assert set(stem_bytes) == set(separated.STEM_NAMES)
+    order = separated.stem_set(stem_bytes)
+    assert order is not None
     stems = {}
-    for name in separated.STEM_NAMES:
+    for name in order:
         content = stem_bytes[name]
         key = f"productions/{PROD}/working/separate/{SEPARATION_HASH}/{name}.wav"
         api.objects[key] = content
@@ -139,7 +142,7 @@ def separated_preview_job(api, start=1000, end=2500, stem_bytes=None):
         "renderer_version": "karaoke-separated-render-1",
         "accompaniment_mode": "demucs_no_vocals",
         "source_sha256": SRC_SHA,
-        "demucs_model": "htdemucs",
+        "demucs_model": demucs_model,
         "mix_version": separated.MIX_VERSION,
         "stems": stems,
     }
@@ -149,9 +152,10 @@ def separated_preview_job(api, start=1000, end=2500, stem_bytes=None):
 
 def separated_package_job(api, *, stem_bytes=None, job_revision=REV, **over):
     stem_bytes = STEM_BYTES if stem_bytes is None else stem_bytes
-    assert set(stem_bytes) == set(separated.STEM_NAMES)
+    order = separated.stem_set(stem_bytes)
+    assert order is not None
     stems = {}
-    for name in separated.STEM_NAMES:
+    for name in order:
         content = stem_bytes[name]
         key = f"productions/{PROD}/working/separate/{SEPARATION_HASH}/{name}.wav"
         api.objects[key] = content
@@ -951,3 +955,52 @@ def test_cover_font_dir_setting():
     assert Settings().cover_font_dir == Path("/usr/share/fonts/truetype/dejavu")
     assert Settings.from_env({"COVER_FONT_DIR": "/opt/fonts"}).cover_font_dir == Path("/opt/fonts")
     assert Settings.from_env({"COVER_FONT_DIR": ""}).cover_font_dir == Path("/usr/share/fonts/truetype/dejavu")
+
+
+@pytest.fixture
+def real_five_stem_mix(media, monkeypatch):
+    """Run the real mix_no_vocals command builder, recording the ffmpeg command it builds."""
+    commands = []
+
+    def mix(stems, workdir, *, start_ms, duration_ms, timeout, cancel_event):
+        out = media.mix(stems, workdir, start_ms=start_ms, duration_ms=duration_ms, timeout=timeout,
+                        cancel_event=cancel_event)
+        monkeypatch.setattr(separated, "run_bounded", lambda command, *a, **kw: commands.append(list(command)))
+        monkeypatch.setattr(separated.ffmpeg, "decoded_pcm_frames", lambda body: package.frames_for(duration_ms))
+        REAL_MIX_NO_VOCALS(stems, workdir, start_ms=start_ms, duration_ms=duration_ms, timeout=timeout,
+                           cancel_event=cancel_event)
+        return out
+
+    monkeypatch.setattr(separated, "mix_no_vocals", mix)
+    return commands
+
+
+def _five_stem_graph(commands):
+    assert len(commands) == 1
+    inputs = [commands[0][i + 1] for i, arg in enumerate(commands[0]) if arg == "-i"]
+    assert [Path(p).name for p in inputs] == [f"{n}.wav" for n in separated.BASE_STEMS + separated.EXTRA_STEMS]
+    return commands[0][commands[0].index("-filter_complex") + 1]
+
+
+def test_five_stem_preview_downloads_five_stems_and_mixes_five_inputs(api, client, settings, media, real_five_stem_mix):
+    job = separated_preview_job(api, stem_bytes=FIVE_STEM_BYTES, demucs_model="htdemucs_6s")
+    run("render_preview", job, client, settings)
+    names = separated.BASE_STEMS + separated.EXTRA_STEMS
+    assert api.gets == [job.input["stems"][name]["storage_key"] for name in names]
+    assert media.mixes[0]["names"] == names
+    assert "amix=inputs=5" in _five_stem_graph(real_five_stem_mix)
+
+
+def test_five_stem_package_downloads_five_stems_and_lists_them_in_the_manifest(
+    api, client, settings, media, real_five_stem_mix
+):
+    job = separated_package_job(api, stem_bytes=FIVE_STEM_BYTES, demucs_model="htdemucs_6s")
+    run("render_package", job, client, settings)
+    names = separated.BASE_STEMS + separated.EXTRA_STEMS
+    assert api.gets == [job.input["stems"][name]["storage_key"] for name in names]
+    assert "amix=inputs=5" in _five_stem_graph(real_five_stem_mix)
+    manifest = json.loads(api.objects[PREFIX + "manifest.json"])
+    validate_contract("manifest_v2", manifest)
+    assert manifest["accompaniment"]["demucs_model"] == "htdemucs_6s"
+    assert list(manifest["accompaniment"]["stems"]) == list(names)
+    assert manifest["accompaniment"]["stems"]["piano"]["size_bytes"] == len(FIVE_STEM_BYTES["piano"])

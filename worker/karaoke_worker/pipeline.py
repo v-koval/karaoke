@@ -11,7 +11,7 @@ Each job runs in its own temporary workspace (removed even on failure):
   ``{"working_wav": <artifact>, "duration_ms", "media_kind", "technical"}``.
 * ``separate`` downloads ``input.ingest.working_wav`` (hash-checked), runs CPU
   Demucs and completes with ``{"vocals", "drums", "bass", "other": <artifact>,
-  "model"}``.
+  "model"}`` (plus ``"piano"`` and ``"guitar"`` for ``htdemucs_6s``).
 * ``transcribe_lyrics`` runs faster-whisper on the vocals stem (see
   :mod:`karaoke_worker.lyrics`) and uploads ``lyrics.json``.
 * ``transcribe_score`` downloads (hash-checked) ``working.wav`` and the four
@@ -261,6 +261,11 @@ class _Stage:
         for field, value in (expected or {}).items():
             if field not in manifest["output"] or manifest["output"][field] != value:
                 return self._reject(f"stored {field} does not match the job parameters")
+        if self.stage == "separate":
+            # A pre-six-stem run of htdemucs_6s stored only four stems; recompute it.
+            stem_keys = {"model"} | set(demucs.stems_for(manifest["output"]["model"]))
+            if set(manifest["output"]) != stem_keys:
+                return self._reject("stored stems do not match the model")
         artifacts = manifest["artifacts"]
         warnings = manifest.get("warnings", [])
         if not (isinstance(warnings, list) and all(_is_warning(w) for w in warnings)):
@@ -456,6 +461,7 @@ def _transcribe_score(stage: _Stage) -> HandlerResult:
     duration_ms = ingest_out.get("duration_ms")
     if isinstance(duration_ms, bool) or not isinstance(duration_ms, int) or duration_ms <= 0:
         raise StageError("invalid_input", "transcribe_score input has no positive ingest duration_ms", False)
+    # Deliberately only the four base stems: piano and guitar never feed transcription.
     inputs = {"working": ingest_out.get("working_wav"), **{name: separate_out.get(name) for name in demucs.STEMS}}
     for name, artifact in inputs.items():
         if not (_is_artifact(artifact) and _safe_working_key(artifact["storage_key"], job.production_id)):

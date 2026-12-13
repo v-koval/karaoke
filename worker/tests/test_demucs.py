@@ -172,4 +172,4 @@ def test_six_stem_model_returns_piano_and_guitar(tmp_path, monkeypatch):
 
 def test_stems_for_defaults_to_four():
     assert demucs.stems_for("htdemucs") == ("vocals", "drums", "bass", "other")
-    assert demucs.stems_for("htdemucs_6s")[-2:] == ("piano", "guitar")
+    assert demucs.stems_for("htdemucs_6s") == demucs.SIX_STEMS == ("vocals", "drums", "bass", "other", "piano", "guitar")
