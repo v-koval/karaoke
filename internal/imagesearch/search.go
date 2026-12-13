@@ -36,7 +36,7 @@ const (
 	// MBAttempts is how often a MusicBrainz search is tried when it answers 503
 	// (its server is often globally busy, with Retry-After: 1); each try goes
 	// through the gate, so tries are at least MBInterval apart.
-	MBAttempts       = 3
+	MBAttempts       = 6
 	MaxJSONBytes     = 2 << 20
 	MaxThumbBytes    = 256 << 10
 	ThumbTimeout     = 4 * time.Second
