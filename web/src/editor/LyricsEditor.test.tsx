@@ -377,5 +377,28 @@ describe('LyricsEditor compact grid', () => {
     render(<Harness />)
     expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveTextContent('▸ 3')
   })
+
+  it('explains refusals in m:ss.mmm, matching the fields', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await typeInto(user, 'Конец строки 1', '5200')
+    expect(screen.getByRole('alert')).toHaveTextContent(/начинается в 0:0\d\.\d{3}\)/)
+    expect(screen.getByRole('alert')).not.toHaveTextContent(/мс/)
+  })
+
+  it('refuses a time past the end of the song before editing', async () => {
+    const user = userEvent.setup()
+    render(<Harness />)
+    await typeInto(user, 'Начало строки 1', '0:11')
+    expect(screen.getByRole('alert')).toHaveTextContent('Время должно быть не позже 0:10.000')
+    expect(doc().lines[0].start_ms).not.toBe(11000)
+  })
+
+  it('announces the confidence and the word count to assistive technology', () => {
+    render(<Harness />)
+    const first = screen.getByRole('listitem', { name: 'Строка 1' })
+    expect(within(first).getByText(/уверенность/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Слова строки 1' })).toHaveAccessibleDescription('Слов: 3')
+  })
 })
 

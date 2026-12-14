@@ -1,4 +1,5 @@
 import { HISTORY_LIMIT, isUuid, newId, type History, type LocalFieldError } from './scoreReducer'
+import { formatTime } from './timeFormat'
 import type { Line, Lyrics, Visualizer, Word } from './types'
 
 // Pure lyrics editing state, the counterpart of scoreReducer. Every edit goes
@@ -118,13 +119,13 @@ function withWords(lyrics: Lyrics, li: number, words: Word[], notice?: string): 
 function lineTimingError(lyrics: Lyrics, li: number, start: number, end: number): string | null {
   const line = lyrics.lines[li]
   if (!isInt(start) || !isInt(end)) return 'Время должно быть целым числом миллисекунд'
-  if (start < 0) return 'Начало не может быть меньше 0 мс'
+  if (start < 0) return 'Начало не может быть меньше 0:00.000'
   if (start >= end) return 'Конец строки должен быть позже её начала'
-  if (end > lyrics.duration_ms) return `Строка выходит за длительность песни (${lyrics.duration_ms} мс)`
+  if (end > lyrics.duration_ms) return `Строка выходит за длительность песни (${formatTime(lyrics.duration_ms)})`
   const prev = lyrics.lines[li - 1]
-  if (prev && start < prev.end_ms) return `Строка пересекается с предыдущей (она заканчивается в ${prev.end_ms} мс)`
+  if (prev && start < prev.end_ms) return `Строка пересекается с предыдущей (она заканчивается в ${formatTime(prev.end_ms)})`
   const next = lyrics.lines[li + 1]
-  if (next && end > next.start_ms) return `Строка пересекается со следующей (она начинается в ${next.start_ms} мс)`
+  if (next && end > next.start_ms) return `Строка пересекается со следующей (она начинается в ${formatTime(next.start_ms)})`
   if (line.words.some((w) => w.start_ms < start || w.end_ms > end)) return 'Начало и конец строки должны охватывать все её слова'
   return null
 }
@@ -132,11 +133,11 @@ function lineTimingError(lyrics: Lyrics, li: number, start: number, end: number)
 function wordTimingError(line: Line, wi: number, start: number, end: number): string | null {
   if (!isInt(start) || !isInt(end)) return 'Время должно быть целым числом миллисекунд'
   if (start >= end) return 'Конец слова должен быть позже его начала'
-  if (start < line.start_ms || end > line.end_ms) return `Слово должно оставаться внутри строки (${line.start_ms}–${line.end_ms} мс)`
+  if (start < line.start_ms || end > line.end_ms) return `Слово должно оставаться внутри строки (${formatTime(line.start_ms)}–${formatTime(line.end_ms)})`
   const prev = line.words[wi - 1]
-  if (prev && start < prev.end_ms) return `Слово пересекается с предыдущим (оно заканчивается в ${prev.end_ms} мс)`
+  if (prev && start < prev.end_ms) return `Слово пересекается с предыдущим (оно заканчивается в ${formatTime(prev.end_ms)})`
   const next = line.words[wi + 1]
-  if (next && end > next.start_ms) return `Слово пересекается со следующим (оно начинается в ${next.start_ms} мс)`
+  if (next && end > next.start_ms) return `Слово пересекается со следующим (оно начинается в ${formatTime(next.start_ms)})`
   return null
 }
 
@@ -144,7 +145,7 @@ function split(lyrics: Lyrics, li: number, atMs: number, id: string): Outcome {
   const line = lyrics.lines[li]
   if (!isUuid(id) || lyrics.lines.some((l) => l.id === id)) return { error: 'Некорректный идентификатор новой строки' }
   if (!isInt(atMs) || atMs <= line.start_ms || atMs >= line.end_ms) {
-    return { error: `Точка разделения должна быть внутри строки (${line.start_ms}–${line.end_ms} мс)` }
+    return { error: `Точка разделения должна быть внутри строки (${formatTime(line.start_ms)}–${formatTime(line.end_ms)})` }
   }
   if (line.words.length === 0) return { error: 'В строке нет слов — разделять нечего' }
   // A line with words shows the join of its words, so each half's text is

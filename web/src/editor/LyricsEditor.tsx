@@ -218,6 +218,7 @@ function LineRow({
         <div className="line-meta">
           <span className="line-number">{number}</span>
           <span className={`confidence${low ? ' low' : ''}`} title={`Уверенность распознавания ${percent}%`}>
+            <span className="visually-hidden">уверенность </span>
             {percent}%
           </span>
           {low && (
@@ -272,6 +273,7 @@ function LineRow({
             data-words-toggle=""
             aria-label={`Слова строки ${number}`}
             title={`Слова строки ${number}`}
+            aria-describedby={`${wordsId}-count`}
             aria-expanded={open}
             aria-controls={open ? wordsId : undefined}
             onClick={onToggle}
@@ -280,6 +282,9 @@ function LineRow({
               {open ? '▾' : '▸'} {line.words.length}
             </span>
           </button>
+          <span id={`${wordsId}-count`} className="visually-hidden">
+            Слов: {line.words.length}
+          </span>
           {isLast ? (
             <Gap />
           ) : (
@@ -289,7 +294,7 @@ function LineRow({
         </div>
       </div>
       {open && (
-        <fieldset className="lyrics-words" id={wordsId} aria-label={`Слова строки ${number}`}>
+        <fieldset className="lyrics-words" id={wordsId}>
           <legend className="visually-hidden">Слова строки {number}</legend>
           {line.words.length === 0 ? (
             <p className="muted">В строке нет слов.</p>
