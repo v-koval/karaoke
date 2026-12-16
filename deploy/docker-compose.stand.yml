@@ -1,0 +1,179 @@
+# Состав стенда Karaoke на сервере. bootstrap.sh кладёт этот файл в
+# <REMOTE_ROOT>/docker-compose.yml ОДИН РАЗ, если там ещё ничего нет; дальше
+# файл принадлежит человеку, и деплой его только читает.
+#
+# Отличия от deploy/docker-compose.yml (локальная разработка):
+#   * api и worker поднимаются из karaoke-api:current и karaoke-worker:current,
+#     которые готовит деплой (pull_policy: never — реестра нет, build: нет);
+#   * секреты обязательны (${…:?}): умолчаний «только для локальной проверки»
+#     здесь нет вовсе;
+#   * все порты публикуются только на 127.0.0.1: наружу стенд смотрит через
+#     nginx (deploy/nginx/karaoke.conf). Postgres не публикуется совсем;
+#   * сеть с закреплённым шлюзом из deploy/docker-compose.internet.yml: nginx
+#     доходит до API через шлюз, и KARAOKE_TRUSTED_PROXIES = <шлюз>/32;
+#   * ограничение размера журналов docker.
+#
+# Значения подставляются из <REMOTE_ROOT>/.env (compose читает его сам).
+#
+# ВАЖНО: имя проекта (name:) и имена томов входят в полные имена томов docker
+# (karaoke_postgres-data, …). Их смена на работающем стенде поднимет postgres и
+# MinIO на НОВЫХ ПУСТЫХ томах — данные будут выглядеть пропавшими.
+name: karaoke
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+services:
+  postgres:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${KARAOKE_DB_USER:-karaoke}
+      POSTGRES_PASSWORD: ${KARAOKE_DB_PASSWORD:?задайте KARAOKE_DB_PASSWORD в .env}
+      POSTGRES_DB: ${KARAOKE_DB_NAME:-karaoke}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    volumes: ["postgres-data:/var/lib/postgresql/data"]
+    logging: *logging
+
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    restart: unless-stopped
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${KARAOKE_S3_ACCESS_KEY:?задайте KARAOKE_S3_ACCESS_KEY в .env}
+      MINIO_ROOT_PASSWORD: ${KARAOKE_S3_SECRET_KEY:?задайте KARAOKE_S3_SECRET_KEY в .env}
+      # Origin интерфейса: браузер кладёт исходники и читает медиа по
+      # подписанным ссылкам напрямую из MinIO.
+      MINIO_API_CORS_ALLOW_ORIGIN: ${KARAOKE_CORS_ORIGINS:?задайте KARAOKE_CORS_ORIGINS в .env}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/minio/health/live"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
+    ports:
+      # S3 API — за nginx (s3.<домен>), консоль — только через ssh-туннель.
+      - "127.0.0.1:${KARAOKE_MINIO_API_PORT:-8097}:9000"
+      - "127.0.0.1:${KARAOKE_MINIO_CONSOLE_PORT:-8098}:9001"
+    volumes: ["minio-data:/data"]
+    logging: *logging
+
+  minio-init:
+    # Разовое создание приватного бакета (идемпотентно); release.sh запускает
+    # его перед каждой выкладкой через `compose run --rm`.
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+    depends_on:
+      minio: {condition: service_healthy}
+    restart: "no"
+    environment:
+      S3_ACCESS_KEY: ${KARAOKE_S3_ACCESS_KEY:?}
+      S3_SECRET_KEY: ${KARAOKE_S3_SECRET_KEY:?}
+      S3_BUCKET: ${KARAOKE_S3_BUCKET:-karaoke}
+    entrypoint: ["sh", "-c", "mc alias set local http://minio:9000 \"$$S3_ACCESS_KEY\" \"$$S3_SECRET_KEY\" >/dev/null && mc mb --ignore-existing \"local/$$S3_BUCKET\" && mc anonymous set none \"local/$$S3_BUCKET\""]
+    logging: *logging
+
+  api:
+    image: karaoke-api:current
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      postgres: {condition: service_healthy}
+      minio: {condition: service_healthy}
+    environment:
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_USER: ${KARAOKE_DB_USER:-karaoke}
+      DB_PASSWORD: ${KARAOKE_DB_PASSWORD:?}
+      DB_NAME: ${KARAOKE_DB_NAME:-karaoke}
+      S3_ENDPOINT: http://minio:9000
+      S3_PUBLIC_ENDPOINT: ${KARAOKE_S3_PUBLIC_ENDPOINT:?задайте KARAOKE_S3_PUBLIC_ENDPOINT в .env}
+      S3_REGION: us-east-1
+      S3_BUCKET: ${KARAOKE_S3_BUCKET:-karaoke}
+      S3_ACCESS_KEY: ${KARAOKE_S3_ACCESS_KEY:?}
+      S3_SECRET_KEY: ${KARAOKE_S3_SECRET_KEY:?}
+      WORKER_TOKEN: ${KARAOKE_WORKER_TOKEN:?задайте KARAOKE_WORKER_TOKEN в .env}
+      SESSION_TTL: ${KARAOKE_SESSION_TTL:-24h}
+      MAX_SOURCE_BYTES: ${KARAOKE_MAX_SOURCE_BYTES:-1073741824}
+      MAX_DURATION_MS: ${KARAOKE_MAX_DURATION_MS:-1200000}
+      MAX_SOUNDFONT_BYTES: ${KARAOKE_MAX_SOUNDFONT_BYTES:-2147483648}
+      RENDERER_VERSION: ${KARAOKE_RENDERER_VERSION:-karaoke-render-3}
+      ASR_WHISPER_MODEL: ${KARAOKE_ASR_WHISPER_MODEL:-small}
+      DEMUCS_MODEL: ${KARAOKE_DEMUCS_MODEL:-htdemucs}
+      SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
+      PIPELINE_WHISPER_MODELS: ${KARAOKE_PIPELINE_WHISPER_MODELS:-}
+      PIPELINE_DEMUCS_MODELS: ${KARAOKE_PIPELINE_DEMUCS_MODELS:-}
+      PIPELINE_SCORE_TRANSCRIBERS: ${KARAOKE_PIPELINE_SCORE_TRANSCRIBERS:-}
+      LYRICS_SEARCH_ENABLED: ${KARAOKE_LYRICS_SEARCH_ENABLED:-false}
+      LYRICS_SEARCH_URL: ${KARAOKE_LYRICS_SEARCH_URL:-https://lrclib.net}
+      IMAGE_SEARCH_ENABLED: ${KARAOKE_IMAGE_SEARCH_ENABLED:-false}
+      SECURE_COOKIES: ${KARAOKE_SECURE_COOKIES:-true}
+      TRUSTED_PROXIES: ${KARAOKE_TRUSTED_PROXIES:?задайте KARAOKE_TRUSTED_PROXIES в .env}
+      REGISTRATION_POW_DIFFICULTY: ${KARAOKE_REGISTRATION_POW_DIFFICULTY:-20}
+      RATE_LIMIT_LOGIN: ${KARAOKE_RATE_LIMIT_LOGIN:-5/1m}
+      RATE_LIMIT_LOGIN_IP: ${KARAOKE_RATE_LIMIT_LOGIN_IP:-30/1m}
+      RATE_LIMIT_CHALLENGE: ${KARAOKE_RATE_LIMIT_CHALLENGE:-30/1h}
+      RATE_LIMIT_REGISTRATION_IP: ${KARAOKE_RATE_LIMIT_REGISTRATION_IP:-20/1h}
+      RATE_LIMIT_REGISTRATION_EMAIL: ${KARAOKE_RATE_LIMIT_REGISTRATION_EMAIL:-5/24h}
+      RATE_LIMIT_PASSWORD: ${KARAOKE_RATE_LIMIT_PASSWORD:-10/1h}
+      RATE_LIMIT_ADMIN: ${KARAOKE_RATE_LIMIT_ADMIN:-120/1m}
+      DELETION_JANITOR_INTERVAL: ${KARAOKE_DELETION_JANITOR_INTERVAL:-5m}
+      ADMIN_EMAIL: ${KARAOKE_ADMIN_EMAIL:-}
+      ADMIN_PASSWORD: ${KARAOKE_ADMIN_PASSWORD:-}
+    # HEALTHCHECK задан в образе (deploy/stand/api.Dockerfile); отключать его
+    # нельзя — деплою нечем будет отличить рабочий стенд от сломанного.
+    ports: ["127.0.0.1:${KARAOKE_API_PORT:-8096}:8080"]
+    logging: *logging
+
+  worker:
+    image: karaoke-worker:current
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      api: {condition: service_healthy}
+    # Один процесс — одна задача за раз. Не масштабировать на одном CPU-хосте.
+    # SIGTERM даёт текущему шагу задачи доработать; незавершённую задачу после
+    # истечения аренды подхватит следующий запуск.
+    deploy:
+      replicas: 1
+    stop_grace_period: 60s
+    environment:
+      KARAOKE_API_URL: http://api:8080
+      WORKER_TOKEN: ${KARAOKE_WORKER_TOKEN:?}
+      WORKER_ID: ${KARAOKE_WORKER_ID:-worker-1}
+      MAX_SOURCE_BYTES: ${KARAOKE_MAX_SOURCE_BYTES:-1073741824}
+      MAX_DURATION_MS: ${KARAOKE_MAX_DURATION_MS:-1200000}
+      KARAOKE_WHISPER_CPU_THREADS: ${KARAOKE_WHISPER_CPU_THREADS:-4}
+      SCORE_TRANSCRIBER: ${KARAOKE_SCORE_TRANSCRIBER:-basic_pitch}
+      KARAOKE_MR_MT3_TIMEOUT_S: ${KARAOKE_MR_MT3_TIMEOUT_S:-7200}
+      KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S: ${KARAOKE_MR_MT3_DOWNLOAD_TIMEOUT_S:-300}
+      KARAOKE_MR_MT3_CACHE_DIR: /models/mr-mt3
+      KARAOKE_BEAT_THIS_TIMEOUT_S: ${KARAOKE_BEAT_THIS_TIMEOUT_S:-1800}
+      KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S: ${KARAOKE_BEAT_THIS_DOWNLOAD_TIMEOUT_S:-300}
+      KARAOKE_BEAT_THIS_CACHE_DIR: /models/beat-this
+    healthcheck:
+      # У воркера нет слушателя: healthy значит «достаёт до API».
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://api:8080/healthz', timeout=5)"]
+      interval: 15s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+    volumes: ["model-cache:/models"]
+    logging: *logging
+
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: ${KARAOKE_NETWORK_SUBNET:-172.30.0.0/24}
+          gateway: ${KARAOKE_NETWORK_GATEWAY:-172.30.0.1}
+
+volumes:
+  postgres-data:
+  minio-data:
+  model-cache:

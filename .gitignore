@@ -20,3 +20,9 @@ __pycache__/
 web/e2e/.output/
 web/test-results/
 web/playwright-report/
+
+# Деплой на стенд: адрес сервера и ключи, пакет релиза от --dry-run.
+deploy/deploy.conf
+deploy/id_*
+deploy/*_id_*
+/*.tar.xz

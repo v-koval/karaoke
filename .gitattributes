@@ -1,0 +1,9 @@
+# Скрипты деплоя исполняет bash (Git Bash локально, bash на сервере): с CRLF
+# они не запускаются («bad interpreter», «$'\r': command not found»).
+*.sh text eol=lf
+deploy/stand/*.Dockerfile text eol=lf
+deploy/env.stand.example text eol=lf
+deploy/docker-compose.stand.yml text eol=lf
+# Батники — наоборот, только CRLF: cmd.exe с LF неверно разбирает метки и goto.
+*.cmd text eol=crlf
+*.bat text eol=crlf

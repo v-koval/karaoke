@@ -20,6 +20,11 @@ docker compose -f deploy/docker-compose.yml --env-file /secure/karaoke.env ps   
 An Internet-facing stack adds `-f deploy/docker-compose.internet.yml` to
 every command and needs the env of [Internet deployment](#internet-deployment).
 
+To deploy from a developer machine (Windows included) to a server over SSH,
+with pre-flight checks, a database dump before every switch and automatic
+rollback, use the scripts in `deploy/` instead: see
+[deploy/README.md](../deploy/README.md) (`deploy.cmd` / `deploy.sh`).
+
 Services: `postgres`, `minio`, `minio-init` (one-time, idempotent private
 bucket creation), `api` (migrates the database on start, serves `/v1`,
 `/internal` and the UI, healthcheck `GET /healthz`), `worker` (one process,
