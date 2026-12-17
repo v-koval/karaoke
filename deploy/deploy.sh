@@ -268,7 +268,11 @@ fi
 release='$REMOTE_ROOT/releases/$RELEASE_ID'
 rm -rf \"\$release\"
 mkdir -p \"\$release\"
-if ! tar -xJf '$REMOTE_ROOT/incoming/$RELEASE_ID.tar.xz' -C \"\$release\" --no-same-owner; then
+# -m: файлы получают время распаковки, а не нулевое время из детерминированного
+# архива. Docker пересылает контекст сборки выборочно и файл с тем же размером
+# и временем считает неизменённым: без -m в образ попадал index.html прошлого
+# релиза (той же длины), и так же мог остаться старым код воркера.
+if ! tar -xmJf '$REMOTE_ROOT/incoming/$RELEASE_ID.tar.xz' -C \"\$release\" --no-same-owner; then
     rm -rf \"\$release\" '$REMOTE_ROOT/incoming/$RELEASE_ID.tar.xz'
     echo 'пакет не распаковался' >&2
     exit 1

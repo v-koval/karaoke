@@ -236,6 +236,32 @@ PREVIOUS_ID="$(tail -n 1 "$HISTORY" 2>/dev/null || true)"
 
 # --- Сборка образов релиза ------------------------------------------------------
 
+# DIGEST_SCRIPT печатает один хеш содержимого перечисленных путей (файлы и
+# каталоги, без __pycache__). Один и тот же текст выполняется на хосте и внутри
+# образа (busybox или debian), поэтому только переносимые команды.
+DIGEST_SCRIPT='for p in "$@"; do
+    if [ -d "$p" ]; then (cd "$p" && find . -type f ! -path "*/__pycache__/*" ! -name "*.pyc" | LC_ALL=C sort         | while IFS= read -r f; do sha256sum "$f"; done)
+    else sha256sum "$p" | cut -d" " -f1; fi
+done | sha256sum | cut -c1-64'
+
+# check_image_content сравнивает файлы релиза с тем, что попало в образ. Docker
+# пересылает контекст сборки выборочно и может подставить файл прошлой сборки;
+# образ с чужим кодом не должен дойти до переключения.
+#   check_image_content <образ> <каталог контекста> <путь в контексте>=<путь в образе>...
+check_image_content() {
+    local image="$1" ctx="$2" pair host_paths="" image_paths="" want got
+    shift 2
+    for pair in "$@"; do
+        host_paths="$host_paths $ctx/${pair%%=*}"
+        image_paths="$image_paths ${pair#*=}"
+    done
+    # shellcheck disable=SC2086 # пути без пробелов, разбиение нужно
+    want="$(sh -c "$DIGEST_SCRIPT" sh $host_paths)"
+    # shellcheck disable=SC2086
+    got="$(docker run --rm --entrypoint sh "$image" -c "$DIGEST_SCRIPT" sh $image_paths 2>/dev/null </dev/null || true)"
+    [ -n "$want" ] && [ "$want" = "$got" ]
+}
+
 say "сборка образа karaoke-api:$RELEASE_ID"
 docker build --quiet --pull=false --build-arg "API_BASE=$API_BASE" \
     -t "karaoke-api:$RELEASE_ID" "$RELEASE_DIR/api" >"$LOG_DIR/$RELEASE_ID.build.log" 2>&1 \
@@ -253,6 +279,7 @@ docker run --rm --entrypoint sh "karaoke-api:$RELEASE_ID" -c '
     rc=0; /usr/local/bin/api -h >/dev/null 2>&1 || rc=$?
     [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "api не запускается в образе (код $rc)" >&2; exit 1; }
 ' || fail "образ karaoke-api:$RELEASE_ID собран неполным, переключение не выполнялось"
+check_image_content "karaoke-api:$RELEASE_ID" "$RELEASE_DIR/api" web/dist=/app/web/dist RELEASE=/app/RELEASE     || fail "в образе karaoke-api:$RELEASE_ID не те файлы интерфейса, что в релизе (кэш контекста docker), переключение не выполнялось"
 
 say "сборка образа karaoke-worker:$RELEASE_ID (с проверкой импорта всех адаптеров)"
 docker build --pull=false --build-arg "WORKER_BASE=$WORKER_BASE" \
@@ -265,6 +292,9 @@ docker build --pull=false --build-arg "WORKER_BASE=$WORKER_BASE" \
         fi
         fail "образ воркера не собрался или не прошёл проверку импорта, переключение не выполнялось"
     }
+check_image_content "karaoke-worker:$RELEASE_ID" "$RELEASE_DIR/worker" \
+    karaoke_worker=/app/worker/karaoke_worker contracts=/app/contracts RELEASE=/app/RELEASE \
+    || fail "в образе karaoke-worker:$RELEASE_ID не тот код воркера, что в релизе (кэш контекста docker), переключение не выполнялось"
 
 # --- Инфраструктура -------------------------------------------------------------
 #

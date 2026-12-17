@@ -277,7 +277,7 @@ build_base() {
     local remote_ctx="$REMOTE_ROOT/incoming/base-$kind-${tag##*:}"
     say "  сборка $tag на сервере"
     [ "$kind" = worker ] && say "  (PyTorch, TensorFlow, Demucs и остальное из worker/uv.lock: 10–30 минут и ~6 ГБ, нужен интернет)"
-    tar -C "$ctx" -czf - . | send_stdin "rm -rf '$remote_ctx' && mkdir -p '$remote_ctx' && tar -xzf - -C '$remote_ctx'"
+    tar -C "$ctx" -czf - . | send_stdin "rm -rf '$remote_ctx' && mkdir -p '$remote_ctx' && tar -xmzf - -C '$remote_ctx'"
     rm -rf "$ctx"
 
     rsh "
