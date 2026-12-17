@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Link, Navigate, useLocation, useNavigate } from 'react-router-dom'
-import { ApiError } from '../api/client'
-import type { User } from '../api/identity'
+import { ApiError, isAbort } from '../api/client'
+import { registrationEnabled, type User } from '../api/identity'
 import { useAuth } from './AuthProvider'
 import { ThemeSwitch } from '../theme'
 
@@ -53,7 +53,18 @@ export function LoginPage() {
   const emailRef = useRef<HTMLInputElement>(null)
   const passwordRef = useRef<HTMLInputElement>(null)
 
+  // null until the server answers; an error keeps the link, as before the setting existed.
+  const [canRegister, setCanRegister] = useState<boolean | null>(null)
+
   useEffect(() => emailRef.current?.focus(), [])
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    registrationEnabled(ctrl.signal).then(setCanRegister, (err) => {
+      if (!isAbort(err) && !ctrl.signal.aborted) setCanRegister(true)
+    })
+    return () => ctrl.abort()
+  }, [])
 
   if (state.status === 'authenticated' && !submitting) return <Navigate to={safeRedirect(from, state.user)} replace />
 
@@ -107,9 +118,12 @@ export function LoginPage() {
         <button type="submit" className="primary" disabled={submitting || !email || !password}>
           {submitting ? 'Вход…' : 'Войти'}
         </button>
-        <p className="muted">
-          Нет аккаунта? <Link to="/register">Регистрация</Link>
-        </p>
+        {canRegister && (
+          <p className="muted">
+            Нет аккаунта? <Link to="/register">Регистрация</Link>
+          </p>
+        )}
+        {canRegister === false && <p className="muted">Нет аккаунта? Обратитесь к администратору.</p>}
       </form>
       <ThemeSwitch />
     </main>

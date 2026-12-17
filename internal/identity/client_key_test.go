@@ -42,6 +42,10 @@ func (a *clientRecordingAPI) ResetParticipantPassword(context.Context, auth.User
 	return "", nil
 }
 
+func (a *clientRecordingAPI) CreateParticipant(context.Context, auth.User, string) (CreatedParticipant, error) {
+	return CreatedParticipant{}, nil
+}
+
 func TestIdentityHandlersUseGroupedRateLimitClient(t *testing.T) {
 	api := &clientRecordingAPI{}
 	resolver := auth.NewClientIPResolver([]netip.Prefix{netip.MustParsePrefix("10.0.0.0/8")})

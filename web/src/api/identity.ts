@@ -45,3 +45,12 @@ export const changePassword = (current_password: string, new_password: string, s
     body: JSON.stringify({ current_password, new_password }),
     signal,
   })
+
+/**
+ * Whether participants may register themselves (REGISTRATION_ENABLED on the
+ * server). Only an explicit `false` closes registration.
+ */
+export async function registrationEnabled(signal?: AbortSignal): Promise<boolean> {
+  const res = await apiFetch<{ enabled?: unknown }>('/v1/auth/register/status', { signal })
+  return res?.enabled !== false
+}

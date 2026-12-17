@@ -42,7 +42,7 @@ func NewHandler(api API, opts ...HandlerOptions) *Handler {
 
 func isIdentityPath(path string) bool {
 	switch path {
-	case "/v1/auth/register/challenge", "/v1/auth/register", "/v1/auth/password/change", "/v1/admin/participants":
+	case "/v1/auth/register/status", "/v1/auth/register/challenge", "/v1/auth/register", "/v1/auth/password/change", "/v1/admin/participants":
 		return true
 	}
 	parts := strings.Split(path, "/")
@@ -66,12 +66,14 @@ func NoStore(next http.Handler) http.Handler {
 }
 
 func (h *Handler) Register(mux *http.ServeMux) {
+	mux.Handle("GET /v1/auth/register/status", http.HandlerFunc(h.registrationStatus))
 	mux.Handle("POST /v1/auth/register/challenge", http.HandlerFunc(h.issueChallenge))
 	mux.Handle("POST /v1/auth/register", http.HandlerFunc(h.register))
 	user := auth.RequireUser
 	admin := auth.RequireRole(auth.RoleAdmin)
 	mux.Handle("POST /v1/auth/password/change", user(http.HandlerFunc(h.changePassword)))
 	mux.Handle("GET /v1/admin/participants", admin(http.HandlerFunc(h.listParticipants)))
+	mux.Handle("POST /v1/admin/participants", admin(http.HandlerFunc(h.createParticipant)))
 	mux.Handle("PATCH /v1/admin/participants/{id}", admin(http.HandlerFunc(h.setParticipantActive)))
 	mux.Handle("POST /v1/admin/participants/{id}/password-reset", admin(http.HandlerFunc(h.resetParticipantPassword)))
 }
@@ -111,6 +113,26 @@ func retryAfterSeconds(retry time.Duration) string {
 	return strconv.FormatInt(seconds, 10)
 }
 
+// registrationEnabled is true unless the identity service says otherwise, so
+// registration-only test doubles keep the historical behavior.
+func (h *Handler) registrationEnabled() bool {
+	if svc, ok := h.api.(interface{ RegistrationEnabled() bool }); ok {
+		return svc.RegistrationEnabled()
+	}
+	return true
+}
+
+// registrationStatus tells the login and registration pages whether to offer
+// self-registration. Anonymous: it reveals only the deployment setting.
+func (h *Handler) registrationStatus(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]bool{"enabled": h.registrationEnabled()})
+}
+
+func writeRegistrationDisabled(w http.ResponseWriter) {
+	writeProblem(w, http.StatusForbidden, "registration_disabled", "Self-registration is disabled; ask an administrator")
+}
+
 func (h *Handler) issueChallenge(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxIdentityBodyBytes))
@@ -121,6 +143,8 @@ func (h *Handler) issueChallenge(w http.ResponseWriter, r *http.Request) {
 	client := h.clientIP.RateLimitClient(r)
 	challenge, err := h.api.IssueChallenge(r.Context(), client)
 	switch {
+	case errors.Is(err, ErrRegistrationDisabled):
+		writeRegistrationDisabled(w)
 	case errors.Is(err, auth.ErrRateLimited):
 		var retry time.Duration
 		if svc, ok := h.api.(interface{ ChallengeRetryAfter(string) time.Duration }); ok {
@@ -145,6 +169,8 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 	client := h.clientIP.RateLimitClient(r)
 	result, err := h.api.Register(r.Context(), client, req)
 	switch {
+	case errors.Is(err, ErrRegistrationDisabled):
+		writeRegistrationDisabled(w)
 	case errors.Is(err, auth.ErrRateLimited):
 		var retry time.Duration
 		if svc, ok := h.api.(interface {
@@ -199,6 +225,10 @@ func writeAccountError(w http.ResponseWriter, r *http.Request, err error, retry 
 		writeProblem(w, http.StatusNotFound, "not_found", "Not found")
 	case errors.Is(err, auth.ErrPasswordLength):
 		writeProblem(w, http.StatusUnprocessableEntity, "invalid_password", "Password must contain 12-128 characters")
+	case errors.Is(err, ErrInvalidEmail):
+		writeProblem(w, http.StatusUnprocessableEntity, "invalid_email", "Invalid email address")
+	case errors.Is(err, ErrParticipantExists):
+		writeProblem(w, http.StatusConflict, "account_exists", "An account with this email already exists")
 	default:
 		log.Printf("identity: %s %s: %v", r.Method, r.URL.Path, err)
 		writeProblem(w, http.StatusInternalServerError, "internal_error", "Internal error")
@@ -306,4 +336,29 @@ func (h *Handler) resetParticipantPassword(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, http.StatusOK, struct {
 		TemporaryPassword string `json:"temporary_password"`
 	}{TemporaryPassword: temporaryPassword})
+}
+
+func (h *Handler) createParticipant(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	account := h.accountService(w, r)
+	if account == nil {
+		return
+	}
+	var req struct {
+		Email string `json:"email"`
+	}
+	if !decodeIdentityJSON(w, r, &req) {
+		return
+	}
+	actor, _ := auth.UserFrom(r.Context())
+	created, err := account.CreateParticipant(r.Context(), actor, req.Email)
+	if err != nil {
+		var retry time.Duration
+		if svc, ok := h.api.(interface{ AdminRetryAfter(string) time.Duration }); ok {
+			retry = svc.AdminRetryAfter(actor.ID)
+		}
+		writeAccountError(w, r, err, retry)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
 }

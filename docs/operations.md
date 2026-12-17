@@ -749,7 +749,19 @@ Then apply the upgrade in exactly this order, all with `C`:
 ## Participant operations
 
 - Registration: anyone who can reach the site registers at `/register`
-  (email, password of 12–128 characters, browser proof-of-work). Participants
+  (email, password of 12–128 characters, browser proof-of-work).
+  `KARAOKE_REGISTRATION_ENABLED=false` (`REGISTRATION_ENABLED`, default
+  `true`) closes it: the login page drops the «Регистрация» link, `/register`
+  says registration is closed, and the challenge and register endpoints answer
+  `403 registration_disabled`. `GET /v1/auth/register/status` (anonymous)
+  reports `{"enabled": …}`.
+- Adding a participant (`/admin/participants` → «Добавить участника»,
+  `POST /v1/admin/participants` with `{"email": …}`): works whether or not
+  self-registration is open. The server generates a 16-character temporary
+  password, answers it once with the new account (`201`), stores only its
+  hash and sets `must_change_password`; no session is created. An email used
+  by any account answers `409 account_exists` — unlike public registration,
+  the admin may learn that. Hand the password over out of band. Participants
   see only the catalog (`/catalog`: search, language and accompaniment
   filters, newest/title/artist sort), their own favorites and history, and
   the participant player; never staff pages or other users' data.

@@ -381,4 +381,33 @@ describe('RegisterPage', () => {
     expect(screen.queryByRole('heading', { name: 'Регистрация' })).not.toBeInTheDocument()
     expect(callsTo(fetchMock, 'POST', '/v1/auth/register/challenge')).toHaveLength(0)
   })
+
+  it('shows that registration is closed instead of the form', async () => {
+    const fetchMock = stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'GET /v1/auth/register/status': { status: 200, body: { enabled: false } },
+    })
+    renderRegister()
+    expect(await screen.findByText(/Самостоятельная регистрация закрыта/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Электронная почта')).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Войти' })).toHaveAttribute('href', '/login')
+    expect(callsTo(fetchMock, 'POST', '/v1/auth/register/challenge')).toHaveLength(0)
+  })
+
+  it('switches to the closed message when the server refuses a challenge', async () => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'GET /v1/auth/register/status': { status: 200, body: { enabled: true } },
+      'POST /v1/auth/register/challenge': {
+        status: 403,
+        body: { code: 'registration_disabled', message: 'Self-registration is disabled' },
+      },
+    })
+    renderRegister()
+    const user = await fillForm()
+    await user.click(screen.getByRole('button', { name: 'Зарегистрироваться' }))
+    expect(await screen.findByText(/Самостоятельная регистрация закрыта/)).toBeInTheDocument()
+    expect(screen.queryByLabelText('Пароль')).not.toBeInTheDocument()
+    expect(FakeWorker.instances).toHaveLength(0)
+  })
 })

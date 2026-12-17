@@ -11,6 +11,8 @@ import (
 var (
 	ErrInvalidChallenge        = errors.New("identity: invalid challenge")
 	ErrRegistrationUnavailable = errors.New("identity: registration unavailable")
+	ErrRegistrationDisabled    = errors.New("identity: registration disabled")
+	ErrParticipantExists       = errors.New("identity: account with this email exists")
 	ErrInvalidEmail            = errors.New("identity: invalid email")
 	ErrForbidden               = errors.New("identity: forbidden")
 	ErrNotFound                = auth.ErrNotFound
@@ -65,4 +67,12 @@ type AccountAPI interface {
 	ListParticipants(context.Context, auth.User) ([]ParticipantAccount, error)
 	SetParticipantActive(context.Context, auth.User, string, bool) error
 	ResetParticipantPassword(context.Context, auth.User, string, string) (string, error)
+	CreateParticipant(context.Context, auth.User, string) (CreatedParticipant, error)
+}
+
+// CreatedParticipant is an admin-created participant with the generated
+// temporary password, returned once and never stored in plain text.
+type CreatedParticipant struct {
+	Participant       ParticipantAccount `json:"participant"`
+	TemporaryPassword string             `json:"temporary_password"`
 }

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { Navigate } from 'react-router-dom'
+import { Link, Navigate } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
-import { issueRegistrationChallenge } from '../api/identity'
+import { issueRegistrationChallenge, registrationEnabled } from '../api/identity'
 import { useAuth } from './AuthProvider'
 import { defaultRouteFor } from './LoginPage'
 import { solveRegistrationChallengeInWorker, WorkerUnavailableError, type CancellablePromise } from './registrationPowClient'
@@ -26,6 +26,8 @@ export function RegisterPage() {
   const [rateLimited, setRateLimited] = useState(false)
   const [retryDeadline, setRetryDeadline] = useState<number | null>(null)
   const [cooldown, setCooldown] = useState<number | null>(null)
+  // Self-registration can be turned off on the server; the form stays until it says so.
+  const [closed, setClosed] = useState(false)
   const attemptRef = useRef(0)
   const workerRef = useRef<CancellablePromise<string> | null>(null)
 
@@ -48,6 +50,15 @@ export function RegisterPage() {
       document.removeEventListener('visibilitychange', update)
     }
   }, [retryDeadline])
+
+  useEffect(() => {
+    const ctrl = new AbortController()
+    registrationEnabled(ctrl.signal).then(
+      (enabled) => setClosed(!enabled),
+      () => {},
+    )
+    return () => ctrl.abort()
+  }, [])
 
   useEffect(
     () => () => {
@@ -108,7 +119,10 @@ export function RegisterPage() {
     } catch (err) {
       if (attempt !== attemptRef.current || isAbort(err)) return
       setError(null)
-      if (err instanceof WorkerUnavailableError) {
+      if (err instanceof ApiError && err.status === 403 && err.code === 'registration_disabled') {
+        setPassword('')
+        setClosed(true)
+      } else if (err instanceof WorkerUnavailableError) {
         setError('Фоновые вычисления недоступны. Повторите попытку.')
       } else if (err instanceof ApiError && err.status === 429) {
         setRateLimited(true)
@@ -135,6 +149,21 @@ export function RegisterPage() {
   if (complete) return <Navigate to="/catalog" replace />
   // Like the login page, an already signed-in user never sees the registration form.
   if (state.status === 'authenticated' && !submitting) return <Navigate to={defaultRouteFor(state.user)} replace />
+
+  if (closed && !submitting) {
+    return (
+      <main className="login-page">
+        <section className="card login-card" aria-labelledby="register-title">
+          <h1 id="register-title">Регистрация</h1>
+          <p>Самостоятельная регистрация закрыта. Аккаунт участника создаёт администратор.</p>
+          <p className="muted">
+            Уже есть аккаунт? <Link to="/login">Войти</Link>
+          </p>
+        </section>
+        <ThemeSwitch />
+      </main>
+    )
+  }
 
   const progress =
     phase === 'challenge'

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type FormEvent, type KeyboardEvent } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { ApiError, isAbort } from '../api/client'
 import { resetParticipantPassword, type ParticipantAccount } from '../api/participants'
 import { useAuth } from '../auth/AuthProvider'
@@ -11,10 +11,8 @@ import {
   PASSWORD_LENGTH_MESSAGE,
   passwordLength,
 } from './errors'
+import { trapTab } from './dialogFocus'
 import './admin.css'
-
-const FOCUSABLE =
-  'a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 
 type Phase = 'form' | 'issued' | 'gone'
 
@@ -88,27 +86,6 @@ export function ParticipantResetDialog({ account, onClose, onReset, onGone, rest
     onClose()
   }
 
-  const trapTab = (e: KeyboardEvent<HTMLDivElement>) => {
-    const dialog = dialogRef.current
-    if (e.key !== 'Tab' || !dialog) return
-    const items = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)]
-    const active = document.activeElement
-    if (items.length === 0) {
-      e.preventDefault()
-      dialog.focus()
-      return
-    }
-    const first = items[0]
-    const last = items[items.length - 1]
-    if (e.shiftKey && (active === first || active === dialog || !items.includes(active as HTMLElement))) {
-      e.preventDefault()
-      last.focus()
-    } else if (!e.shiftKey && (active === last || !dialog.contains(active))) {
-      e.preventDefault()
-      first.focus()
-    }
-  }
-
   const submit = async (event: FormEvent) => {
     event.preventDefault()
     if (submittingRef.current || phase !== 'form') return
@@ -170,7 +147,7 @@ export function ParticipantResetDialog({ account, onClose, onReset, onGone, rest
           if (e.key === 'Escape') {
             e.stopPropagation()
             close()
-          } else trapTab(e)
+          } else trapTab(e, dialogRef.current)
         }}
       >
         <h2 id={`${ids}-title`}>Сброс пароля участника</h2>

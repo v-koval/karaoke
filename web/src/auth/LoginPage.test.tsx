@@ -203,4 +203,31 @@ describe('LoginPage', () => {
     expect(screen.queryByText('Страница не найдена.')).toBeNull()
     expect(callsTo(fetchMock, 'GET', '/v1/catalog/p1/player')).toHaveLength(1)
   })
+
+  it.each([
+    [true, true],
+    [false, false],
+  ])('shows the registration link only while registration is open (enabled=%s)', async (enabled, link) => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'GET /v1/auth/register/status': { status: 200, body: { enabled } },
+    })
+    renderApp('/login')
+    await screen.findByRole('heading', { name: 'Вход для персонала' })
+    if (link) {
+      expect(await screen.findByRole('link', { name: 'Регистрация' })).toHaveAttribute('href', '/register')
+    } else {
+      expect(await screen.findByText('Нет аккаунта? Обратитесь к администратору.')).toBeInTheDocument()
+      expect(screen.queryByRole('link', { name: 'Регистрация' })).not.toBeInTheDocument()
+    }
+  })
+
+  it('keeps the registration link when the status request fails', async () => {
+    stubFetch({
+      'GET /v1/auth/me': { status: 401, body: { code: 'unauthenticated', message: 'x' } },
+      'GET /v1/auth/register/status': { status: 500, body: { code: 'internal_error', message: 'x' } },
+    })
+    renderApp('/login')
+    expect(await screen.findByRole('link', { name: 'Регистрация' })).toBeInTheDocument()
+  })
 })

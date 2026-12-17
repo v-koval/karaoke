@@ -53,3 +53,19 @@ export async function resetParticipantPassword(
   })
   return { temporary_password: result.temporary_password }
 }
+
+/** POST /v1/admin/participants answers the new participant and its one-time temporary password. */
+export type CreatedParticipant = { participant: ParticipantAccount; temporary_password: string }
+
+/**
+ * Creates an active participant who must change the server-generated
+ * temporary password at first login. 409 account_exists when the email is taken.
+ */
+export async function createParticipant(email: string, signal?: AbortSignal): Promise<CreatedParticipant> {
+  const result = await apiFetch<CreatedParticipant>('/v1/admin/participants', {
+    method: 'POST',
+    signal,
+    body: JSON.stringify({ email }),
+  })
+  return { participant: account(result.participant), temporary_password: result.temporary_password }
+}

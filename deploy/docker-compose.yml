@@ -123,6 +123,8 @@ services:
       # reaches the API from this network's bridge gateway, not 127.0.0.1: with
       # deploy/docker-compose.internet.yml use its gateway, 172.30.0.1/32.
       TRUSTED_PROXIES: ${KARAOKE_TRUSTED_PROXIES:-}
+      # Self-registration at /register; false leaves adding participants to an admin.
+      REGISTRATION_ENABLED: ${KARAOKE_REGISTRATION_ENABLED:-true}
       # Registration proof-of-work: leading zero bits, 18..24.
       REGISTRATION_POW_DIFFICULTY: ${KARAOKE_REGISTRATION_POW_DIFFICULTY:-20}
       # Rate policies "<count>/<Go duration>". The limiter is process-local:

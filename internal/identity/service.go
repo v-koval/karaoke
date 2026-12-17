@@ -2,10 +2,12 @@ package identity
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"errors"
+	"math/big"
 	"net/mail"
 	"time"
 
@@ -19,6 +21,9 @@ type Options struct {
 	Now        func() time.Time
 	Difficulty int
 	Limits     auth.RateLimits
+	// RegistrationDisabled turns off self-registration: challenges and
+	// registrations answer ErrRegistrationDisabled. Admin creation still works.
+	RegistrationDisabled bool
 }
 
 type Service struct {
@@ -26,6 +31,8 @@ type Service struct {
 	ttl        time.Duration
 	now        func() time.Time
 	difficulty int
+	// registration is false when self-registration is turned off.
+	registration bool
 
 	challengeLimiter *auth.RateLimiter
 	ipLimiter        *auth.RateLimiter
@@ -83,7 +90,7 @@ func NewService(repo *Repository, opts Options) *Service {
 		admin.Window = time.Minute
 	}
 	return &Service{
-		repo: repo, ttl: ttl, now: now, difficulty: difficulty,
+		repo: repo, ttl: ttl, now: now, difficulty: difficulty, registration: !opts.RegistrationDisabled,
 		challengeLimiter: auth.NewRateLimiter(challenge.Limit, challenge.Window, identityLimiterMaxKeys, now),
 		ipLimiter:        auth.NewRateLimiter(registrationIP.Limit, registrationIP.Window, identityLimiterMaxKeys, now),
 		emailLimiter:     auth.NewRateLimiter(registrationEmail.Limit, registrationEmail.Window, identityLimiterMaxKeys, now),
@@ -95,7 +102,13 @@ func NewService(repo *Repository, opts Options) *Service {
 var _ API = (*Service)(nil)
 var _ AccountAPI = (*Service)(nil)
 
+// RegistrationEnabled reports whether participants may register themselves.
+func (s *Service) RegistrationEnabled() bool { return s.registration }
+
 func (s *Service) IssueChallenge(ctx context.Context, client string) (Challenge, error) {
+	if !s.registration {
+		return Challenge{}, ErrRegistrationDisabled
+	}
 	if !s.challengeLimiter.Reserve(auth.RateLimitKey(client)) {
 		return Challenge{}, auth.ErrRateLimited
 	}
@@ -119,6 +132,9 @@ func (s *Service) RegistrationRetryAfter(client, email string) time.Duration {
 }
 
 func (s *Service) Register(ctx context.Context, client string, req RegistrationRequest) (RegistrationResult, error) {
+	if !s.registration {
+		return RegistrationResult{}, ErrRegistrationDisabled
+	}
 	email := auth.NormalizeEmail(req.Email)
 	ipKey := auth.RateLimitKey(client)
 	emailKey := auth.RateLimitKey(client, email)
@@ -310,4 +326,60 @@ func (s *Service) ResetParticipantPassword(ctx context.Context, actor auth.User,
 	}
 	s.adminLimiter.Reset(key)
 	return temporaryPassword, nil
+}
+
+// temporaryPasswordAlphabet leaves out characters that are easy to misread
+// when the password is dictated or copied by hand (0/O, 1/l/I).
+const temporaryPasswordAlphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+// temporaryPasswordLength gives about 93 bits from the 57-character alphabet.
+const temporaryPasswordLength = 16
+
+func newTemporaryPassword() (string, error) {
+	limit := big.NewInt(int64(len(temporaryPasswordAlphabet)))
+	out := make([]byte, temporaryPasswordLength)
+	for i := range out {
+		n, err := rand.Int(rand.Reader, limit)
+		if err != nil {
+			return "", err
+		}
+		out[i] = temporaryPasswordAlphabet[n.Int64()]
+	}
+	return string(out), nil
+}
+
+// CreateParticipant adds an active participant who must change the generated
+// temporary password at first login. It works whether or not self-registration
+// is enabled. An email already used by any account answers ErrParticipantExists:
+// unlike public registration, the admin is allowed to know that.
+func (s *Service) CreateParticipant(ctx context.Context, actor auth.User, rawEmail string) (CreatedParticipant, error) {
+	if actor.Role != auth.RoleAdmin {
+		return CreatedParticipant{}, ErrForbidden
+	}
+	email := auth.NormalizeEmail(rawEmail)
+	address, err := mail.ParseAddress(email)
+	if err != nil || address.Address != email {
+		return CreatedParticipant{}, ErrInvalidEmail
+	}
+	key := auth.RateLimitKey(actor.ID)
+	if !s.adminLimiter.Reserve(key) {
+		return CreatedParticipant{}, auth.ErrRateLimited
+	}
+	password, err := newTemporaryPassword()
+	if err != nil {
+		return CreatedParticipant{}, err
+	}
+	passwordHash, err := auth.HashPasswordContext(ctx, password)
+	if err != nil {
+		return CreatedParticipant{}, err
+	}
+	account, err := s.repo.CreateParticipant(ctx, email, passwordHash)
+	if errors.Is(err, errAccountCreationConflict) {
+		return CreatedParticipant{}, ErrParticipantExists
+	}
+	if err != nil {
+		return CreatedParticipant{}, err
+	}
+	s.adminLimiter.Reset(key)
+	return CreatedParticipant{Participant: account, TemporaryPassword: password}, nil
 }

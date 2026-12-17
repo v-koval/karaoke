@@ -103,7 +103,11 @@ func run() error {
 	identityRepo := identity.NewRepository(pool)
 	identitySvc := identity.NewService(identityRepo, identity.Options{
 		TTL: cfg.SessionTTL, Difficulty: cfg.RegistrationPoWDifficulty, Limits: cfg.RateLimits,
+		RegistrationDisabled: !cfg.RegistrationEnabled,
 	})
+	if !cfg.RegistrationEnabled {
+		log.Printf("api: self-registration disabled; participants are added by an admin")
+	}
 	created, err := authSvc.BootstrapAdmin(ctx, os.Getenv("ADMIN_EMAIL"), os.Getenv("ADMIN_PASSWORD"))
 	if err != nil {
 		return fmt.Errorf("bootstrap admin: %w", err)

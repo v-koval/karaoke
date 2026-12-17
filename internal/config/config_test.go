@@ -48,7 +48,7 @@ func setValidEnv(t *testing.T) {
 	t.Setenv("LYRICS_SEARCH_URL", "")
 	t.Setenv("IMAGE_SEARCH_ENABLED", "")
 	for _, k := range []string{
-		"TRUSTED_PROXIES", "REGISTRATION_POW_DIFFICULTY",
+		"TRUSTED_PROXIES", "REGISTRATION_POW_DIFFICULTY", "REGISTRATION_ENABLED",
 		"RATE_LIMIT_LOGIN", "RATE_LIMIT_LOGIN_IP", "RATE_LIMIT_CHALLENGE",
 		"RATE_LIMIT_REGISTRATION_IP", "RATE_LIMIT_REGISTRATION_EMAIL",
 		"RATE_LIMIT_PASSWORD", "RATE_LIMIT_ADMIN",
@@ -343,6 +343,25 @@ func TestLoadDeletionJanitorInterval(t *testing.T) {
 		if _, err := Load(); err == nil {
 			t.Fatalf("DELETION_JANITOR_INTERVAL=%s accepted", bad)
 		}
+	}
+}
+
+func TestLoadRegistrationEnabled(t *testing.T) {
+	setValidEnv(t)
+	if cfg, err := Load(); err != nil || !cfg.RegistrationEnabled {
+		t.Fatalf("default %v %v", cfg.RegistrationEnabled, err)
+	}
+	t.Setenv("REGISTRATION_ENABLED", "false")
+	if cfg, err := Load(); err != nil || cfg.RegistrationEnabled {
+		t.Fatalf("false %v %v", cfg.RegistrationEnabled, err)
+	}
+	t.Setenv("REGISTRATION_ENABLED", "true")
+	if cfg, err := Load(); err != nil || !cfg.RegistrationEnabled {
+		t.Fatalf("true %v %v", cfg.RegistrationEnabled, err)
+	}
+	t.Setenv("REGISTRATION_ENABLED", "no")
+	if _, err := Load(); err == nil {
+		t.Fatal("invalid REGISTRATION_ENABLED accepted")
 	}
 }
 

@@ -3,6 +3,7 @@ import { isAbort } from '../api/client'
 import { listParticipants, setParticipantActive, type ParticipantAccount } from '../api/participants'
 import { useAuth } from '../auth/AuthProvider'
 import { adminErrorMessage, isGone, isSessionGone } from './errors'
+import { ParticipantCreateDialog } from './ParticipantCreateDialog'
 import { ParticipantResetDialog } from './ParticipantResetDialog'
 import './admin.css'
 
@@ -14,8 +15,8 @@ type Load =
 type ResetTarget = { account: ParticipantAccount; trigger: HTMLElement }
 
 /**
- * Participant administration: email, active state, forced password change
- * and creation date only. Enabling and disabling change a row only after the
+ * Participant administration: adding a participant by email, then email,
+ * active state, forced password change and creation date only. Enabling and disabling change a row only after the
  * server confirmed it; one operation per participant at a time. A participant
  * the server no longer knows (404) is removed from the list.
  */
@@ -29,6 +30,8 @@ export function AdminParticipantsPage() {
   const [actionError, setActionError] = useState<string | null>(null)
   const [announcement, setAnnouncement] = useState('')
   const [resetTarget, setResetTarget] = useState<ResetTarget | null>(null)
+  const [creating, setCreating] = useState(false)
+  const addRef = useRef<HTMLButtonElement>(null)
   const headingRef = useRef<HTMLHeadingElement>(null)
   const mounted = useRef(true)
 
@@ -112,6 +115,23 @@ export function AdminParticipantsPage() {
     setResetTarget({ account: row, trigger: event.currentTarget })
   }
 
+  // The list is newest first, so a created participant goes to the top. An
+  // unloaded or failed list is left alone: it shows the account on reload.
+  const addRow = useCallback((account: ParticipantAccount) => {
+    setLoad((current) =>
+      current.status === 'ready'
+        ? { ...current, items: [account, ...current.items.filter((row) => row.id !== account.id)] }
+        : current,
+    )
+    setActionError(null)
+    setAnnouncement(`${account.email} добавлен`)
+  }, [])
+
+  const restoreAddFocus = useCallback(() => {
+    if (addRef.current?.isConnected) addRef.current.focus()
+    else headingRef.current?.focus()
+  }, [])
+
   const trigger = resetTarget?.trigger
   const restoreFocus = useCallback(() => {
     if (trigger?.isConnected) trigger.focus()
@@ -124,6 +144,9 @@ export function AdminParticipantsPage() {
         <h1 ref={headingRef} tabIndex={-1}>
           Участники
         </h1>
+        <button ref={addRef} type="button" className="primary" onClick={() => setCreating(true)}>
+          Добавить участника
+        </button>
       </div>
       <p className="muted">
         Отключение завершает сеансы участника и запрещает вход; избранное и история сохраняются. Сброс задаёт
@@ -214,6 +237,13 @@ export function AdminParticipantsPage() {
             </tbody>
           </table>
         </div>
+      )}
+      {creating && (
+        <ParticipantCreateDialog
+          onClose={() => setCreating(false)}
+          onCreated={addRow}
+          restoreFocus={restoreAddFocus}
+        />
       )}
       {resetTarget && (
         <ParticipantResetDialog

@@ -112,6 +112,22 @@ func (r *Repository) CreateParticipantSession(ctx context.Context, email, passwo
 	return user, nil
 }
 
+// CreateParticipant inserts an admin-created participant: active, with a
+// temporary password that must be changed at first login, and no session.
+func (r *Repository) CreateParticipant(ctx context.Context, email, passwordHash string) (ParticipantAccount, error) {
+	var account ParticipantAccount
+	err := r.pool.QueryRow(ctx, `
+		INSERT INTO users(email,password_hash,role,active,must_change_password)
+		VALUES($1,$2,'participant',true,true)
+		RETURNING id::text,email,active,must_change_password,created_at`, email, passwordHash).
+		Scan(&account.ID, &account.Email, &account.Active, &account.MustChangePassword, &account.CreatedAt)
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23505" && pgErr.ConstraintName == "users_email_unique" {
+		return ParticipantAccount{}, errAccountCreationConflict
+	}
+	return account, err
+}
+
 func (r *Repository) ListParticipants(ctx context.Context) ([]ParticipantAccount, error) {
 	rows, err := r.pool.Query(ctx, `
 		SELECT id::text, email, active, must_change_password, created_at

@@ -99,7 +99,11 @@ type Config struct {
 	// TrustedProxies is the set of proxy hops allowed to supply X-Forwarded-For.
 	TrustedProxies            []netip.Prefix
 	RegistrationPoWDifficulty int
-	RateLimits                auth.RateLimits
+	// RegistrationEnabled allows participants to register themselves at
+	// /register (REGISTRATION_ENABLED, default true). When false only an admin
+	// adds participants (/admin/participants).
+	RegistrationEnabled bool
+	RateLimits          auth.RateLimits
 	// DeletionJanitorInterval is how often the API retries outstanding
 	// storage deletion tasks in the background (DELETION_JANITOR_INTERVAL,
 	// default 5m, between 1s and 24h).
@@ -362,6 +366,13 @@ func Load() (Config, error) {
 			return Config{}, fmt.Errorf("DELETION_JANITOR_INTERVAL must be a duration between 1s and 24h")
 		}
 		c.DeletionJanitorInterval = d
+	}
+	switch os.Getenv("REGISTRATION_ENABLED") {
+	case "", "true":
+		c.RegistrationEnabled = true
+	case "false":
+	default:
+		return Config{}, fmt.Errorf("REGISTRATION_ENABLED must be true or false")
 	}
 	switch os.Getenv("LYRICS_SEARCH_ENABLED") {
 	case "", "false":
