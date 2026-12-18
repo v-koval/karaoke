@@ -137,6 +137,15 @@
   background: #000;
 }
 
+/* Browser-drawn wave over the visualizer video (replaces the burned-in line). */
+.karaoke-wave {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
 .karaoke-player:fullscreen {
   display: grid;
   place-items: center;
