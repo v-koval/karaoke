@@ -69,6 +69,8 @@ export interface RenderResult {
 
 export const VIDEO_PATH = 'video/final.mp4'
 export const WORDS_PATH = 'lyrics/words.json'
+export const ORIGINAL_PATH = 'audio/original.m4a'
+export const WAVES_PATH = 'visualizer/waves.json'
 
 const enc = encodeURIComponent
 
@@ -120,6 +122,10 @@ export function packageDownloadUrl(id: string): string {
 /** The lyrics document of a package (lyrics/words.json), unvalidated. */
 export function getPackageWords(id: string, signal?: AbortSignal): Promise<unknown> {
   return apiFetch<unknown>(packageFileUrl(id, WORDS_PATH), { signal })
+}
+
+export function getPackageWaves(id: string, signal?: AbortSignal): Promise<unknown> {
+  return apiFetch<unknown>(packageFileUrl(id, WAVES_PATH), { signal })
 }
 
 /** The package a succeeded render_package job published (job output published_package_id). */

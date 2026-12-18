@@ -27,6 +27,10 @@ export type PlayerDescriptor = Omit<CatalogItem, 'is_favorite' | 'published_at'>
   package_id: string
   video: SignedUrl
   words: SignedUrl
+  /** Present for packages that publish the original track. */
+  original?: SignedUrl
+  /** Present for visualizer packages with browser-drawn wave data. */
+  waves?: SignedUrl
 }
 
 export function listCatalog(query: CatalogQuery = {}, signal?: AbortSignal): Promise<CatalogResponse> {
