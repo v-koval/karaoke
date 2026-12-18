@@ -4,6 +4,23 @@ import type { SignedUrl } from '../api/productions'
 import { refreshDelay } from '../api/signedUrl'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import type { Line, Lyrics } from '../editor/types'
+import {
+  readCaptionSizePreference,
+  readContrastPreference,
+  readTrackPreference,
+  readWavePreference,
+  WAVE_MODES,
+  writeCaptionSizePreference,
+  writeContrastPreference,
+  writeTrackPreference,
+  writeWavePreference,
+  type CaptionSize,
+  type TrackChoice,
+  type WaveMode,
+} from './playerPrefs'
+import { applyTrack, attachTrackSync } from './trackSync'
+import { parseWaves, type Waves } from './waves'
+import { WaveCanvas } from './WaveCanvas'
 import './player.css'
 
 // ---- timing ----
@@ -128,15 +145,18 @@ export type KaraokePlayerCoreProps = {
   loadWords: (signal?: AbortSignal) => Promise<unknown>
   /** Called when the current source can no longer be loaded (SourceSupersededError). */
   onSuperseded?: () => void
+  /** Resolves a short-lived signed URL of the original track; absent: no track switch. Memoized per sourceId. */
+  resolveOriginal?: (signal?: AbortSignal) => Promise<SignedUrl>
+  /** Loads the (unvalidated) waves.json document; absent: no wave control. Memoized per sourceId. */
+  loadWaves?: (signal?: AbortSignal) => Promise<unknown>
 }
 
-const SIZES = [
+const SIZES: readonly (readonly [CaptionSize, string])[] = [
   ['small', 'Мелкий'],
   ['medium', 'Средний'],
   ['large', 'Крупный'],
   ['xlarge', 'Очень крупный'],
-] as const
-type CaptionSize = (typeof SIZES)[number][0]
+]
 
 type LyricsState =
   | { status: 'loading' }
@@ -158,7 +178,14 @@ const EXPIRY_MARGIN_MS = 5_000
  * video.currentTime is the only clock: it is read on animation frames while
  * playing and on seek/time/pause events, never advanced by a timer.
  */
-export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperseded }: KaraokePlayerCoreProps): ReactElement {
+export function KaraokePlayerCore({
+  sourceId,
+  resolveVideo,
+  loadWords,
+  onSuperseded,
+  resolveOriginal,
+  loadWaves,
+}: KaraokePlayerCoreProps): ReactElement {
   const ids = useId()
   const onSupersededRef = useRef(onSuperseded)
   onSupersededRef.current = onSuperseded
@@ -173,8 +200,8 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperse
   const [lyrics, setLyrics] = useState<LyricsState>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const [ms, setMs] = useState(0)
-  const [size, setSize] = useState<CaptionSize>('medium')
-  const [contrast, setContrast] = useState(false)
+  const [size, setSize] = useState<CaptionSize>(readCaptionSizePreference)
+  const [contrast, setContrast] = useState(readContrastPreference)
   const [fullscreen, setFullscreen] = useState(false)
   const [fsError, setFsError] = useState(false)
   const [mediaError, setMediaError] = useState(false)
@@ -321,6 +348,153 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperse
     )
     return () => ctrl.abort()
   }, [sourceId, loadWords, attempt])
+
+  // ---- original track and wave (both optional: older packages have neither) ----
+
+  // A hidden <audio> plays the original on the video's clock. Both elements
+  // always play; switching only flips `muted`, so it never pauses or seeks
+  // the video. The original is heard only once it can play.
+  const audioRef = useRef<HTMLAudioElement>(null)
+  const [waveMode, setWaveMode] = useState<WaveMode>(readWavePreference)
+  const [track, setTrack] = useState<TrackChoice>(readTrackPreference)
+  const [waves, setWaves] = useState<Waves | null>(null)
+  const [originalUrl, setOriginalUrl] = useState<string | null>(null)
+  const [originalLoad, setOriginalLoad] = useState(0)
+  const [originalFailed, setOriginalFailed] = useState(false)
+  const [audioReady, setAudioReady] = useState(false)
+  // A media error re-resolves the original once per source, then it is given up.
+  const originalRetriedRef = useRef(false)
+  // A URL refreshed while the original plays; swapped in once both are paused.
+  const pendingOriginalRef = useRef<string | null>(null)
+
+  // Preferences are written only on the viewer's change, never on read.
+  const changeSize = (next: CaptionSize) => {
+    setSize(next)
+    writeCaptionSizePreference(next)
+  }
+  const changeContrast = (high: boolean) => {
+    setContrast(high)
+    writeContrastPreference(high)
+  }
+  const changeWave = (mode: WaveMode) => {
+    setWaveMode(mode)
+    writeWavePreference(mode)
+  }
+  const changeTrack = (next: TrackChoice) => {
+    setTrack(next)
+    writeTrackPreference(next)
+  }
+
+  useEffect(() => {
+    setWaves(null)
+    if (!loadWaves) return
+    const ctrl = new AbortController()
+    loadWaves(ctrl.signal).then(
+      (data) => {
+        if (!ctrl.signal.aborted) setWaves(parseWaves(data))
+      },
+      // An unavailable or invalid wave just leaves it out (no control, no error).
+      () => {},
+    )
+    return () => ctrl.abort()
+  }, [sourceId, loadWaves])
+
+  useEffect(() => {
+    originalRetriedRef.current = false
+    pendingOriginalRef.current = null
+    setOriginalFailed(false)
+    setOriginalUrl(null)
+    setAudioReady(false)
+  }, [sourceId])
+
+  useEffect(() => {
+    if (!resolveOriginal || originalFailed) return
+    const ctrl = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    resolveOriginal(ctrl.signal).then(
+      (signed) => {
+        if (ctrl.signal.aborted) return
+        const audio = audioRef.current
+        // A refresh while the original plays keeps the current URL (valid
+        // for the request in flight); the new one is set on the next pause.
+        if (audio && !audio.paused) pendingOriginalRef.current = signed.url
+        else {
+          pendingOriginalRef.current = null
+          setOriginalUrl(signed.url)
+        }
+        const expires = Date.parse(signed.expires_at)
+        if (Number.isFinite(expires)) timer = setTimeout(() => setOriginalLoad((n) => n + 1), refreshDelay(expires - Date.now()))
+      },
+      (err: unknown) => {
+        if (isAbort(err) || ctrl.signal.aborted) return
+        if (err instanceof ApiError && err.status === 401) expireRef.current?.()
+        setOriginalFailed(true)
+      },
+    )
+    return () => {
+      ctrl.abort()
+      clearTimeout(timer)
+    }
+  }, [sourceId, resolveOriginal, originalLoad, originalFailed])
+
+  useEffect(() => {
+    const audio = audioRef.current
+    const video = videoRef.current
+    if (!audio) return
+    const ready = () => setAudioReady(true)
+    const notReady = () => setAudioReady(false)
+    const onError = () => {
+      setAudioReady(false)
+      pendingOriginalRef.current = null
+      if (!originalRetriedRef.current) {
+        originalRetriedRef.current = true
+        setOriginalUrl(null)
+        setOriginalLoad((n) => n + 1)
+        return
+      }
+      setOriginalFailed(true)
+    }
+    const swapPending = () => {
+      const pending = pendingOriginalRef.current
+      if (pending === null || !audio.paused || (video && !video.paused)) return
+      pendingOriginalRef.current = null
+      setOriginalUrl(pending)
+    }
+    const handlers: [EventTarget, string, () => void][] = [
+      [audio, 'canplay', ready],
+      [audio, 'canplaythrough', ready],
+      [audio, 'loadstart', notReady],
+      [audio, 'emptied', notReady],
+      [audio, 'error', onError],
+      [audio, 'pause', swapPending],
+    ]
+    if (video) handlers.push([video, 'pause', swapPending])
+    for (const [target, type, fn] of handlers) target.addEventListener(type, fn)
+    return () => {
+      for (const [target, type, fn] of handlers) target.removeEventListener(type, fn)
+    }
+  }, [originalUrl, originalFailed])
+
+  useEffect(() => {
+    const video = videoRef.current
+    const audio = audioRef.current
+    if (!video) return
+    if (!audio) {
+      // No original (yet, or any more): the video's own backing track is heard.
+      video.muted = false
+      return
+    }
+    applyTrack(video, audio, track, audioReady)
+  }, [track, audioReady, originalUrl, originalFailed])
+
+  // While the original exists it follows the video; detaching (also on
+  // unmount) pauses it.
+  useEffect(() => {
+    const video = videoRef.current
+    const audio = audioRef.current
+    if (!video || !audio) return
+    return attachTrackSync(video, audio)
+  }, [originalUrl, originalFailed])
 
   const sample = useCallback(() => {
     const el = videoRef.current
@@ -518,6 +692,8 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperse
       >
         <div className="karaoke-stage">
           <video ref={videoRef} className="karaoke-video" src={videoUrl ?? undefined} controls playsInline preload="metadata" controlsList="nofullscreen" disablePictureInPicture />
+          {originalUrl && !originalFailed && <audio ref={audioRef} src={originalUrl} preload="auto" muted data-testid="karaoke-original" />}
+          {waves && <WaveCanvas waves={waves} track={track} ms={ms} mode={waveMode} video={videoRef.current} />}
           {lyrics.status === 'ready' && <Captions lyrics={lyrics.lyrics} ms={ms} size={size} />}
         </div>
       </div>
@@ -528,7 +704,7 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperse
         </button>
         <div className="field">
           <label htmlFor={`${ids}-size`}>Размер субтитров</label>
-          <select id={`${ids}-size`} value={size} onChange={(e) => setSize(e.target.value as CaptionSize)}>
+          <select id={`${ids}-size`} value={size} onChange={(e) => changeSize(e.target.value as CaptionSize)}>
             {SIZES.map(([value, label]) => (
               <option key={value} value={value}>
                 {label}
@@ -537,9 +713,36 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperse
           </select>
         </div>
         <label className="karaoke-check">
-          <input type="checkbox" checked={contrast} onChange={(e) => setContrast(e.target.checked)} />
+          <input type="checkbox" checked={contrast} onChange={(e) => changeContrast(e.target.checked)} />
           Высокий контраст
         </label>
+        {waves && (
+          <div className="field">
+            <label htmlFor={`${ids}-wave`}>Волна</label>
+            <select id={`${ids}-wave`} value={waveMode} onChange={(e) => changeWave(e.target.value as WaveMode)}>
+              {WAVE_MODES.map(([value, label]) => (
+                <option key={value} value={value}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
+        {resolveOriginal && !originalFailed && (
+          <div className="karaoke-track" role="radiogroup" aria-label="Звук">
+            {(['accompaniment', 'original'] as const).map((value) => (
+              <label key={value} className="karaoke-check">
+                <input type="radio" name={`${ids}-track`} value={value} checked={track === value} onChange={() => changeTrack(value)} />
+                {value === 'accompaniment' ? 'Минусовка' : 'Оригинал'}
+              </label>
+            ))}
+            {track === 'original' && !audioReady && (
+              <span className="muted" role="status">
+                Загрузка оригинала…
+              </span>
+            )}
+          </div>
+        )}
         <button type="button" onClick={() => void toggleFullscreen()} disabled={!canFullscreen} aria-pressed={fullscreen}>
           {fullscreen ? 'Выйти из полноэкранного режима' : 'Во весь экран'}
         </button>
@@ -550,6 +753,11 @@ export function KaraokePlayerCore({ sourceId, resolveVideo, loadWords, onSuperse
         </p>
       )}
       {fsError && <p className="field-error">Не удалось включить полноэкранный режим.</p>}
+      {resolveOriginal && originalFailed && (
+        <p className="muted" role="status">
+          Оригинальный трек недоступен — играет минусовка.
+        </p>
+      )}
 
       {lyrics.status === 'loading' && (
         <p className="muted" role="status">

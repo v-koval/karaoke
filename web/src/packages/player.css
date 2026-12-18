@@ -301,6 +301,13 @@
   margin: 0;
 }
 
+.karaoke-track {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 1rem;
+}
+
 @media (max-width: 480px) {
   .karaoke-captions {
     bottom: 2.75rem;

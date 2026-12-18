@@ -5,6 +5,8 @@ import { routes } from '../App'
 import { callsTo, stubFetch, type RouteReply } from '../test/fetchRoutes'
 import { settle } from '../test/settle'
 import { findActiveLine, findActiveWord, KaraokePlayer, parseWords } from './KaraokePlayer'
+import { KaraokePlayerCore, type KaraokePlayerCoreProps } from './KaraokePlayerCore'
+import { stubCanvas } from '../editor/testCanvas'
 import type { Lyrics } from '../editor/types'
 import type { Package } from '../api/packages'
 
@@ -810,5 +812,224 @@ describe('countdown bar and word fill', () => {
     expect(word).toHaveTextContent('два')
     expect(word?.style.getPropertyValue('--word-progress')).toBe('25%')
     expect(document.querySelector<HTMLElement>('[data-word][data-state="sung"]')?.style.getPropertyValue('--word-progress')).toBe('')
+  })
+})
+
+describe('original track and wave', () => {
+  const ORIGINAL_SRC = 'http://storage.example/karaoke/packages/p/original.m4a?X-Amz-Signature=one'
+  const ORIGINAL_SRC_2 = 'http://storage.example/karaoke/packages/p/original.m4a?X-Amz-Signature=two'
+  const signedUrl = (url: string, minutes = 10) => ({ url, expires_at: new Date(Date.now() + minutes * 60_000).toISOString() })
+  const wavesDoc = {
+    version: 1, fps: 30, points: 2, frames: 1, color: '#F4F4F5',
+    tracks: { accompaniment: btoa('\x01\xff'), original: btoa('\x02\xfe') },
+  }
+  // Stable loaders (the core requires them memoized per sourceId).
+  const resolveVideo = () => Promise.resolve(signedUrl(VIDEO_SRC))
+  const loadWords = () => Promise.resolve(LYRICS)
+  type Extra = Partial<Pick<KaraokePlayerCoreProps, 'resolveOriginal' | 'loadWaves'>>
+  const core = (extra: Extra, sourceId = 's1') => (
+    <KaraokePlayerCore sourceId={sourceId} resolveVideo={resolveVideo} loadWords={loadWords} {...extra} />
+  )
+  async function renderCore(extra: Extra = {}) {
+    const view = render(core(extra))
+    await settle()
+    return view
+  }
+  const audio = () => screen.queryByTestId('karaoke-original') as HTMLAudioElement | null
+  const fireAudio = (type: string) => act(() => { audio()!.dispatchEvent(new Event(type)) })
+  const fireVideo = (type: string) => act(() => { video().dispatchEvent(new Event(type)) })
+  const pause = () => vi.mocked(HTMLMediaElement.prototype.pause)
+  const FALLBACK = 'Оригинальный трек недоступен — играет минусовка.'
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    stubCanvas()
+  })
+  afterEach(() => window.localStorage.clear())
+
+  it('hides both controls for a package without the new files and writes no preference', async () => {
+    await renderCore()
+    expect(screen.getByRole('group', { name: 'Управление плеером' })).toBeInTheDocument()
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(screen.queryByRole('radiogroup', { name: 'Звук' })).toBeNull()
+    expect(audio()).toBeNull()
+    expect(document.querySelectorAll('video, audio')).toHaveLength(1)
+    expect(video().muted).toBe(false)
+    expect(window.localStorage.length).toBe(0)
+  })
+
+  it('switches to the original without pausing or seeking the video and remembers the choice', async () => {
+    await renderCore({ resolveOriginal: () => Promise.resolve(signedUrl(ORIGINAL_SRC)) })
+    expect(audio()!.getAttribute('src')).toBe(ORIGINAL_SRC)
+    expect(audio()!.muted).toBe(true)
+    fireAudio('canplay')
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    at(2.6, 'timeupdate')
+    const pauseCalls = pause().mock.calls.length
+    expect(window.localStorage.length).toBe(0)
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+    expect(video().muted).toBe(true)
+    expect(audio()!.muted).toBe(false)
+    expect(pause().mock.calls.length).toBe(pauseCalls)
+    expect(video().paused).toBe(false)
+    expect(video().currentTime).toBe(2.6)
+    expect(screen.getByRole('button', { name: 'Пауза' })).toBeInTheDocument()
+    expect(window.localStorage.getItem('karaoke.player.track')).toBe('original')
+
+    fireEvent.click(screen.getByRole('radio', { name: 'Минусовка' }))
+    expect(video().muted).toBe(false)
+    expect(audio()!.muted).toBe(true)
+    expect(video().paused).toBe(false)
+    expect(window.localStorage.getItem('karaoke.player.track')).toBe('accompaniment')
+  })
+
+  it('keeps the backing track audible until the original can play', async () => {
+    window.localStorage.setItem('karaoke.player.track', 'original')
+    await renderCore({ resolveOriginal: () => Promise.resolve(signedUrl(ORIGINAL_SRC)) })
+    expect(screen.getByRole('radio', { name: 'Оригинал' })).toBeChecked()
+    expect(video().muted).toBe(false)
+    expect(audio()!.muted).toBe(true)
+    expect(screen.getByText('Загрузка оригинала…')).toBeInTheDocument()
+    fireAudio('canplay')
+    expect(video().muted).toBe(true)
+    expect(audio()!.muted).toBe(false)
+    expect(screen.queryByText('Загрузка оригинала…')).toBeNull()
+  })
+
+  it('keeps the original on the video clock', async () => {
+    await renderCore({ resolveOriginal: () => Promise.resolve(signedUrl(ORIGINAL_SRC)) })
+    act(() => {
+      video().currentTime = 3.5
+      video().dispatchEvent(new Event('seeking'))
+    })
+    expect(audio()!.currentTime).toBe(3.5)
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    fireVideo('playing')
+    expect(audio()!.paused).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Пауза' }))
+    expect(audio()!.paused).toBe(true)
+  })
+
+  it('retries the original once, then falls back to the backing track with a notice', async () => {
+    window.localStorage.setItem('karaoke.player.track', 'original')
+    const resolveOriginal = vi.fn(() => Promise.resolve(signedUrl(ORIGINAL_SRC)))
+    await renderCore({ resolveOriginal })
+    fireAudio('canplay')
+    expect(video().muted).toBe(true)
+    fireAudio('error')
+    await settle()
+    expect(resolveOriginal).toHaveBeenCalledTimes(2)
+    expect(audio()).not.toBeNull()
+    expect(video().muted).toBe(false)
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+
+    fireAudio('error')
+    await settle()
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup', { name: 'Звук' })).toBeNull()
+    expect(audio()).toBeNull()
+    expect(video().muted).toBe(false)
+    expect(resolveOriginal).toHaveBeenCalledTimes(2)
+  })
+
+  it('falls back when the original URL cannot be resolved', async () => {
+    await renderCore({ resolveOriginal: () => Promise.reject(new Error('original_unavailable')) })
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup', { name: 'Звук' })).toBeNull()
+    expect(video().muted).toBe(false)
+  })
+
+  it('refreshes the original URL before expiry, but swaps it in only while paused', async () => {
+    const resolveOriginal = vi
+      .fn<KaraokePlayerCoreProps['resolveVideo']>()
+      .mockResolvedValueOnce(signedUrl(ORIGINAL_SRC))
+      .mockResolvedValue(signedUrl(ORIGINAL_SRC_2))
+    await renderCore({ resolveOriginal })
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    fireVideo('playing')
+    expect(audio()!.paused).toBe(false)
+    await settle(10 * 60_000)
+    expect(resolveOriginal.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(audio()!.getAttribute('src')).toBe(ORIGINAL_SRC)
+    fireEvent.click(screen.getByRole('button', { name: 'Пауза' }))
+    await settle()
+    expect(audio()!.getAttribute('src')).toBe(ORIGINAL_SRC_2)
+    expect(video().paused).toBe(true)
+  })
+
+  it('pauses the original on unmount', async () => {
+    const view = await renderCore({ resolveOriginal: () => Promise.resolve(signedUrl(ORIGINAL_SRC)) })
+    fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+    fireVideo('playing')
+    const el = audio()!
+    expect(el.paused).toBe(false)
+    view.unmount()
+    expect(el.paused).toBe(true)
+  })
+
+  it('offers the wave modes and remembers them', async () => {
+    await renderCore({ loadWaves: () => Promise.resolve(wavesDoc) })
+    const select = screen.getByLabelText('Волна')
+    expect(select).toHaveValue('normal')
+    expect(screen.getByTestId('karaoke-wave').getAttribute('data-mode')).toBe('normal')
+    expect(window.localStorage.length).toBe(0)
+    fireEvent.change(select, { target: { value: 'pale' } })
+    expect(screen.getByTestId('karaoke-wave').getAttribute('data-mode')).toBe('pale')
+    fireEvent.change(select, { target: { value: 'off' } })
+    expect(screen.queryByTestId('karaoke-wave')).toBeNull()
+    expect(window.localStorage.getItem('karaoke.player.wave')).toBe('off')
+  })
+
+  it('restores a remembered wave mode', async () => {
+    window.localStorage.setItem('karaoke.player.wave', 'pale')
+    await renderCore({ loadWaves: () => Promise.resolve(wavesDoc) })
+    expect(screen.getByLabelText('Волна')).toHaveValue('pale')
+    expect(screen.getByTestId('karaoke-wave').getAttribute('data-mode')).toBe('pale')
+  })
+
+  it('ignores an invalid or unavailable waves document', async () => {
+    const { unmount } = await renderCore({ loadWaves: () => Promise.resolve({ version: 9 }) })
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(screen.queryByTestId('karaoke-wave')).toBeNull()
+    unmount()
+    await renderCore({ loadWaves: () => Promise.reject(new Error('waves_unavailable')) })
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(screen.queryByRole('alert')).toBeNull()
+  })
+
+  it('starts a different source with fresh original and wave state', async () => {
+    const failing = () => Promise.reject(new Error('original_unavailable'))
+    const waves = () => Promise.resolve(wavesDoc)
+    const view = await renderCore({ resolveOriginal: failing, loadWaves: waves })
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(screen.getByLabelText('Волна')).toBeInTheDocument()
+
+    let resolveNext!: (v: ReturnType<typeof signedUrl>) => void
+    const pending = () => new Promise<ReturnType<typeof signedUrl>>((r) => (resolveNext = r))
+    const noWaves = () => Promise.resolve({ version: 9 })
+    view.rerender(core({ resolveOriginal: pending, loadWaves: noWaves }, 's2'))
+    await settle()
+    expect(screen.queryByText(FALLBACK)).toBeNull()
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+    expect(audio()).toBeNull()
+    resolveNext(signedUrl(ORIGINAL_SRC_2))
+    await settle()
+    expect(audio()!.getAttribute('src')).toBe(ORIGINAL_SRC_2)
+  })
+
+  it('remembers the caption size and high contrast across players', async () => {
+    const first = await renderCore()
+    fireEvent.change(screen.getByLabelText('Размер субтитров'), { target: { value: 'large' } })
+    fireEvent.click(screen.getByLabelText('Высокий контраст'))
+    expect(window.localStorage.getItem('karaoke.player.caption-size')).toBe('large')
+    expect(window.localStorage.getItem('karaoke.player.contrast')).toBe('high')
+    first.unmount()
+    await renderCore()
+    expect(screen.getByLabelText('Размер субтитров')).toHaveValue('large')
+    expect(screen.getByLabelText('Высокий контраст')).toBeChecked()
+    expect(screen.getByTestId('karaoke-player').getAttribute('data-contrast')).toBe('high')
+    expect(captions().getAttribute('data-size')).toBe('large')
   })
 })
