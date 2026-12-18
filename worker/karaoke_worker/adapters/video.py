@@ -1,17 +1,17 @@
 """FFmpeg video composition for karaoke packages.
 
-Every command maps exactly two streams: the picture and the newly synthesized
-accompaniment (``1:a:0`` / ``2:a:0``). The source's own audio is never mapped,
-so no published medium can contain it. A source picture is mapped by the
+Every command maps exactly two streams: the picture and the backing track
+(``1:a:0`` / ``2:a:0``). The source's own audio is never mixed into the video;
+it is published separately as ``audio/original.m4a``. A source picture is mapped by the
 absolute FFprobe index of the stream :func:`video_stream` selected (``0:N``),
 never by ``0:v:0``, which would be cover art when that comes first.
 
 * Video sources: a compatible H.264 stream (``yuv420p``, at most 1920x1080) is
   copied; anything else is re-encoded with libx264 (scaled down to fit
   1920x1080, even dimensions, ``yuv420p``).
-* Audio sources: a 1280x720, 30 fps visualizer: the theme background colour,
-  the cover centred near the top and, when ``show_wave`` is set, an FFmpeg
-  ``showwaves`` line in the theme foreground colour.
+* Audio sources: a 1280x720, 30 fps visualizer: the theme background colour
+  and the cover centred near the top. The wave is drawn by the player from
+  ``visualizer/waves.json``.
 
 All outputs use AAC 192 kbit/s, ``-shortest``, an explicit ``-t`` of the
 production duration and ``+faststart``. :func:`check_final_video` then
@@ -115,18 +115,13 @@ def source_video_command(source: Path, audio: Path, out: Path, *, copy: bool, du
 def visualizer_command(audio: Path, cover: Path, out: Path, visualizer: Mapping[str, Any], *, duration_ms: int,
                        background: Path | None = None) -> list[str]:
     """The visualizer video: the cover over the theme colour, or over a looped background picture."""
-    foreground = _hex(visualizer["foreground"])
     seconds = _seconds(duration_ms)
     if background is None:
         base = ["-f", "lavfi", "-i", f"color=c={_hex(visualizer['background'])}:s={WIDTH}x{HEIGHT}:r={FPS}:d={seconds}"]
     else:
         base = ["-loop", "1", "-framerate", str(FPS), "-t", seconds, "-i", str(background)]
     graph = f"[1:v]scale={COVER_SIZE // 2}:{COVER_SIZE // 2}:force_original_aspect_ratio=decrease[c];[0:v][c]overlay=(W-w)/2:60[bg]"
-    if visualizer.get("show_wave"):
-        graph += (f";[2:a]showwaves=s={WIDTH}x200:mode=cline:rate={FPS}:colors={foreground}[w]"
-                  ";[bg][w]overlay=0:H-h-60:format=auto,format=yuv420p[v]")
-    else:
-        graph += ";[bg]format=yuv420p[v]"
+    graph += ";[bg]format=yuv420p[v]"
     return ["ffmpeg", "-nostdin", "-y",
             *base,
             "-loop", "1", "-framerate", str(FPS), "-t", seconds, "-i", str(cover),

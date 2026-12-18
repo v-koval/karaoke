@@ -353,7 +353,7 @@ def test_render_package_uploads_nine_files_then_manifest_last(api, client, setti
     # audio source: the source is never downloaded; the visualizer maps only the synthesized audio
     assert SRC_KEY not in api.gets
     vis_cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
-    assert "showwaves" in " ".join(vis_cmd)
+    assert "showwaves" not in " ".join(vis_cmd)
     assert [vis_cmd[i + 1] for i, a in enumerate(vis_cmd) if a == "-map"] == ["[v]", "2:a:0"]
     # the full, exact revision score was rendered at the production duration
     assert media.renders == [(sample_score(), 4000)]
@@ -792,7 +792,7 @@ def test_separated_package_empty_score_exports_all_files_without_synth_or_source
     assert (mixed["start_ms"], mixed["duration_ms"], mixed["timeout"]) == (0, 4000, settings.ffmpeg_timeout)
     assert media.audio_inputs == [(str(mixed["path"]), b"RIFF separated")]
     final_command = next(command for command in media.commands if command[-1].endswith("final.mp4"))
-    assert str(mixed["path"]) in final_command and "showwaves" in " ".join(final_command)
+    assert str(mixed["path"]) in final_command and "showwaves" not in " ".join(final_command)
     assert [final_command[i + 1] for i, arg in enumerate(final_command) if arg == "-map"] == ["[v]", "2:a:0"]
     assert result.output["revision_id"] == REV and result.output["render_config_hash"] == CONFIG
     assert result.output["manifest"]["storage_key"] == PREFIX + "manifest.json"

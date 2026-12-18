@@ -84,21 +84,17 @@ def test_stream_index_must_be_a_probed_non_negative_integer(bad):
     assert info.value.code == "invalid_probe"
 
 
-def test_visualizer_command_uses_theme_wave_and_cover():
-    cmd = video.visualizer_command(Path("acc.wav"), Path("cover.jpg"), Path("out.mp4"), VIS, duration_ms=5000)
-    joined = " ".join(cmd)
-    assert "color=c=0x101828:s=1280x720:r=30" in joined
-    graph = cmd[cmd.index("-filter_complex") + 1]
-    assert "showwaves" in graph and "colors=0xF4F4F5" in graph and "rate=30" in graph and "overlay" in graph
-    maps = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"]
-    assert maps == ["[v]", "2:a:0"]
-    assert cmd[cmd.index("-c:v") + 1] == "libx264" and cmd[cmd.index("-pix_fmt") + 1] == "yuv420p"
-    assert cmd[cmd.index("-r") + 1] == "30" and cmd[cmd.index("-c:a") + 1] == "aac"
-
-
-def test_visualizer_without_wave_has_no_showwaves():
-    cmd = video.visualizer_command(Path("acc.wav"), Path("cover.jpg"), Path("out.mp4"), dict(VIS, show_wave=False), duration_ms=5000)
-    assert "showwaves" not in cmd[cmd.index("-filter_complex") + 1]
+def test_visualizer_command_draws_theme_and_cover_without_wave():
+    for vis in (VIS, dict(VIS, show_wave=False)):
+        cmd = video.visualizer_command(Path("acc.wav"), Path("cover.jpg"), Path("out.mp4"), vis, duration_ms=5000)
+        joined = " ".join(cmd)
+        assert "color=c=0x101828:s=1280x720:r=30" in joined
+        graph = cmd[cmd.index("-filter_complex") + 1]
+        assert "showwaves" not in graph and "overlay" in graph
+        maps = [cmd[i + 1] for i, a in enumerate(cmd) if a == "-map"]
+        assert maps == ["[v]", "2:a:0"]
+        assert cmd[cmd.index("-c:v") + 1] == "libx264" and cmd[cmd.index("-pix_fmt") + 1] == "yuv420p"
+        assert cmd[cmd.index("-r") + 1] == "30" and cmd[cmd.index("-c:a") + 1] == "aac"
 
 
 def test_visualizer_with_background_loops_the_frame_as_input_0():
