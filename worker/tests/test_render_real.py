@@ -144,8 +144,17 @@ def render(tmp_path, media_kind, source_bytes):
             target = out.joinpath(*key[len(prefix):].split("/"))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
-    assert api.puts[-1] == prefix + "manifest.json" and len(api.puts) == 10
+    assert_uploads(api, prefix)
     return result, out, elapsed
+
+
+def assert_uploads(api, prefix):
+    """Every manifest file (the optional original track and waves included), then the manifest last."""
+    manifest = json.loads(api.objects[prefix + "manifest.json"])
+    assert api.puts[-1] == prefix + "manifest.json"
+    assert sorted(api.puts[:-1]) == sorted(prefix + f["path"] for f in manifest["files"])
+    # Every fixture source carries audio, so every package publishes the original track.
+    assert prefix + "audio/original.m4a" in api.puts
 
 
 def check_package(out, label, elapsed):
@@ -292,7 +301,7 @@ def render_separated(tmp_path, media_kind, source_bytes, score=None):
             target = out.joinpath(*key[len(prefix):].split("/"))
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(data)
-    assert api.puts[-1] == prefix + "manifest.json" and len(api.puts) == 10
+    assert_uploads(api, prefix)
     return result, out, elapsed, api, stems, descriptors, vocals_key, src_key
 
 
@@ -326,11 +335,11 @@ def test_real_separated_package_matches_independent_exact_stem_mix(tmp_path, med
     assert "fluidsynth" not in manifest["renderer_versions"]
     assert "storage_key" not in json.dumps(manifest) and '"vocals":' not in json.dumps(manifest)
 
-    # Only exact accompaniment stems are downloaded. Video additionally reads
-    # its source for the picture; its audio is proved below against the control.
-    expected_downloads = {descriptors[name]["storage_key"] for name in STEM_NAMES}
-    if media_kind == "video":
-        expected_downloads.add(src_key)
+    # Only exact accompaniment stems and the source are downloaded. The source
+    # gives the original track (and, for video, the picture); the published
+    # accompaniment audio is proved below against the control.
+    expected_downloads = {descriptors[name]["storage_key"] for name in STEM_NAMES} | {src_key}
+    assert ("visualizer/waves.json" in [f["path"] for f in manifest["files"]]) == (media_kind == "audio")
     assert set(api.gets) == expected_downloads and len(api.gets) == len(expected_downloads)
     assert vocals_key not in api.gets
     reference = reference_no_vocals_mix(stems, tmp_path / "separated-control.wav", start_ms=0, duration_ms=DURATION)

@@ -228,6 +228,7 @@ class Media:
         self.audio_inputs = []
         self.covers = []
         self.overlays, self.frames = [], []
+        self.originals, self.waves = [], []
         self.source_video = {"index": 0, "codec_type": "video", "codec_name": "h264", "pix_fmt": "yuv420p", "width": 1280,
                              "height": 720, "avg_frame_rate": "30/1"}
         self.source_streams = None
@@ -261,7 +262,21 @@ class Media:
         Path(m4a).write_bytes(b"m4a synthesized")
 
     def encode_aac(self, wav, m4a, *, timeout, cancel_event):
-        Path(m4a).write_bytes(b"m4a preview")
+        Path(m4a).write_bytes(b"m4a original" if Path(m4a).name == "original.m4a" else b"m4a preview")
+
+    def decode_original(self, source, out, *, duration_ms, timeout, cancel_event):
+        self.originals.append((Path(source).read_bytes(), duration_ms))
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"RIFF original")
+        return Path(out)
+
+    def write_waves(self, accompaniment, original, out, *, duration_ms, color):
+        self.waves.append({"acc": Path(accompaniment).read_bytes(),
+                           "orig": original and Path(original).read_bytes(),
+                           "duration_ms": duration_ms, "color": color})
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b'{"version":1}')
+        return Path(out)
 
     def cover(self, wav, out, *, visualizer, title, artist, font_dir):
         self.covers.append({"wav": Path(wav).name, "colors": (visualizer["background"], visualizer["foreground"]),
@@ -310,6 +325,8 @@ def media(monkeypatch):
     monkeypatch.setattr("karaoke_worker.cover.render_cover", m.cover)
     monkeypatch.setattr("karaoke_worker.cover.render_overlay_cover", m.overlay_cover)
     monkeypatch.setattr("karaoke_worker.cover.frame_background", m.frame)
+    monkeypatch.setattr("karaoke_worker.original.decode_wav", m.decode_original)
+    monkeypatch.setattr("karaoke_worker.waves.write_waves", m.write_waves)
     monkeypatch.setattr("karaoke_worker.render.run_bounded", m.run)
     monkeypatch.setattr("karaoke_worker.adapters.ffmpeg.probe", m.probe)
     monkeypatch.setattr("karaoke_worker.adapters.fluidsynth.version", lambda *a, **k: "2.3.1")
@@ -326,10 +343,16 @@ def run(kind, job, client, settings):
 PREFIX = f"productions/{PROD}/working/render_package/{JOB_ID}/"  # staging: the API copies to packages/
 
 
-def test_render_package_uploads_nine_files_then_manifest_last(api, client, settings, media):
+AUDIO_SOURCE_STREAMS = [{"index": 0, "codec_type": "audio", "codec_name": "mp3"}]
+OPTIONAL_FILES = ["audio/original.m4a", "visualizer/waves.json"]
+VIDEO_SOURCE = {"key": SRC_KEY, "sha256": SRC_SHA, "media_kind": "video", "duration_ms": 4000}
+
+
+def test_render_package_uploads_package_files_then_manifest_last(api, client, settings, media):
+    media.source_streams = AUDIO_SOURCE_STREAMS
     result = run("render_package", package_job(), client, settings)
     assert api.puts[-1] == PREFIX + "manifest.json"
-    assert sorted(api.puts[:-1]) == sorted(PREFIX + p for p in mf.PACKAGE_FILES)
+    assert sorted(api.puts[:-1]) == sorted(PREFIX + p for p in list(mf.PACKAGE_FILES) + OPTIONAL_FILES)
     manifest = json.loads(api.objects[PREFIX + "manifest.json"].decode("utf-8"))
     validate_contract("manifest", manifest)
     assert manifest["package_id"] == JOB_ID and manifest["revision_id"] == REV
@@ -350,13 +373,54 @@ def test_render_package_uploads_nine_files_then_manifest_last(api, client, setti
     assert out["manifest"]["storage_key"] == PREFIX + "manifest.json"
     assert out["manifest"]["sha256"] == sha(api.objects[PREFIX + "manifest.json"])
     assert result.assets == []  # the API records package assets itself after verifying them
-    # audio source: the source is never downloaded; the visualizer maps only the synthesized audio
-    assert SRC_KEY not in api.gets
+    # audio source: the source is downloaded once for the original track; the visualizer maps only the synthesized audio
+    assert api.gets.count(SRC_KEY) == 1
     vis_cmd = next(c for c in media.commands if c[-1].endswith("final.mp4"))
     assert "showwaves" not in " ".join(vis_cmd)
     assert [vis_cmd[i + 1] for i, a in enumerate(vis_cmd) if a == "-map"] == ["[v]", "2:a:0"]
+    assert api.objects[PREFIX + "audio/original.m4a"] == b"m4a original"
+    assert media.originals == [(SRC_BYTES, 4000)]
+    assert media.waves == [{"acc": b"RIFF synthesized", "orig": b"RIFF original", "duration_ms": 4000,
+                            "color": VIS["foreground"]}]
+    paths = [f["path"] for f in manifest["files"]]
+    assert "audio/original.m4a" in paths and "visualizer/waves.json" in paths
     # the full, exact revision score was rendered at the production duration
     assert media.renders == [(sample_score(), 4000)]
+
+
+def test_render_package_without_show_wave_has_no_waves_file(api, client, settings, media):
+    media.source_streams = AUDIO_SOURCE_STREAMS
+    api.revision["visualizer"] = dict(VIS, show_wave=False)
+    run("render_package", package_job(), client, settings)
+    assert PREFIX + "visualizer/waves.json" not in api.puts and media.waves == []
+    assert PREFIX + "audio/original.m4a" in api.puts
+
+
+def test_render_package_video_source_has_original_but_no_waves(api, client, settings, media):
+    run("render_package", package_job(source=dict(VIDEO_SOURCE)), client, settings)
+    assert api.gets.count(SRC_KEY) == 1
+    assert PREFIX + "audio/original.m4a" in api.puts
+    assert PREFIX + "visualizer/waves.json" not in api.puts and media.waves == []
+
+
+def test_render_package_source_without_audio_has_no_original(api, client, settings, media):
+    media.source_streams = [media.source_video]
+    run("render_package", package_job(source=dict(VIDEO_SOURCE)), client, settings)
+    assert PREFIX + "audio/original.m4a" not in api.puts and media.originals == []
+
+
+def test_render_package_audio_source_without_audio_draws_waves_without_original(api, client, settings, media):
+    # A cover-art-only probe: no audio, and the attached picture is not a video picture.
+    media.source_streams = [dict(media.source_video, disposition={"attached_pic": 1})]
+    run("render_package", package_job(), client, settings)
+    assert PREFIX + "audio/original.m4a" not in api.puts
+    assert [w["orig"] for w in media.waves] == [None]
+    assert PREFIX + "visualizer/waves.json" in api.puts
+
+
+def test_render_preview_never_downloads_the_source(api, client, settings, media):
+    run("render_preview", preview_job(), client, settings)
+    assert SRC_KEY not in api.gets and media.originals == [] and media.waves == []
 
 
 def test_package_without_cover_asset_draws_the_generated_cover_from_the_mix(api, client, settings, media):
@@ -755,11 +819,12 @@ def test_separated_package_empty_score_exports_all_files_without_synth_or_source
 
     result = run("render_package", job, client, settings)
 
-    expected_downloads = [job.input["stems"][name]["storage_key"] for name in separated.STEM_NAMES]
+    # the stems, then the source once for the original track; never the SoundFont
+    expected_downloads = [job.input["stems"][name]["storage_key"] for name in separated.STEM_NAMES] + [SRC_KEY]
     assert api.gets == expected_downloads
-    assert SRC_KEY not in api.gets and SF_KEY not in api.gets
+    assert SF_KEY not in api.gets
     assert api.puts[-1] == PREFIX + "manifest.json"
-    assert sorted(api.puts[:-1]) == sorted(PREFIX + path for path in mf.PACKAGE_FILES)
+    assert sorted(api.puts[:-1]) == sorted(PREFIX + path for path in list(mf.PACKAGE_FILES) + OPTIONAL_FILES)
     assert all(key.startswith(PREFIX) for key in api.puts)
     manifest = json.loads(api.objects[PREFIX + "manifest.json"])
     validate_contract("manifest_v2", manifest)
@@ -791,6 +856,8 @@ def test_separated_package_empty_score_exports_all_files_without_synth_or_source
     assert mixed["names"] == separated.STEM_NAMES and mixed["contents"] == STEM_BYTES
     assert (mixed["start_ms"], mixed["duration_ms"], mixed["timeout"]) == (0, 4000, settings.ffmpeg_timeout)
     assert media.audio_inputs == [(str(mixed["path"]), b"RIFF separated")]
+    assert media.originals == [(SRC_BYTES, 4000)]
+    assert [(w["acc"], w["orig"]) for w in media.waves] == [(b"RIFF separated", b"RIFF original")]
     final_command = next(command for command in media.commands if command[-1].endswith("final.mp4"))
     assert str(mixed["path"]) in final_command and "showwaves" not in " ".join(final_command)
     assert [final_command[i + 1] for i, arg in enumerate(final_command) if arg == "-map"] == ["[v]", "2:a:0"]
@@ -808,7 +875,7 @@ def test_separated_package_video_source_maps_picture_and_mixed_audio_only(api, c
 
     run("render_package", job, client, settings)
 
-    assert SRC_KEY in api.gets and SF_KEY not in api.gets
+    assert api.gets.count(SRC_KEY) == 1 and SF_KEY not in api.gets
     command = next(command for command in media.commands if command[-1].endswith("final.mp4"))
     assert [command[i + 1] for i, arg in enumerate(command) if arg == "-map"] == ["0:0", "1:a:0"]
     inputs = [command[i + 1] for i, arg in enumerate(command) if arg == "-i"]
@@ -872,7 +939,8 @@ def test_separated_package_failures_have_no_fallback_uploads_or_publication(
 
     assert (error.value.code, error.value.retryable) == (expected_code, False)
     assert api.puts == [] and media.renders == []
-    assert SRC_KEY not in api.gets and SF_KEY not in api.gets
+    # the source is fetched only after the accompaniment is mixed, encoded and checked
+    assert (SRC_KEY in api.gets) == (failure in ("export", "video")) and SF_KEY not in api.gets
     assert all(not key.startswith(f"packages/{PROD}/") for key in api.objects)
     assert list(settings.workspace_root.iterdir()) == []
 
@@ -942,6 +1010,12 @@ def test_real_ffmpeg_separated_package_pcm_depends_on_stems_not_score_edits(
     }
     api.revision["lyrics"] = {"schema_version": 1, "duration_ms": 1000, "language": "ru", "lines": []}
     production = {"title": "T", "artist": "", "language": "ru", "duration_ms": 1000}
+    # A real decodable source: packages decode it for the original track.
+    source_bytes = wav_bytes(0.2 * np.sin(2 * np.pi * 5000 * time))
+    source_sha = sha(source_bytes)
+    source_key = f"sources/{PROD}/{source_sha}"
+    api.objects[source_key] = source_bytes
+    source = {"key": source_key, "sha256": source_sha, "media_kind": "audio", "duration_ms": 1000}
     forbid_separated_package_synth_and_demucs(monkeypatch)
     # This test is about the audio; the generated cover (fonts) has its own tests.
     # The real FFmpeg visualizer reads the cover, so the stand-in is a real JPEG.
@@ -951,7 +1025,8 @@ def test_real_ffmpeg_separated_package_pcm_depends_on_stems_not_score_edits(
 
     monkeypatch.setattr("karaoke_worker.cover.render_cover", plain_cover)
 
-    first = run("render_package", separated_package_job(api, stem_bytes=stem_bytes, production=production), client, settings)
+    first = run("render_package", separated_package_job(api, stem_bytes=stem_bytes, production=production, source=source,
+                                                        source_key=source_key, source_sha256=source_sha), client, settings)
     first_flac = api.objects[PREFIX + "audio/accompaniment.flac"]
     first_manifest = json.loads(api.objects[PREFIX + "manifest.json"])
     assert first.output["revision_id"] == REV and first_manifest["revision_id"] == REV
@@ -961,7 +1036,8 @@ def test_real_ffmpeg_separated_package_pcm_depends_on_stems_not_score_edits(
     api.revision["score"]["tracks"] = [track("Edited", [note("second-revision", 67, 100, 700)])]
     second = run(
         "render_package",
-        separated_package_job(api, stem_bytes=stem_bytes, job_revision=second_revision, production=production),
+        separated_package_job(api, stem_bytes=stem_bytes, job_revision=second_revision, production=production,
+                              source=source, source_key=source_key, source_sha256=source_sha),
         client,
         settings,
     )
@@ -981,7 +1057,8 @@ def test_real_ffmpeg_separated_package_pcm_depends_on_stems_not_score_edits(
     second_pcm = decode_flac(second_flac, "second.flac")
     assert len(first_pcm) == rate * 2 * 2 and any(first_pcm)
     assert first_pcm == second_pcm
-    assert SF_KEY not in api.gets and SRC_KEY not in api.gets
+    assert SF_KEY not in api.gets and api.gets.count(source_key) == 2  # once per package
+    assert PREFIX + "audio/original.m4a" in api.puts and PREFIX + "visualizer/waves.json" in api.puts
     assert all(key.startswith(PREFIX) for key in api.puts)
 
 
@@ -1086,7 +1163,7 @@ def test_five_stem_package_downloads_five_stems_and_lists_them_in_the_manifest(
     job = separated_package_job(api, stem_bytes=FIVE_STEM_BYTES, demucs_model="htdemucs_6s")
     run("render_package", job, client, settings)
     names = separated.BASE_STEMS + separated.EXTRA_STEMS
-    assert api.gets == [job.input["stems"][name]["storage_key"] for name in names]
+    assert api.gets == [job.input["stems"][name]["storage_key"] for name in names] + [SRC_KEY]
     assert "amix=inputs=5" in _five_stem_graph(real_five_stem_mix)
     manifest = json.loads(api.objects[PREFIX + "manifest.json"])
     validate_contract("manifest_v2", manifest)

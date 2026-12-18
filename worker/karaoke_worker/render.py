@@ -6,7 +6,8 @@ production's newer current revision) and the SoundFont from its immutable key,
 verified against the SHA-256 in the job input. Separated previews are the
 exception: they validate that the input revision matches the job locally, then
 download only the immutable drums, bass and other (or five, with piano and guitar) descriptors. They never fetch
-the revision, SoundFont or full source and never invoke FluidSynth or Demucs.
+the revision, SoundFont or full source and never invoke FluidSynth or Demucs. Packages (both modes) always
+fetch the source once: for the original track and, for video sources, the picture.
 
 ``render_preview`` synth input: ``{"revision_id", "soundfont": {"id", "version",
 "sha256", "storage_key"}, "start_ms", "end_ms", "renderer_version"}``. The
@@ -39,8 +40,10 @@ the production duration. SoundFont download, FluidSynth, MIDI-for-audio and the
 audible-note requirement are skipped. Its v2 manifest exposes stem hashes and
 sizes, never their storage descriptors.
 
-Both package modes write the nine package files and ``manifest.json`` (uploaded
-last) under the staging prefix
+Both package modes write the nine package files, ``audio/original.m4a`` (the
+source's own audio, AAC) when the source has an audio stream,
+``visualizer/waves.json`` (browser-drawn wave data) for visualizer videos with
+``show_wave``, and ``manifest.json`` (uploaded last) under the staging prefix
 ``productions/{production}/working/render_package/{job id}/``; the worker can
 never write the final ``packages/{production}/{package_id}/`` prefix, which
 only the API's verified server-side copy fills. Output: ``{"package_id",
@@ -62,8 +65,10 @@ from typing import Any, Mapping
 
 from . import cover as cover_art
 from . import manifest as mf
+from . import original as original_audio
 from . import package
 from . import separated
+from . import waves
 from .adapters import ffmpeg, fluidsynth, video
 from .adapters.base import StageError, run_bounded
 from .contracts import ContractError
@@ -328,15 +333,19 @@ def _cover(r: _Render, visualizer: Mapping[str, Any], dest: Path, wav: Path,
     return dest, background
 
 
-def _final_video(r: _Render, source: Mapping[str, Any], wav: Path, cover: Path, visualizer: Mapping[str, Any],
-                 duration_ms: int, out: Path, background: Path | None = None) -> None:
-    """The visualizer video (over ``background`` when given) or the source's own picture with the new audio."""
+def _source_picture(source: Mapping[str, Any], probe: Mapping[str, Any]) -> dict | None:
+    """The source's own video stream, or ``None`` when the package gets the visualizer video."""
+    return video.video_stream(probe) if source["media_kind"] == "video" else None
+
+
+def _final_video(r: _Render, source: Mapping[str, Any], local: Path, probe: Mapping[str, Any], wav: Path, cover: Path,
+                 visualizer: Mapping[str, Any], duration_ms: int, out: Path, background: Path | None = None) -> None:
+    """The visualizer video (over ``background`` when given) or the source's own picture with the new audio.
+
+    ``local`` is the downloaded, verified source and ``probe`` its FFprobe body.
+    """
     timeout = r.settings.ffmpeg_timeout
-    stream = None
-    local = None
-    if source["media_kind"] == "video":
-        local = r.download_verified(source["key"], source["sha256"], r.ws / "source", "source")
-        stream = video.video_stream(ffmpeg.probe(local, timeout=timeout, cancel_event=r.cancel))
+    stream = _source_picture(source, probe)
     if stream is None:
         commands = [video.visualizer_command(wav, cover, out, visualizer, duration_ms=duration_ms,
                                              background=background)]
@@ -409,9 +418,23 @@ def render_package(r: _Render) -> HandlerResult:
     package.encode_audio(wav, flac, m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel)
     video.check_audio(ffmpeg.probe(flac, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "flac")
     video.check_audio(ffmpeg.probe(m4a, timeout=settings.ffmpeg_timeout, cancel_event=r.cancel), duration, "aac")
+    timeout = settings.ffmpeg_timeout
+    local = r.download_verified(source["key"], source["sha256"], r.ws / "source", "source")
+    source_probe = ffmpeg.probe(local, timeout=timeout, cancel_event=r.cancel)
+    orig_wav = None
+    if original_audio.has_audio(source_probe):
+        orig_wav = original_audio.decode_wav(local, r.ws / "original" / "original.wav", duration_ms=duration,
+                                             timeout=timeout, cancel_event=r.cancel)
+        orig_m4a = root / "audio" / "original.m4a"
+        package.encode_aac(orig_wav, orig_m4a, timeout=timeout, cancel_event=r.cancel)
+        video.check_audio(ffmpeg.probe(orig_m4a, timeout=timeout, cancel_event=r.cancel), duration, "aac")
     cover, background = _cover(r, visualizer, root / "cover.jpg", wav, production)
     r.checkpoint(55)
-    _final_video(r, source, wav, cover, visualizer, duration, root / "video" / "final.mp4", background)
+    _final_video(r, source, local, source_probe, wav, cover, visualizer, duration, root / "video" / "final.mp4",
+                 background)
+    if _source_picture(source, source_probe) is None and visualizer.get("show_wave"):
+        waves.write_waves(wav, orig_wav, root / "visualizer" / "waves.json", duration_ms=duration,
+                          color=visualizer["foreground"])
     r.checkpoint(80)
 
     try:
