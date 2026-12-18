@@ -8,9 +8,10 @@ contracts are [`contracts/manifest.schema.json`](../contracts/manifest.schema.js
 (format 2), JSON Schema 2020-12 enforced by both the Go API and Python worker.
 
 Format 1 is the original synthesized package. Format 2 is the Demucs
-no-vocals package. Both have exactly the same nine payload paths plus
-`manifest.json`; selecting format 2 does not add working stems, vocals, source
-audio or private storage keys to the publication.
+no-vocals package. Both have the same nine required payload paths plus `manifest.json`, and may
+carry the same two optional files (`audio/original.m4a`, `visualizer/waves.json`,
+see below). Selecting format 2 does not add working stems, vocals or private
+storage keys to the publication.
 
 ## Shared layout and media contract
 
@@ -23,12 +24,24 @@ private bucket. The ZIP has the same relative paths with `manifest.json` first.
 | `cover.jpg` | `image/jpeg` | Square 720×720 cover: the revision's cover asset letterboxed onto the theme background (`cover_style` `image`, the default) or, with `cover_style` `overlay`, filling the square under a theme-colour scrim with the wave, title and artist drawn on top (and an Openverse credit line at the bottom-right), or a generated cover — a gradient from the theme background, a ring of rays following the loudness of the accompaniment, and the title and artist (DejaVu Sans). |
 | `audio/accompaniment.flac` | `audio/flac` | Lossless 44.1 kHz stereo 16-bit accompaniment, exactly `round(duration_ms × 44.1)` frames. Format 1 is FluidSynth score audio; format 2 is the canonical drums/bass/other mix. |
 | `audio/accompaniment.m4a` | `audio/mp4` | The same accompaniment, AAC 192 kbit/s, `+faststart`. |
-| `video/final.mp4` | `video/mp4` | One H.264 video stream and one AAC 192 kbit/s 44.1 kHz stereo accompaniment stream, `+faststart`. Video sources keep only their picture; audio sources get a generated 1280×720 30 fps theme visualizer. Neither format maps the source's audio stream into the final video. With `cover_style` `overlay` the visualizer background is the blurred, tinted picture, with the attribution at the bottom-right (Openverse only). |
+| `video/final.mp4` | `video/mp4` | One H.264 video stream and one AAC 192 kbit/s 44.1 kHz stereo accompaniment stream, `+faststart`. Video sources keep only their picture; audio sources get a generated 1280×720 30 fps theme visualizer. Neither format maps the source's audio stream into the final video (the source's audio is a separate optional file, `audio/original.m4a`). Audio sources get no burned-in wave in packages rendered since 2026-12-19: the player draws it from `visualizer/waves.json`; older packages keep the wave burned into the video. With `cover_style` `overlay` the visualizer background is the blurred, tinted picture, with the attribution at the bottom-right (Openverse only). |
 | `score/score.mid` | `audio/midi` | Standard MIDI file (PPQ 480) of the revision score; muted tracks are not exported as sound. It is exported in both formats, including an empty separated score. |
 | `score/score.musicxml` | `application/vnd.recordare.musicxml+xml` | MusicXML of the revision score, including an empty separated score. |
 | `lyrics/cues.vtt` | `text/vtt` | WebVTT, one cue per lyric line (`HH:MM:SS.mmm`), cue identifier = line UUID; `&`, `<`, `>` escaped and newlines replaced by spaces. |
 | `lyrics/words.json` | `application/json` | Exactly the revision's lyrics document ([`lyrics.schema.json`](../contracts/lyrics.schema.json)). The player's line/word highlighting comes from this file. |
 | `visualizer.json` | `application/json` | Exactly the revision's visualizer document ([`visualizer.schema.json`](../contracts/visualizer.schema.json)). |
+
+### Optional files
+
+A package may carry these two files in addition to the nine required ones. Both
+are listed in `files` like any payload (so `files` has 9 to 11 entries), are
+verified and copied like any payload, and are absent from older packages
+(rendered before 2026-12-19), which have exactly the nine required files.
+
+| Path | MIME | Content |
+| --- | --- | --- |
+| `audio/original.m4a` | `audio/mp4` | The source's own audio, AAC 192 kbit/s, trimmed/padded to exactly the production duration. Present when the source has an audio stream. The player offers it as the «Оригинал» sound next to the backing track. It is published: every participant who can open the song can fetch it through a signed URL, like the video. |
+| `visualizer/waves.json` | `application/json` | Wave data for the browser-drawn visualizer; present for visualizer packages (audio sources) whose visualizer document has `show_wave`. `{"version":1,"fps":30,"points":64,"frames":N,"color":"#RRGGBB","tracks":{"accompaniment":"<base64 int8>","original":"<base64 int8>"}}`: each track holds `frames × points` signed bytes, every value the signed peak sample of its segment of that frame; `original` is present only with `audio/original.m4a`. |
 
 For video sources, H.264 is copied when possible and other video is re-encoded
 with libx264. Source-picture packages are 640×360 for the acceptance fixture;
@@ -51,7 +64,7 @@ unchanged by the introduction of format 2.
 | `duration_ms` | integer ≥ 1 | Ingested source duration. |
 | `soundfont` | object | Required `{id: UUID, version: non-empty string, sha256: 64 lowercase hex}` of the immutable SoundFont used; no other members. |
 | `renderer_versions` | object of non-empty strings | Required `fluidsynth`, `ffmpeg`, `worker_format` (`"1"`); may also record `worker`, `renderer` and `model_*` draft provenance. Extra keys are allowed here only. |
-| `files` | array of exactly 9 objects | One entry per payload path above (manifest excluded), each exactly `{path, mime, size_bytes, sha256}`. |
+| `files` | array of 9 to 11 objects | One entry per payload path above (manifest excluded), the two optional files included when present, each exactly `{path, mime, size_bytes, sha256}`. |
 
 No top-level `accompaniment` member is allowed. FluidSynth renders the score
 with the manifest SoundFont; source audio is not its accompaniment input.
@@ -69,7 +82,7 @@ with the manifest SoundFont; source audio is not its accompaniment input.
 | `duration_ms` | integer ≥ 1 | Ingested source duration. |
 | `accompaniment` | object | Exactly `mode`, `demucs_model`, `mix_version`, `stems`; see below. |
 | `renderer_versions` | object of non-empty strings | Required `ffmpeg`, `worker_format` (`"2"`), `mix`; may also record `worker` and `renderer`. No `fluidsynth` entry is required. |
-| `files` | array of exactly 9 objects | The same paths and entry shape as format 1. |
+| `files` | array of 9 to 11 objects | The same paths and entry shape as format 1. |
 
 `accompaniment.mode` is exactly `demucs_no_vocals`; `demucs_model` is non-empty
 (`htdemucs` in acceptance); `mix_version` is exactly
@@ -96,12 +109,12 @@ MusicXML, lyrics and visualizer files.
 
 `files[].path` is a relative POSIX path of non-empty segments, at most 255
 characters, without `.`/`..`, backslashes or control characters; `mime` is
-`type/subtype`; `size_bytes` ≥ 0; `sha256` is 64 lowercase hex. The nine paths
+`type/subtype`; `size_bytes` ≥ 0; `sha256` is 64 lowercase hex. The nine required paths
 occur exactly once with the MIME types in the shared table.
 
 ## Verified publication and ZIP
 
-The worker writes the nine payload files and then `manifest.json` last under
+The worker writes the nine required files, the optional files that apply and then `manifest.json` last under
 `productions/{production}/working/render_package/{job}/`, the only prefix it
 can sign for a package render. On completion the API trusts nothing the worker
 reports (`internal/packages/verify.go`):
@@ -112,15 +125,16 @@ reports (`internal/packages/verify.go`):
 2. The staged manifest matches its reported size and SHA-256 and the exact
    versioned contract. Common metadata and the mode-specific SoundFont or
    accompaniment provenance equal the job input.
-3. `files` lists exactly the nine paths above, each once, with exactly the
+3. `files` lists the nine required paths above plus at most the two known
+   optional files, each once, with exactly the
    expected MIME types and safe paths.
 4. Every staged object exists with the listed size and content type; its
    SHA-256 is streamed conditional on the HEAD ETag.
 5. Each object is copied server-side (`CopySourceIfMatch` on the verified ETag)
    to `packages/{production}/{package_id}/`, manifest last, and final bytes are
    re-verified. Only then a short transaction re-checks the lease, job and live
-   source and inserts the package row (next production version) and ten asset
-   rows (nine payloads plus manifest).
+   source and inserts the package row (next production version) and one asset
+   row per listed file plus the manifest (ten to twelve rows).
 
 Failures before finalization (staged manifest/schema, provenance, file-list,
 size, type or SHA-256 verification) are `invalid_output`: no final copy, package
@@ -135,7 +149,7 @@ render returns the existing package; concurrent identical completions publish
 exactly one. A different revision or accompaniment configuration has a
 different render configuration hash.
 
-The ZIP contains exactly `manifest.json` and the nine listed paths. While
+The ZIP contains exactly `manifest.json` and the listed paths (nine, or up to eleven with the optional files). While
 streaming, the API re-hashes every entry and checks its size; a mismatch aborts
 the archive. The acceptance suites independently verify manifest and ZIP entry
 paths, sizes and SHA-256 values.
@@ -149,7 +163,8 @@ paths, sizes and SHA-256 values.
 + Editing after publication creates a child revision and a new package version.
   Earlier packages, manifests and final objects remain byte-identical.
 + A production's source cannot be deleted while packages depend on it.
-+ Package file routes sign only manifest-listed payload paths. Working stems
++ Package file routes sign only manifest-listed payload paths (the original
+  track included). Working stems
   remain private and are never public package/browser endpoints.
 
 ## Versioning rules

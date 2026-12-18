@@ -59,6 +59,20 @@ on fatal errors and source swaps): a pause from the player button or the
 native controls, or hiding the tab, while a new source is loading cancels the
 automatic resume. Packages longer than ten minutes therefore play through
 without user action.
+
+Optional package files: besides the nine required files a package may carry
+`audio/original.m4a` (the source's own audio, AAC 192k, exact production
+duration; present when the source has an audio stream, for packages rendered
+since 2026-12-19) and `visualizer/waves.json` (visualizer packages with
+`show_wave`: the wave data the player draws over the video). Package renders
+therefore always download the source. Packages rendered earlier have only the
+nine files, keep their burned-in wave and show neither control; to give an old
+song the wave modes and the original track, re-render and republish it. The
+original track is published: every participant who can open the song can
+download it through a signed URL (the participant descriptor's `original` and
+`waves` fields, omitted when absent; staff `file-url` works for any listed
+file), signed like the video. Before 2026-12-19 source audio was never
+published.
 The editor's cover preview uses the same ten-minute signed URLs: it re-lists
 the covers one minute before the selected cover's URL expires, and after an
 image load error re-lists once (a second error shows a message instead of
@@ -819,7 +833,17 @@ Then apply the upgrade in exactly this order, all with `C`:
   logging in with it the participant can only use `me`, logout and password
   change until they choose a new password, which revokes their other
   sessions. Hand the temporary password over out of band.
-- Participant media TTL: the player descriptor signs video and lyrics URLs
+- Participant player: the «Волна» select (Обычная / Бледная / Выкл) and the
+  «Звук» switch Минусовка / Оригинал (seamless; until the original can play
+  the backing track is heard and «Загрузка оригинала…» shows; after repeated
+  load failures «Оригинальный трек недоступен — играет минусовка.») appear
+  only for packages with `visualizer/waves.json` / `audio/original.m4a`.
+  These choices plus caption size and high contrast are kept only in the
+  browser's `localStorage` (`karaoke.player.wave`, `karaoke.player.track`,
+  `karaoke.player.caption-size`, `karaoke.player.contrast`), never on the
+  server.
+- Participant media TTL: the player descriptor signs video, lyrics and, when
+  present, original-track and wave URLs
   for `MAX_DURATION_MS` + 5 minutes (default 20 + 5 = 25 minutes), so a song
   plays through on one URL; after expiry the player requests a fresh
   descriptor for the latest package. `MAX_DURATION_MS` is capped so the TTL
@@ -1088,7 +1112,8 @@ Whisper and Basic Pitch on CPU): note counts and the Russian text vary
 slightly, so the assertions check structure, never exact transcriptions.
 
 Per fixture in the final run (ru / en): both reached `needs_editing` and
-published version 1 packages whose manifests validate, whose nine files
+published version 1 packages whose manifests validate, whose nine required files
+(the measured run predates the optional files)
 match their sizes and SHA-256 through the signed redirects, whose media last
 the package duration (±100 ms) and whose `final.mp4` has exactly one H.264
 and one AAC stream. The final audio correlates 0.9996 / 0.9997 with

@@ -101,7 +101,8 @@ def _output_args(out: Path, duration_ms: int) -> list[str]:
 def source_video_command(source: Path, audio: Path, out: Path, *, copy: bool, duration_ms: int,
                          stream_index: int) -> list[str]:
     """The selected source picture (absolute stream ``stream_index``) plus the
-    synthesized accompaniment; the source audio is never mapped."""
+    accompaniment; the source audio is never mapped into the video (it ships
+    separately as ``audio/original.m4a``)."""
     cmd = ["ffmpeg", "-nostdin", "-y", "-i", str(source), "-i", str(audio), "-map", f"0:{int(stream_index)}", "-map", "1:a:0"]
     if copy:
         cmd += ["-c:v", "copy"]
