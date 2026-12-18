@@ -1,8 +1,8 @@
 """Browser-drawn wave data: ``visualizer/waves.json``.
 
 Replaces the FFmpeg ``showwaves`` line once burned into the visualizer video.
-For every 1/FPS s frame the track's mono mix is resampled to POINTS signed
-int8 samples (the frame's waveform, like ``showwaves`` ``cline``), so the
+For every 1/FPS s frame the track's mono mix is reduced to POINTS signed
+int8 values (the peak of each segment of the frame, sign kept), so the
 player can draw the same picture at any opacity, or not at all.
 """
 
@@ -48,8 +48,12 @@ def encode_track(wav: Path, *, duration_ms: int) -> np.ndarray:
         chunk = mono[start:end]
         if chunk.size == 0:
             continue
-        idx = np.linspace(0, chunk.size - 1, POINTS).astype(np.int64)
-        out[i] = np.clip(np.round(chunk[idx] * 127), -127, 127).astype(np.int8)
+        bounds = np.linspace(0, chunk.size, POINTS + 1).astype(np.int64)
+        for k in range(POINTS):
+            seg = chunk[bounds[k]:bounds[k + 1]]
+            if seg.size:
+                peak = seg[np.argmax(np.abs(seg))]
+                out[i, k] = np.clip(np.round(peak * 127), -127, 127)
     return out.reshape(-1)
 
 

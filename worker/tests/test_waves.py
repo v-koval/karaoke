@@ -65,3 +65,11 @@ def test_rejects_non_pcm16(tmp_path):
         w.writeframes(b"\x80" * 8000)
     with pytest.raises(StageError):
         waves.encode_track(path, duration_ms=1000)
+
+
+def test_single_spike_is_kept_as_segment_peak(tmp_path):
+    samples = np.zeros(44100, dtype=np.int16)
+    samples[700] = 30000  # inside frame 0
+    data = waves.encode_track(write_wav(tmp_path / "sp.wav", samples), duration_ms=1000)
+    frame0 = data[: waves.POINTS]
+    assert frame0.max() > 100 and np.count_nonzero(frame0) == 1
