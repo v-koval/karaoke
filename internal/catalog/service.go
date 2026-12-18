@@ -113,7 +113,7 @@ func (s *Service) Player(ctx context.Context, actor auth.User, productionID stri
 		ProductionID: snapshot.ProductionID, PackageID: snapshot.PackageID,
 		Title: snapshot.Title, Artist: snapshot.Artist, Language: snapshot.Language,
 		DurationMS: snapshot.DurationMS, AccompanimentMode: snapshot.AccompanimentMode,
-		Video: media.Video, Words: media.Words,
+		Video: media.Video, Words: media.Words, Original: media.Original, Waves: media.Waves,
 	}, nil
 }
 

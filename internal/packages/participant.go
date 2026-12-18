@@ -18,12 +18,17 @@ const (
 
 // ParticipantMedia is the complete participant playback capability. It
 // deliberately excludes the manifest, storage keys and all other package files.
+// Original and Waves are present only when the package manifest lists the
+// original track and the wave data.
 type ParticipantMedia struct {
-	Video SignedURL `json:"video"`
-	Words SignedURL `json:"words"`
+	Video    SignedURL  `json:"video"`
+	Words    SignedURL  `json:"words"`
+	Original *SignedURL `json:"original,omitempty"`
+	Waves    *SignedURL `json:"waves,omitempty"`
 }
 
-// ParticipantMedia signs only the video and word timing file of a package
+// ParticipantMedia signs only the video, the word timing file and, when the
+// manifest lists them, the original track and the wave data of a package
 // selected by the catalog. It loads the immutable stored manifest directly and
 // never applies the staff ownership check or accepts a browser-supplied key.
 func (s *Service) ParticipantMedia(ctx context.Context, actor auth.User, selected Package, ttl time.Duration) (ParticipantMedia, error) {
@@ -69,8 +74,22 @@ func (s *Service) ParticipantMedia(ctx context.Context, actor auth.User, selecte
 	if err != nil {
 		return ParticipantMedia{}, err
 	}
-	return ParticipantMedia{
+	media := ParticipantMedia{
 		Video: SignedURL{URL: video.URL, ExpiresAt: video.ExpiresAt},
 		Words: SignedURL{URL: words.URL, ExpiresAt: words.ExpiresAt},
-	}, nil
+	}
+	for _, optional := range []struct {
+		path string
+		dst  **SignedURL
+	}{{OriginalAudioPath, &media.Original}, {WavesPath, &media.Waves}} {
+		if !listed[optional.path] {
+			continue
+		}
+		signed, err := s.store.PresignGet(ctx, storage.Public, prefix+optional.path, ttl)
+		if err != nil {
+			return ParticipantMedia{}, err
+		}
+		*optional.dst = &SignedURL{URL: signed.URL, ExpiresAt: signed.ExpiresAt}
+	}
+	return media, nil
 }

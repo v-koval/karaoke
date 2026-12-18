@@ -43,17 +43,20 @@ type ListResult struct {
 }
 
 // PlayerDescriptor is the shared safe DTO used by the participant player
-// route. Video and Words always belong to PackageID.
+// route. Video, Words and, when the package has them, Original and Waves
+// always belong to PackageID.
 type PlayerDescriptor struct {
-	ProductionID      string             `json:"production_id"`
-	PackageID         string             `json:"package_id"`
-	Title             string             `json:"title"`
-	Artist            string             `json:"artist"`
-	Language          string             `json:"language"`
-	DurationMS        int64              `json:"duration_ms"`
-	AccompanimentMode string             `json:"accompaniment_mode"`
-	Video             packages.SignedURL `json:"video"`
-	Words             packages.SignedURL `json:"words"`
+	ProductionID      string              `json:"production_id"`
+	PackageID         string              `json:"package_id"`
+	Title             string              `json:"title"`
+	Artist            string              `json:"artist"`
+	Language          string              `json:"language"`
+	DurationMS        int64               `json:"duration_ms"`
+	AccompanimentMode string              `json:"accompaniment_mode"`
+	Video             packages.SignedURL  `json:"video"`
+	Words             packages.SignedURL  `json:"words"`
+	Original          *packages.SignedURL `json:"original,omitempty"`
+	Waves             *packages.SignedURL `json:"waves,omitempty"`
 }
 
 // PlayerSnapshot is one server-selected latest package and its safe production

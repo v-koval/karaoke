@@ -24,6 +24,8 @@ type recordingPlayerSigner struct {
 	ttls     []time.Duration
 	before   func()
 	err      error
+	// withOptional makes the signer return the original track and wave data.
+	withOptional bool
 }
 
 func (s *recordingPlayerSigner) ParticipantMedia(_ context.Context, actor auth.User, selected packages.Package, ttl time.Duration) (packages.ParticipantMedia, error) {
@@ -43,10 +45,15 @@ func (s *recordingPlayerSigner) ParticipantMedia(_ context.Context, actor auth.U
 	prefix := "https://media.example/" + jobs.PackagePrefix(selected.ProductionID, selected.ID)
 	expiresAt := time.Now().Add(ttl).UTC()
 	seconds := int64(ttl / time.Second)
-	return packages.ParticipantMedia{
+	media := packages.ParticipantMedia{
 		Video: packages.SignedURL{URL: fmt.Sprintf("%svideo/final.mp4?X-Amz-Expires=%d", prefix, seconds), ExpiresAt: expiresAt},
 		Words: packages.SignedURL{URL: fmt.Sprintf("%slyrics/words.json?X-Amz-Expires=%d", prefix, seconds), ExpiresAt: expiresAt},
-	}, nil
+	}
+	if s.withOptional {
+		media.Original = &packages.SignedURL{URL: fmt.Sprintf("%s%s?X-Amz-Expires=%d", prefix, packages.OriginalAudioPath, seconds), ExpiresAt: expiresAt}
+		media.Waves = &packages.SignedURL{URL: fmt.Sprintf("%s%s?X-Amz-Expires=%d", prefix, packages.WavesPath, seconds), ExpiresAt: expiresAt}
+	}
+	return media, nil
 }
 
 // newPlayerCatalogFixture uses an independent scratch database because the
@@ -163,7 +170,7 @@ func TestCatalogPlayerReturnsLatestSafePackageForEveryRole(t *testing.T) {
 		t.Fatalf("signer received selected=%+v TTLs=%v", signer.selected, signer.ttls)
 	}
 	lowerBody := strings.ToLower(rec.Body.String())
-	for _, forbidden := range []string{"revision", "manifest", "render_config", "soundfont", "storage_key", "source", "stems", "download", "other production secret", otherID} {
+	for _, forbidden := range []string{"revision", "manifest", "render_config", "soundfont", "storage_key", "source", "stems", "download", "original", "waves", "other production secret", otherID} {
 		if strings.Contains(lowerBody, strings.ToLower(forbidden)) {
 			t.Fatalf("player response contains %q: %s", forbidden, rec.Body)
 		}
@@ -206,6 +213,46 @@ func TestCatalogPlayerReturnsLatestSafePackageForEveryRole(t *testing.T) {
 	anonymous := catalogRequest(t, handler, nil, target)
 	if anonymous.Code != http.StatusUnauthorized || anonymous.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("anonymous player status=%d headers=%v body=%s", anonymous.Code, anonymous.Header(), anonymous.Body)
+	}
+}
+
+func TestCatalogPlayerCarriesOptionalMediaOnlyWhenSigned(t *testing.T) {
+	f := newPlayerCatalogFixture(t)
+	productionID := f.production("optional", "Optional Song", "en", strptr(packages.AccompanimentSynth))
+	participant := auth.User{ID: testUUID(), Email: "participant@example.com", Role: auth.RoleParticipant}
+	target := "/v1/catalog/" + productionID + "/player"
+	for _, withOptional := range []bool{true, false} {
+		t.Run(fmt.Sprintf("optional=%v", withOptional), func(t *testing.T) {
+			svc := playerService(f, &recordingPlayerSigner{withOptional: withOptional})
+			handler, cookie := catalogTestHandler(svc, participant, svc)
+			rec := catalogRequest(t, handler, cookie, target)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("player status=%d body=%s", rec.Code, rec.Body)
+			}
+			var raw map[string]json.RawMessage
+			if err := json.Unmarshal(rec.Body.Bytes(), &raw); err != nil {
+				t.Fatal(err)
+			}
+			descriptor := decodePlayerResponse(t, rec.Body.Bytes())
+			prefix := jobs.PackagePrefix(productionID, descriptor.PackageID)
+			for field, path := range map[string]string{"original": packages.OriginalAudioPath, "waves": packages.WavesPath} {
+				value, present := raw[field]
+				if present != withOptional {
+					t.Fatalf("field %q present=%v want %v: %s", field, present, withOptional, rec.Body)
+				}
+				if !withOptional {
+					continue
+				}
+				var signed packages.SignedURL
+				if err := json.Unmarshal(value, &signed); err != nil || !strings.Contains(signed.URL, prefix+path) ||
+					!strings.Contains(signed.URL, "X-Amz-Expires=1500") || signed.ExpiresAt.IsZero() {
+					t.Fatalf("field %q=%s err=%v", field, value, err)
+				}
+			}
+			if withOptional && (descriptor.Original == nil || descriptor.Waves == nil) {
+				t.Fatalf("descriptor lacks optional media: %+v", descriptor)
+			}
+		})
 	}
 }
 

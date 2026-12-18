@@ -70,6 +70,9 @@ func TestParticipantMediaSignsOnlyVideoAndWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got.Original != nil || got.Waves != nil {
+		t.Fatalf("old package signed optional media: %+v", got)
+	}
 	prefix := "packages/" + selected.ProductionID + "/" + selected.ID + "/"
 	for _, signed := range []struct {
 		url, suffix string
@@ -103,7 +106,8 @@ func TestParticipantMediaSignsOnlyVideoAndWords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"manifest", "storage_key", "soundfont", "stems", "source", "download", "revision"} {
+	// Optional fields are omitted entirely for a package that lacks the files.
+	for _, forbidden := range []string{"manifest", "storage_key", "soundfont", "stems", "source", "download", "revision", "original", "waves"} {
 		if strings.Contains(strings.ToLower(string(encoded)), forbidden) {
 			t.Fatalf("participant media contains %q: %s", forbidden, encoded)
 		}
@@ -149,6 +153,55 @@ func TestParticipantMediaSignsOnlyVideoAndWords(t *testing.T) {
 	}
 	if len(store.getKeys) != 2 || store.puts != 0 {
 		t.Fatalf("staff denial issued more capabilities: GET=%v PUT=%d", store.getKeys, store.puts)
+	}
+}
+
+func TestParticipantMediaSignsOptionalFilesWhenListed(t *testing.T) {
+	e := newEnv(t)
+	participant := e.user(t, auth.RoleParticipant)
+	admin, owner := e.user(t, auth.RoleAdmin), e.user(t, auth.RoleEditor)
+	sf := e.soundfont(t, admin, sf2("participant-opt-"+randHex(8)))
+	production := e.production(t, owner, 3)
+	_, render := e.requestRender(t, owner, production.Revision, renderBody(sf))
+	lease := e.lease(t, render.Job.ID)
+	staged := e.renderPackage(t, render.Job.ID, withOptionalFiles)
+	if err := e.jobs.Complete(context.Background(), render.Job.ID, jobs.CompleteInput{LeaseToken: lease, Output: staged.output}); err != nil {
+		t.Fatal(err)
+	}
+	store := recordParticipantSigning(e)
+	got, err := e.svc.ParticipantMedia(context.Background(), participant, Package{ID: render.Job.ID, ProductionID: production.ID}, 25*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Original == nil || got.Waves == nil {
+		t.Fatalf("optional media not signed: %+v", got)
+	}
+	for path, signed := range map[string]*SignedURL{OriginalAudioPath: got.Original, WavesPath: got.Waves} {
+		if !strings.Contains(signed.URL, "X-Amz-Expires=1500") {
+			t.Fatalf("%s wrong TTL: %q", path, signed.URL)
+		}
+		if status, body := httpGet(t, signed.URL); status != http.StatusOK || string(body) != string(staged.files[path]) {
+			t.Fatalf("GET %s status=%d body=%q", path, status, body)
+		}
+	}
+	prefix := jobs.PackagePrefix(production.ID, render.Job.ID)
+	wantKeys := []string{prefix + "video/final.mp4", prefix + "lyrics/words.json", prefix + OriginalAudioPath, prefix + WavesPath}
+	if len(store.getKeys) != len(wantKeys) || store.puts != 0 {
+		t.Fatalf("signing calls GET=%v PUT=%d", store.getKeys, store.puts)
+	}
+	for i, key := range wantKeys {
+		if store.getKeys[i] != key || store.getAudiences[i] != storage.Public {
+			t.Fatalf("signing calls GET=%v audiences=%v", store.getKeys, store.getAudiences)
+		}
+	}
+	encoded, err := json.Marshal(got)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, field := range []string{`"original":{`, `"waves":{`} {
+		if !strings.Contains(string(encoded), field) {
+			t.Fatalf("participant media lacks %s: %s", field, encoded)
+		}
 	}
 }
 
