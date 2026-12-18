@@ -63,7 +63,8 @@ without user action.
 Optional package files: besides the nine required files a package may carry
 `audio/original.m4a` (the source's own audio, AAC 192k, exact production
 duration; present when the source has an audio stream, for packages rendered
-since 2026-12-19) and `visualizer/waves.json` (visualizer packages with
+since 2026-12-19; if that stream fails to decode or encode, the worker logs
+`no original track` and publishes the package without it) and `visualizer/waves.json` (visualizer packages with
 `show_wave`: the wave data the player draws over the video). Package renders
 therefore always download the source. Packages rendered earlier have only the
 nine files, keep their burned-in wave and show neither control; to give an old

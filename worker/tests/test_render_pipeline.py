@@ -16,7 +16,7 @@ from karaoke_worker import manifest as mf
 from karaoke_worker import package, pipeline, render, separated
 from karaoke_worker.adapters import ffmpeg
 from karaoke_worker.adapters.base import StageError
-from karaoke_worker.api_client import ApiClient, ClientConfig, Job, StorageError
+from karaoke_worker.api_client import ApiClient, ClientConfig, Job, LeaseLost, StorageError
 from karaoke_worker.contracts import validate_contract
 from karaoke_worker.domain import validate_score
 from karaoke_worker.main import JobContext
@@ -1170,3 +1170,70 @@ def test_five_stem_package_downloads_five_stems_and_lists_them_in_the_manifest(
     assert manifest["accompaniment"]["demucs_model"] == "htdemucs_6s"
     assert list(manifest["accompaniment"]["stems"]) == list(names)
     assert manifest["accompaniment"]["stems"]["piano"]["size_bytes"] == len(FIVE_STEM_BYTES["piano"])
+
+
+def _fail_original(code, retryable=False, before=None):
+    def decode(source, out, *, duration_ms, timeout, cancel_event):
+        if before is not None:
+            before()
+        raise StageError(code, f"original failed: {code}", retryable)
+    return decode
+
+
+@pytest.mark.parametrize("code", ["encode_failed", "duration_drift", "invalid_output"])
+def test_original_track_failure_publishes_the_package_without_it(api, client, settings, media, monkeypatch, code):
+    # The original track is optional: an undecodable audio stream must not fail the render.
+    media.source_streams = AUDIO_SOURCE_STREAMS
+    monkeypatch.setattr("karaoke_worker.original.decode_wav", _fail_original(code))
+    run("render_package", package_job(), client, settings)
+    assert api.puts[-1] == PREFIX + "manifest.json"
+    assert PREFIX + "audio/original.m4a" not in api.puts
+    manifest = json.loads(api.objects[PREFIX + "manifest.json"].decode("utf-8"))
+    assert "audio/original.m4a" not in [f["path"] for f in manifest["files"]]
+    # the waves then carry only the accompaniment
+    assert [w["orig"] for w in media.waves] == [None]
+
+
+def test_original_track_encode_failure_leaves_no_partial_file(api, client, settings, media, monkeypatch):
+    media.source_streams = AUDIO_SOURCE_STREAMS
+
+    def encode_aac(wav, m4a, *, timeout, cancel_event):
+        Path(m4a).write_bytes(b"partial")
+        raise StageError("encode_failed", "aac failed", False)
+
+    monkeypatch.setattr("karaoke_worker.package.encode_aac", encode_aac)
+    run("render_package", package_job(), client, settings)
+    assert PREFIX + "audio/original.m4a" not in api.puts
+    assert api.puts[-1] == PREFIX + "manifest.json"
+
+
+def test_original_track_timeout_still_fails_the_render(api, client, settings, media, monkeypatch):
+    media.source_streams = AUDIO_SOURCE_STREAMS
+    monkeypatch.setattr("karaoke_worker.original.decode_wav", _fail_original("process_timeout", True))
+    with pytest.raises(StageError) as err:
+        run("render_package", package_job(), client, settings)
+    assert err.value.code == "process_timeout"
+    assert PREFIX + "manifest.json" not in api.puts
+
+
+def test_original_track_cancellation_aborts_the_render(api, client, settings, media, monkeypatch):
+    media.source_streams = AUDIO_SOURCE_STREAMS
+    ctx = JobContext(job=package_job(), client=client)
+    monkeypatch.setattr("karaoke_worker.original.decode_wav",
+                        _fail_original("process_cancelled", True, before=ctx.lease_lost.set))
+    handler = pipeline.make_handlers(settings, transcriber=object())["render_package"]
+    with pytest.raises(LeaseLost):
+        handler(ctx)
+    assert PREFIX + "manifest.json" not in api.puts
+
+
+def test_original_track_failure_after_lease_loss_aborts_the_render(api, client, settings, media, monkeypatch):
+    # A non-cancel failure seen after the lease is gone must not be swallowed.
+    media.source_streams = AUDIO_SOURCE_STREAMS
+    ctx = JobContext(job=package_job(), client=client)
+    monkeypatch.setattr("karaoke_worker.original.decode_wav",
+                        _fail_original("encode_failed", before=ctx.lease_lost.set))
+    handler = pipeline.make_handlers(settings, transcriber=object())["render_package"]
+    with pytest.raises(LeaseLost):
+        handler(ctx)
+    assert PREFIX + "manifest.json" not in api.puts

@@ -40,7 +40,7 @@ verified and copied like any payload, and are absent from older packages
 
 | Path | MIME | Content |
 | --- | --- | --- |
-| `audio/original.m4a` | `audio/mp4` | The source's own audio, AAC 192 kbit/s, trimmed/padded to exactly the production duration. Present when the source has an audio stream. The player offers it as the «Оригинал» sound next to the backing track. It is published: every participant who can open the song can fetch it through a signed URL, like the video. |
+| `audio/original.m4a` | `audio/mp4` | The source's own audio, AAC 192 kbit/s, trimmed/padded to exactly the production duration. Present when the source has an audio stream that decodes to exactly the production duration; a failure to decode or encode it is logged as a worker warning and the package is published without it (cancellation and timeouts still fail the render). The player offers it as the «Оригинал» sound next to the backing track. It is published: every participant who can open the song can fetch it through a signed URL, like the video. |
 | `visualizer/waves.json` | `application/json` | Wave data for the browser-drawn visualizer; present for visualizer packages (audio sources) whose visualizer document has `show_wave`. `{"version":1,"fps":30,"points":64,"frames":N,"color":"#RRGGBB","tracks":{"accompaniment":"<base64 int8>","original":"<base64 int8>"}}`: each track holds `frames × points` signed bytes, every value the signed peak sample of its segment of that frame; `original` is present only with `audio/original.m4a`. |
 
 For video sources, H.264 is copied when possible and other video is re-encoded

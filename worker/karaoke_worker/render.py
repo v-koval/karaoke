@@ -369,6 +369,35 @@ def _final_video(r: _Render, source: Mapping[str, Any], local: Path, probe: Mapp
             log.info("job %s: copied video failed the output check; re-encoding", r.job.id)
 
 
+# Failures of these codes stop the job; any other original-track failure only drops the optional file.
+_FATAL_CODES = frozenset({"process_cancelled", "process_timeout"})
+
+
+def _original_track(r: _Render, local: Path, probe: Mapping[str, Any], m4a: Path, duration_ms: int) -> Path | None:
+    """Decode and publish the optional original track; its exact-length WAV, or None.
+
+    The original is optional: an undecodable or drifting audio stream logs a
+    warning and the package is published without ``audio/original.m4a``.
+    Cancellation, timeouts and a lost lease still abort the render.
+    """
+    if not original_audio.has_audio(probe):
+        return None
+    timeout = r.settings.ffmpeg_timeout
+    try:
+        wav = original_audio.decode_wav(local, r.ws / "original" / "original.wav", duration_ms=duration_ms,
+                                        timeout=timeout, cancel_event=r.cancel)
+        package.encode_aac(wav, m4a, timeout=timeout, cancel_event=r.cancel)
+        video.check_audio(ffmpeg.probe(m4a, timeout=timeout, cancel_event=r.cancel), duration_ms, "aac")
+        return wav
+    except StageError as exc:
+        if exc.code in _FATAL_CODES:
+            raise
+        r.check()
+        m4a.unlink(missing_ok=True)
+        log.warning("job %s: no original track (%s): %s", r.job.id, exc.code, exc)
+        return None
+
+
 def render_package(r: _Render) -> HandlerResult:
     job, settings = r.job, r.settings
     meta = _package_input(job)
@@ -421,13 +450,7 @@ def render_package(r: _Render) -> HandlerResult:
     timeout = settings.ffmpeg_timeout
     local = r.download_verified(source["key"], source["sha256"], r.ws / "source", "source")
     source_probe = ffmpeg.probe(local, timeout=timeout, cancel_event=r.cancel)
-    orig_wav = None
-    if original_audio.has_audio(source_probe):
-        orig_wav = original_audio.decode_wav(local, r.ws / "original" / "original.wav", duration_ms=duration,
-                                             timeout=timeout, cancel_event=r.cancel)
-        orig_m4a = root / "audio" / "original.m4a"
-        package.encode_aac(orig_wav, orig_m4a, timeout=timeout, cancel_event=r.cancel)
-        video.check_audio(ffmpeg.probe(orig_m4a, timeout=timeout, cancel_event=r.cancel), duration, "aac")
+    orig_wav = _original_track(r, local, source_probe, root / "audio" / "original.m4a", duration)
     cover, background = _cover(r, visualizer, root / "cover.jpg", wav, production)
     r.checkpoint(55)
     _final_video(r, source, local, source_probe, wav, cover, visualizer, duration, root / "video" / "final.mp4",
