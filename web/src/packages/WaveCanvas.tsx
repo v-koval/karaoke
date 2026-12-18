@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactElement } from 'react'
+import { useEffect, useRef, useState, type ReactElement } from 'react'
 import type { TrackChoice, WaveMode } from './playerPrefs'
 import { frameSamples, waveBand, type Waves } from './waves'
 
@@ -12,6 +12,27 @@ type Props = { waves: Waves; track: TrackChoice; ms: number; mode: WaveMode; vid
  */
 export function WaveCanvas({ waves, track, ms, mode, video }: Props): ReactElement | null {
   const ref = useRef<HTMLCanvasElement>(null)
+  // Bumped whenever the drawing box may have changed without a new frame
+  // (paused video): canvas resize, fullscreen, the video size becoming known.
+  const [layout, setLayout] = useState(0)
+
+  useEffect(() => {
+    const canvas = ref.current
+    const relayout = () => setLayout((n) => n + 1)
+    document.addEventListener('fullscreenchange', relayout)
+    video?.addEventListener('loadedmetadata', relayout)
+    video?.addEventListener('resize', relayout)
+    // ResizeObserver is missing in some environments (jsdom); fullscreen and
+    // video events still cover the main cases there.
+    const observer = canvas && typeof ResizeObserver !== 'undefined' ? new ResizeObserver(relayout) : null
+    if (canvas) observer?.observe(canvas)
+    return () => {
+      document.removeEventListener('fullscreenchange', relayout)
+      video?.removeEventListener('loadedmetadata', relayout)
+      video?.removeEventListener('resize', relayout)
+      observer?.disconnect()
+    }
+  }, [video, mode])
 
   useEffect(() => {
     const canvas = ref.current
@@ -37,7 +58,7 @@ export function WaveCanvas({ waves, track, ms, mode, video }: Props): ReactEleme
     for (let i = samples.length - 1; i >= 0; i--) ctx.lineTo(band.x + i * step, mid + (Math.abs(samples[i]) / 127) * (band.height / 2))
     ctx.closePath()
     ctx.fill()
-  }, [waves, track, ms, mode, video])
+  }, [waves, track, ms, mode, video, layout])
 
   if (mode === 'off') return null
   return <canvas ref={ref} className="karaoke-wave" data-testid="karaoke-wave" data-mode={mode} data-track={track} aria-hidden="true" style={{ opacity: OPACITY[mode] }} />

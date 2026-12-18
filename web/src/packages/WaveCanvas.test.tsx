@@ -1,5 +1,6 @@
-import { render, screen } from '@testing-library/react'
-import { describe, expect, it } from 'vitest'
+import { act, render, screen } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { stubCanvas } from '../editor/testCanvas'
 import { WaveCanvas } from './WaveCanvas'
 import type { Waves } from './waves'
 
@@ -20,5 +21,54 @@ describe('WaveCanvas', () => {
     expect(canvas.getAttribute('data-mode')).toBe(mode)
     expect((canvas as HTMLCanvasElement).style.opacity).toBe(opacity)
     expect(canvas.getAttribute('aria-hidden')).toBe('true')
+  })
+
+  describe('redraws', () => {
+    afterEach(() => vi.unstubAllGlobals())
+
+    it('when the canvas is resized', () => {
+      let observed: ResizeObserverCallback | null = null
+      const disconnect = vi.fn()
+      vi.stubGlobal(
+        'ResizeObserver',
+        class {
+          constructor(cb: ResizeObserverCallback) {
+            observed = cb
+          }
+          observe() {}
+          unobserve() {}
+          disconnect = disconnect
+        },
+      )
+      const getContext = stubCanvas()
+      const view = render(<WaveCanvas waves={waves} track="accompaniment" ms={0} mode="normal" video={null} />)
+      const draws = getContext.mock.calls.length
+      expect(observed).not.toBeNull()
+      act(() => observed!([], {} as ResizeObserver))
+      expect(getContext.mock.calls.length).toBeGreaterThan(draws)
+      view.unmount()
+      expect(disconnect).toHaveBeenCalled()
+    })
+
+    it('on fullscreen changes and when the video size becomes known', () => {
+      const getContext = stubCanvas()
+      const video = document.createElement('video')
+      render(<WaveCanvas waves={waves} track="accompaniment" ms={0} mode="normal" video={video} />)
+      let draws = getContext.mock.calls.length
+      act(() => {
+        document.dispatchEvent(new Event('fullscreenchange'))
+      })
+      expect(getContext.mock.calls.length).toBeGreaterThan(draws)
+      draws = getContext.mock.calls.length
+      act(() => {
+        video.dispatchEvent(new Event('loadedmetadata'))
+      })
+      expect(getContext.mock.calls.length).toBeGreaterThan(draws)
+      draws = getContext.mock.calls.length
+      act(() => {
+        video.dispatchEvent(new Event('resize'))
+      })
+      expect(getContext.mock.calls.length).toBeGreaterThan(draws)
+    })
   })
 })

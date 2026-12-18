@@ -194,6 +194,8 @@ export function KaraokePlayerCore({
   expireRef.current = auth?.expire
 
   const videoRef = useRef<HTMLVideoElement>(null)
+  // The same element as state, for children that need it while rendering (the wave).
+  const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null)
   const playerRef = useRef<HTMLDivElement>(null)
   const rafRef = useRef<number | null>(null)
   const resumeRef = useRef<number | null>(null)
@@ -224,6 +226,7 @@ export function KaraokePlayerCore({
   // the previous source and must not be treated as a swap of the same media.
   const freshRef = useRef(true)
   const [canFullscreen] = useState(fullscreenSupported)
+  useEffect(() => setVideoEl(videoRef.current), [])
 
   // The video element only ever gets a short-lived signed storage URL. It is
   // re-resolved before it expires (refreshDelay), once after a media error
@@ -596,7 +599,7 @@ export function KaraokePlayerCore({
         <div className="karaoke-stage">
           <video ref={videoRef} className="karaoke-video" src={videoUrl ?? undefined} controls playsInline preload="metadata" controlsList="nofullscreen" disablePictureInPicture />
           {originalUrl && !originalFailed && <audio ref={audioRef} src={originalUrl} preload="auto" muted data-testid="karaoke-original" />}
-          {waves && <WaveCanvas waves={waves} track={originalHeard ? 'original' : 'accompaniment'} ms={ms} mode={waveMode} video={videoRef.current} />}
+          {waves && <WaveCanvas waves={waves} track={originalHeard ? 'original' : 'accompaniment'} ms={ms} mode={waveMode} video={videoEl} />}
           {lyrics.status === 'ready' && <Captions lyrics={lyrics.lyrics} ms={ms} size={size} />}
         </div>
       </div>
