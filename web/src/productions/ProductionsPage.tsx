@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useLocation } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { listProductions, type Production } from '../api/productions'
 import { useOptionalAuth } from '../auth/AuthProvider'
@@ -13,6 +13,8 @@ export function ProductionsPage() {
   const expire = auth?.expire
   const [load, setLoad] = useState<Load>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  // Set by the production page after an admin deleted a production.
+  const deleted = (useLocation().state as { deleted?: unknown } | null)?.deleted
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -35,6 +37,11 @@ export function ProductionsPage() {
           Загрузить исходник
         </Link>
       </div>
+      {typeof deleted === 'string' && (
+        <p role="status" className="card notice">
+          Постановка «{deleted}» удалена.
+        </p>
+      )}
       {load.status === 'loading' && (
         <p className="muted" role="status">
           Загрузка…
@@ -73,7 +80,11 @@ export function ProductionsPage() {
                 <div>
                   <dt>Статус</dt>
                   <dd>
-                    <span className={`badge status-${p.status}`}>{statusLabel(p.status)}</span>
+                    {p.unpublished_at ? (
+                      <span className="badge status-unpublished">Снята с публикации</span>
+                    ) : (
+                      <span className={`badge status-${p.status}`}>{statusLabel(p.status)}</span>
+                    )}
                   </dd>
                 </div>
                 <div>

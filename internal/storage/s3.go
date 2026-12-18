@@ -412,6 +412,35 @@ func (s *S3) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+// List returns up to limit object keys under prefix in key order. The prefix
+// must be a valid key ending in "/", so a listing never spans unrelated keys.
+func (s *S3) List(ctx context.Context, prefix string, limit int) ([]string, error) {
+	if !strings.HasSuffix(prefix, "/") {
+		return nil, fmt.Errorf("storage: list prefix %q must end with /", prefix)
+	}
+	if err := ValidateKey(strings.TrimSuffix(prefix, "/")); err != nil {
+		return nil, err
+	}
+	if limit <= 0 {
+		limit = 1000
+	}
+	keys := []string{}
+	p := s3.NewListObjectsV2Paginator(s.client, &s3.ListObjectsV2Input{Bucket: aws.String(s.bucket), Prefix: aws.String(prefix)})
+	for p.HasMorePages() && len(keys) < limit {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("storage: list: %w", err)
+		}
+		for _, o := range page.Contents {
+			if len(keys) == limit {
+				break
+			}
+			keys = append(keys, aws.ToString(o.Key))
+		}
+	}
+	return keys, nil
+}
+
 func (s *S3) get(ctx context.Context, key, ifMatch, rng string) (*s3.GetObjectOutput, error) {
 	if err := ValidateKey(key); err != nil {
 		return nil, err

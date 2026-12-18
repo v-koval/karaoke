@@ -452,6 +452,38 @@ work: `SELECT storage_key, attempts, last_error FROM deletion_tasks;`
 without a request, live-source and package-object protection, and lock
 skipping).
 
+## Unpublishing and deleting productions
+
+Only an admin can take a production out of the participant catalog or delete
+it (production page → «Публикация»).
+
+- `POST /v1/productions/{id}/unpublish` sets `productions.unpublished_at`. The
+  production disappears from the catalog, the player, favorites and history
+  (catalog traversals started earlier re-check it on every page); revisions,
+  packages and files are kept. It is refused (`409 not_published`) without a
+  package and is a no-op when repeated. A new render of an unpublished
+  production builds the package but keeps it hidden.
+- `POST /v1/productions/{id}/republish` clears `unpublished_at`: the latest
+  package is in the catalog again.
+- `DELETE /v1/productions/{id}` (204) deletes a production that is not in the
+  catalog (never published, or unpublished); one in the catalog is refused
+  with `409 published`. One transaction removes its packages, jobs (a worker
+  holding a lease loses it), assets, revisions, source, upload tickets,
+  favorites and history, and records a row in `production_purges`. Package
+  rows stay immutable otherwise: the `reject_published_package_change`
+  trigger lets only this transaction delete them, through the local setting
+  `karaoke.deleting_production` (migration 12).
+
+A purge deletes every object under `productions/{id}/`, `packages/{id}/`,
+`sources/{id}/` and `cover-uploads/{id}/`, including worker files without an
+asset row: once right after the delete and then on every deletion-janitor
+sweep. The row is kept for 30 minutes (longer than any presigned upload URL)
+and removed by the first sweep after that which finds nothing left, so an
+object a worker was still uploading is removed too. While the row exists the
+id cannot be reused (`409 production_id_in_use`). A failed pass keeps
+`attempts` and `last_error`. Outstanding work:
+`SELECT production_id, attempts, last_error, created_at FROM production_purges;`
+
 ## Proxies, cookies and retries
 
 Behind a TLS-terminating reverse proxy set `KARAOKE_SECURE_COOKIES=true`

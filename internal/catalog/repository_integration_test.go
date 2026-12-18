@@ -635,3 +635,49 @@ func indexOf(values []string, value string) int {
 	}
 	return -1
 }
+
+func TestCatalogHidesUnpublishedProductions(t *testing.T) {
+	t.Parallel()
+	f := newCatalogFixture(t)
+	repo := NewRepository(f.pool)
+	ctx := context.Background()
+	a := f.production("a", "Alpha", "en", strptr("synth"))
+	b := f.production("b", "Bravo", "en", strptr("synth"))
+	c := f.production("c", "Charlie", "en", strptr("synth"))
+	unpublish := func(id string) {
+		t.Helper()
+		if _, err := f.pool.Exec(ctx, `UPDATE productions SET unpublished_at = now() WHERE id = $1::uuid`, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// A traversal started before the unpublish must not serve it on later pages.
+	page, err := repo.List(ctx, f.userID, ListFilter{Sort: "title", Limit: 1})
+	if err != nil || len(page.Items) != 1 || page.Items[0].ProductionID != a || page.NextCursor == nil {
+		t.Fatalf("first page=%+v err=%v", page, err)
+	}
+	unpublish(b)
+	page2, err := repo.List(ctx, f.userID, ListFilter{Sort: "title", Limit: 1, Cursor: *page.NextCursor})
+	if err != nil || len(page2.Items) != 1 || page2.Items[0].ProductionID != c {
+		t.Fatalf("second page=%+v err=%v", page2, err)
+	}
+
+	if got := productionIDs(collectCatalog(t, repo, f.userID, ListFilter{Sort: "title", Limit: 10})); indexOf(got, b) >= 0 || len(got) != 2 {
+		t.Fatalf("catalog=%v", got)
+	}
+	if _, err := repo.Player(ctx, b); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("player of unpublished: %v", err)
+	}
+	got, err := repo.ListByProductions(ctx, f.userID, []string{a, b})
+	if err != nil || len(got) != 1 || got[a].ProductionID != a {
+		t.Fatalf("library projection=%+v err=%v", got, err)
+	}
+
+	// Back in the catalog with its latest package.
+	if _, err := f.pool.Exec(ctx, `UPDATE productions SET unpublished_at = NULL WHERE id = $1::uuid`, b); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := repo.Player(ctx, b); err != nil || snap.ProductionID != b {
+		t.Fatalf("player after republish: %+v %v", snap, err)
+	}
+}

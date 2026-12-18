@@ -92,6 +92,19 @@ func (f *fakeAPI) CompleteUpload(_ context.Context, u auth.User, id, key string)
 func (f *fakeAPI) DeleteSource(_ context.Context, u auth.User, id string) (DeleteResult, error) {
 	return DeleteResult{CleanupPending: f.pending}, f.err
 }
+func (f *fakeAPI) Unpublish(_ context.Context, u auth.User, id string) (Production, error) {
+	f.lastID = id
+	now := time.Unix(1700000000, 0).UTC()
+	return Production{ID: id, Status: "published", HasPackages: true, UnpublishedAt: &now}, f.err
+}
+func (f *fakeAPI) Republish(_ context.Context, u auth.User, id string) (Production, error) {
+	f.lastID = id
+	return Production{ID: id, Status: "published", HasPackages: true}, f.err
+}
+func (f *fakeAPI) Delete(_ context.Context, u auth.User, id string) (DeleteResult, error) {
+	f.lastID = id
+	return DeleteResult{CleanupPending: true}, f.err
+}
 func (f *fakeAPI) RequestCoverUpload(_ context.Context, u auth.User, id string, in CoverUploadRequest) (UploadTicket, error) {
 	f.lastCover = in
 	return UploadTicket{ProductionID: id, Key: "cover-uploads/" + id + "/t", Method: "PUT", URL: "http://s3/c", Headers: map[string]string{"Content-Type": in.ContentType}}, f.err
@@ -165,6 +178,8 @@ func TestHandlerRequiresAuthentication(t *testing.T) {
 		{"PATCH", "/v1/productions/" + pid}, {"POST", "/v1/productions/" + pid + "/source-upload"},
 		{"POST", "/v1/productions/" + pid + "/source-complete"}, {"DELETE", "/v1/productions/" + pid + "/source"},
 		{"GET", "/v1/productions/" + pid + "/source-url"},
+		{"POST", "/v1/productions/" + pid + "/unpublish"}, {"POST", "/v1/productions/" + pid + "/republish"},
+		{"DELETE", "/v1/productions/" + pid},
 	} {
 		rec := hs.do("", rt[0], rt[1], "{}")
 		if rec.Code != 401 || errCode(t, rec) != "unauthenticated" {
@@ -294,6 +309,38 @@ func TestHandlerDeleteSourceAdminOnly(t *testing.T) {
 	hs.api.err = &Error{Kind: KindConflict, Code: "has_packages", Message: "x"}
 	if rec = hs.do("admin", "DELETE", "/v1/productions/"+pid+"/source", ""); rec.Code != 409 {
 		t.Fatalf("conflict %d", rec.Code)
+	}
+}
+
+func TestHandlerCatalogRemovalAdminOnly(t *testing.T) {
+	hs := newHarness(t)
+	for _, rt := range [][2]string{
+		{"POST", "/v1/productions/" + pid + "/unpublish"}, {"POST", "/v1/productions/" + pid + "/republish"},
+		{"DELETE", "/v1/productions/" + pid},
+	} {
+		if rec := hs.do("editor", rt[0], rt[1], ""); rec.Code != 403 || errCode(t, rec) != "forbidden" {
+			t.Errorf("editor %v: %d", rt, rec.Code)
+		}
+	}
+	rec := hs.do("admin", "POST", "/v1/productions/"+pid+"/unpublish", "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"unpublished_at":"2023-11-14T22:13:20Z"`) ||
+		!strings.Contains(rec.Body.String(), `"has_packages":true`) || hs.api.lastID != pid {
+		t.Fatalf("unpublish %d %s", rec.Code, rec.Body)
+	}
+	rec = hs.do("admin", "POST", "/v1/productions/"+pid+"/republish", "")
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"unpublished_at":null`) {
+		t.Fatalf("republish %d %s", rec.Code, rec.Body)
+	}
+	if rec = hs.do("admin", "DELETE", "/v1/productions/"+pid, ""); rec.Code != 204 || rec.Body.Len() != 0 {
+		t.Fatalf("delete %d %s", rec.Code, rec.Body)
+	}
+	hs.api.err = &Error{Kind: KindConflict, Code: "published", Message: "x"}
+	if rec = hs.do("admin", "DELETE", "/v1/productions/"+pid, ""); rec.Code != 409 || errCode(t, rec) != "published" {
+		t.Fatalf("published %d", rec.Code)
+	}
+	hs.api.err = &Error{Kind: KindConflict, Code: "not_published", Message: "x"}
+	if rec = hs.do("admin", "POST", "/v1/productions/"+pid+"/unpublish", ""); rec.Code != 409 || errCode(t, rec) != "not_published" {
+		t.Fatalf("not published %d", rec.Code)
 	}
 }
 

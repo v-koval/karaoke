@@ -26,6 +26,8 @@ export interface PublishDialogProps {
   /** Called when the dialog closes; the caller returns focus to its trigger. */
   onClose(): void
   pollMs?: number
+  /** An admin took the production out of the catalog: a new package stays hidden too. */
+  unpublished?: boolean
 }
 
 const FOCUSABLE = 'a[href], button:not([disabled]), select:not([disabled]), input:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -76,7 +78,7 @@ function outputRenderConfigHash(output: unknown): string | null {
  * job (also one already running when the dialog opens), polled until it is
  * terminal and stopped when the dialog closes.
  */
-export function PublishDialog({ productionId, score, dirty, saveNow, latestRevisionId, onClose, pollMs = POLL_MS }: PublishDialogProps) {
+export function PublishDialog({ productionId, score, dirty, saveNow, latestRevisionId, onClose, pollMs = POLL_MS, unpublished = false }: PublishDialogProps) {
   const ids = useId()
   const auth = useOptionalAuth()
   const expireRef = useRef(auth?.expire)
@@ -375,6 +377,12 @@ export function PublishDialog({ productionId, score, dirty, saveNow, latestRevis
           Будет отрендерена и опубликована текущая ревизия: выбранный аккомпанемент, видео и тайминг текста.
           {dirty && ' Несохранённые правки сначала будут сохранены.'}
         </p>
+        {unpublished && (
+          <p className="notice" role="note">
+            Постановка снята с публикации: новый пакет будет собран, но участники увидят его только после того, как
+            администратор вернёт постановку в каталог.
+          </p>
+        )}
 
         <fieldset className="publish-mode">
           <legend>Аккомпанемент</legend>

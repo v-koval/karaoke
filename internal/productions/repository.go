@@ -20,13 +20,18 @@ func NewRepository(pool *pgxpool.Pool) *Repository { return &Repository{pool: po
 
 var errNoRows = errors.New("productions: no rows")
 
-const productionCols = `id::text, title, artist, language, status::text, created_by::text, source_id::text, created_at, updated_at`
+// productionCols ends with the catalog state: unpublished_at and whether any
+// package exists (a production with packages and no unpublished_at is in the
+// participant catalog).
+const productionCols = `id::text, title, artist, language, status::text, created_by::text, source_id::text, created_at, updated_at,
+  unpublished_at, EXISTS (SELECT 1 FROM packages pk WHERE pk.production_id = productions.id)`
 
 type rowScanner interface{ Scan(...any) error }
 
 func scanProduction(r rowScanner) (Production, error) {
 	var p Production
-	err := r.Scan(&p.ID, &p.Title, &p.Artist, &p.Language, &p.Status, &p.CreatedBy, &p.SourceID, &p.CreatedAt, &p.UpdatedAt)
+	err := r.Scan(&p.ID, &p.Title, &p.Artist, &p.Language, &p.Status, &p.CreatedBy, &p.SourceID, &p.CreatedAt, &p.UpdatedAt,
+		&p.UnpublishedAt, &p.HasPackages)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return Production{}, errNoRows
 	}
@@ -45,6 +50,15 @@ func (r *Repository) Create(ctx context.Context, createdBy string, in CreateInpu
 		return scanProduction(r.pool.QueryRow(ctx, `
 INSERT INTO productions (title, artist, language, created_by) VALUES ($1, $2, $3, $4::uuid)
 RETURNING `+productionCols, in.Title, in.Artist, in.Language, createdBy))
+	}
+	// The id of a deleted production stays unusable while its storage purge
+	// is pending: the purge owns every key under that id.
+	var purging bool
+	if err := r.pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM production_purges WHERE production_id = $1::uuid)`, in.ID).Scan(&purging); err != nil {
+		return Production{}, err
+	}
+	if purging {
+		return Production{}, errPurgeInProgress
 	}
 	p, err := scanProduction(r.pool.QueryRow(ctx, `
 INSERT INTO productions (id, title, artist, language, created_by) VALUES ($1::uuid, $2, $3, $4, $5::uuid)

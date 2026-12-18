@@ -23,6 +23,15 @@ export interface Production {
   source_id: string | null
   created_at: string
   updated_at: string
+  /** Set while an admin has taken the production out of the participant catalog. */
+  unpublished_at: string | null
+  /** Whether any package was published; with unpublished_at null it is in the catalog. */
+  has_packages: boolean
+}
+
+/** Whether participants see the production in their catalog. */
+export function inCatalog(p: Pick<Production, 'has_packages' | 'unpublished_at'>): boolean {
+  return p.has_packages && !p.unpublished_at
 }
 
 export interface CreateProductionInput {
@@ -68,6 +77,21 @@ export async function listProductions(signal?: AbortSignal): Promise<Production[
 
 export function getProduction(id: string, signal?: AbortSignal): Promise<Production> {
   return apiFetch<Production>(at(id), { signal })
+}
+
+/** Admin: hides a published production from participants; everything is kept. */
+export function unpublishProduction(id: string, signal?: AbortSignal): Promise<Production> {
+  return apiFetch<Production>(`${at(id)}/unpublish`, { method: 'POST', signal })
+}
+
+/** Admin: returns an unpublished production to the participant catalog. */
+export function republishProduction(id: string, signal?: AbortSignal): Promise<Production> {
+  return apiFetch<Production>(`${at(id)}/republish`, { method: 'POST', signal })
+}
+
+/** Admin: deletes a production that is not in the catalog, with all its data and files. */
+export function deleteProduction(id: string, signal?: AbortSignal): Promise<void> {
+  return apiFetch<void>(at(id), { method: 'DELETE', signal })
 }
 
 export function createProduction(input: CreateProductionInput, signal?: AbortSignal): Promise<Production> {

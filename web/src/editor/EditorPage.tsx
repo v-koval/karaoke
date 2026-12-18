@@ -231,6 +231,7 @@ function EditorBody({ productionId }: { productionId: string }) {
           saveNow={rev.saveNow}
           latestRevisionId={rev.latestRevisionId}
           onClose={closePublish}
+          unpublished={!!production?.unpublished_at}
         />
       )}
 

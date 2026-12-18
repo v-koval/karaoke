@@ -108,7 +108,8 @@ func (s *Service) SweepDeletions(ctx context.Context, opts JanitorOptions) (Swee
 	return res, nil
 }
 
-// RunDeletionJanitor sweeps immediately and then every Interval until ctx ends.
+// RunDeletionJanitor sweeps deletion tasks and deleted productions' purges
+// immediately and then every Interval until ctx ends.
 func (s *Service) RunDeletionJanitor(ctx context.Context, opts JanitorOptions) {
 	opts = opts.withDefaults()
 	t := time.NewTicker(opts.Interval)
@@ -121,6 +122,14 @@ func (s *Service) RunDeletionJanitor(ctx context.Context, opts JanitorOptions) {
 		if res.Deleted+res.Failed+res.Dropped+res.Refused > 0 {
 			log.Printf("productions: deletion janitor: deleted %d, failed %d, dropped %d, refused %d, skipped %d",
 				res.Deleted, res.Failed, res.Dropped, res.Refused, res.Skipped)
+		}
+		pres, err := s.SweepPurges(ctx, opts)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("productions: production purge: %v", err)
+		}
+		if pres.Done+pres.Failed+pres.Dropped > 0 {
+			log.Printf("productions: production purge: done %d, waiting %d, failed %d, dropped %d, skipped %d",
+				pres.Done, pres.Waiting, pres.Failed, pres.Dropped, pres.Skipped)
 		}
 		select {
 		case <-ctx.Done():

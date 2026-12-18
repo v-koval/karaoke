@@ -539,6 +539,21 @@ fieldset {
   color: var(--danger);
 }
 
+.status-unpublished {
+  color: var(--muted);
+}
+
+.publication-panel h2 {
+  margin-top: 0;
+  font-size: 1.1rem;
+}
+
+.publication-panel .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
 @media (max-width: 600px) {
   .topbar {
     padding: 0.5rem 0.75rem;

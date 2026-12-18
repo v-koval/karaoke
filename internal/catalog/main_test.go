@@ -48,6 +48,7 @@ var catalogIntegrationTests = []string{
 	"TestCatalogTraversalExpiryAndCleanup",
 	"TestCatalogDefaultAndMaximumLimits",
 	"TestCatalogListByProductionsUsesLatestProjection",
+	"TestCatalogHidesUnpublishedProductions",
 	"TestCatalogTraversalsCappedPerUser",
 	"TestCatalogSinglePageResultIsNotPersisted",
 	"TestCatalogTraversalJanitorDrainsAllBatches",

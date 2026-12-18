@@ -91,6 +91,16 @@ describe('audibleNoteCount', () => {
 })
 
 describe('PublishDialog confirmation', () => {
+  it('warns that a new package of an unpublished production stays hidden', async () => {
+    await open({}, { unpublished: true })
+    expect(screen.getByRole('note')).toHaveTextContent('снята с публикации')
+  })
+
+  it('shows no catalog warning for a listed production', async () => {
+    await open()
+    expect(screen.queryByText(/снята с публикации/)).toBeNull()
+  })
+
   it('requires an explicit review and a SoundFont; nothing is preselected', async () => {
     await open()
     expect(screen.getByRole('dialog', { name: 'Публикация пакета' })).toBeInTheDocument()

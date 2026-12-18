@@ -184,22 +184,63 @@ func TestCoverSourcesMigrationUpDownUp(t *testing.T) {
 	if exists() {
 		t.Fatal("cover_sources must not exist before the migration")
 	}
-	if err := goose.UpContext(ctx, db, "."); err != nil {
+	if err := goose.UpToContext(ctx, db, ".", 11); err != nil {
 		t.Fatal(err)
 	}
 	if !exists() {
-		t.Fatal("cover_sources missing after up to latest")
+		t.Fatal("cover_sources missing after up to 11")
 	}
-	if err := goose.DownContext(ctx, db, "."); err != nil {
+	if err := goose.DownToContext(ctx, db, ".", 10); err != nil {
 		t.Fatal(err)
 	}
 	if exists() {
 		t.Fatal("cover_sources still exists after down")
 	}
-	if err := goose.UpContext(ctx, db, "."); err != nil {
+	if err := goose.UpToContext(ctx, db, ".", 11); err != nil {
 		t.Fatal(err)
 	}
 	if !exists() {
 		t.Fatal("cover_sources missing after second up")
+	}
+}
+
+func TestProductionRemovalMigrationUpDownUp(t *testing.T) {
+	db, _ := migrationDB(t, 11)
+	ctx := context.Background()
+	state := func() (column, table bool) {
+		if err := db.QueryRowContext(ctx, `SELECT
+  EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name = 'productions' AND column_name = 'unpublished_at'),
+  to_regclass('production_purges') IS NOT NULL`).Scan(&column, &table); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	allowsScopedDelete := func() bool {
+		var src string
+		if err := db.QueryRowContext(ctx, `SELECT prosrc FROM pg_proc WHERE proname = 'reject_published_package_change'`).Scan(&src); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(src, "karaoke.deleting_production")
+	}
+	if c, tb := state(); c || tb || allowsScopedDelete() {
+		t.Fatal("removal schema must not exist before the migration")
+	}
+	if err := goose.UpToContext(ctx, db, ".", 12); err != nil {
+		t.Fatal(err)
+	}
+	if c, tb := state(); !c || !tb || !allowsScopedDelete() {
+		t.Fatalf("after up: column=%v table=%v", c, tb)
+	}
+	if err := goose.DownToContext(ctx, db, ".", 11); err != nil {
+		t.Fatal(err)
+	}
+	if c, tb := state(); c || tb || allowsScopedDelete() {
+		t.Fatalf("after down: column=%v table=%v", c, tb)
+	}
+	if err := goose.UpToContext(ctx, db, ".", 12); err != nil {
+		t.Fatal(err)
+	}
+	if c, tb := state(); !c || !tb || !allowsScopedDelete() {
+		t.Fatal("after second up")
 	}
 }

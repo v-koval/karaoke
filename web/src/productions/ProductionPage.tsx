@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
 import { getProduction, type Production } from '../api/productions'
 import { STAFF_ROLES, useOptionalAuth } from '../auth/AuthProvider'
 import { JobProgress } from './JobProgress'
+import { PublicationPanel } from './PublicationPanel'
 import { ReprocessPanel } from './ReprocessPanel'
 import { formatDateTime, LANGUAGE_LABELS } from './labels'
 
@@ -23,6 +24,8 @@ export function ProductionPage() {
   const [live, setLive] = useState<{ status: string; updatedAt?: string; reprocessFailed?: boolean; active?: boolean } | null>(null)
   const [progressKey, setProgressKey] = useState(0)
   const isStaff = auth?.state.status === 'authenticated' && STAFF_ROLES.includes(auth.state.user.role)
+  const isAdmin = auth?.state.status === 'authenticated' && auth.state.user.role === 'admin'
+  const navigate = useNavigate()
 
   useEffect(() => {
     const ctrl = new AbortController()
@@ -68,6 +71,14 @@ export function ProductionPage() {
                   : ''}
               <Link to={`/productions/${encodeURIComponent(production.id)}/editor`}>Открыть редактор</Link>
             </p>
+          )}
+          {isAdmin && (
+            <PublicationPanel
+              key={production.id}
+              production={production}
+              onChange={setProduction}
+              onDeleted={() => navigate('/productions', { replace: true, state: { deleted: production.title } })}
+            />
           )}
           {production.source_id && isStaff && (
             <ReprocessPanel key={production.id} active={!!live?.active} published={status === 'published'} productionId={production.id} onStarted={() => setProgressKey((k) => k + 1)} />

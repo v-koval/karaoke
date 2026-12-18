@@ -24,7 +24,10 @@ func NewRepository(pool *pgxpool.Pool, projections catalog.ProductionLister) *Re
 
 func committedPackage(ctx context.Context, tx pgx.Tx, productionID string) error {
 	var exists bool
-	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM packages WHERE production_id=$1::uuid)`, productionID).Scan(&exists); err != nil {
+	// An unpublished production is not in the catalog, so it cannot be
+	// favorited or opened either.
+	if err := tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM packages k JOIN productions p ON p.id = k.production_id
+WHERE k.production_id=$1::uuid AND p.unpublished_at IS NULL)`, productionID).Scan(&exists); err != nil {
 		return err
 	}
 	if !exists {

@@ -18,6 +18,12 @@ type Production struct {
 	SourceID  *string   `json:"source_id"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+	// UnpublishedAt is set while an admin has taken the production out of the
+	// participant catalog; its packages and data are kept.
+	UnpublishedAt *time.Time `json:"unpublished_at"`
+	// HasPackages reports whether any package was published. The production is
+	// in the catalog when it has packages and UnpublishedAt is nil.
+	HasPackages bool `json:"has_packages"`
 }
 
 type Source struct {
@@ -130,6 +136,9 @@ type API interface {
 	RequestUpload(ctx context.Context, actor auth.User, id string, in UploadRequest) (UploadTicket, error)
 	CompleteUpload(ctx context.Context, actor auth.User, id, key string) (CompleteResult, error)
 	DeleteSource(ctx context.Context, actor auth.User, id string) (DeleteResult, error)
+	Unpublish(ctx context.Context, actor auth.User, id string) (Production, error)
+	Republish(ctx context.Context, actor auth.User, id string) (Production, error)
+	Delete(ctx context.Context, actor auth.User, id string) (DeleteResult, error)
 	SourceURL(ctx context.Context, actor auth.User, id string) (SignedURL, error)
 	RequestCoverUpload(ctx context.Context, actor auth.User, id string, in CoverUploadRequest) (UploadTicket, error)
 	CompleteCoverUpload(ctx context.Context, actor auth.User, id, key string) (CoverResult, error)

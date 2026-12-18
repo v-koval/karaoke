@@ -27,10 +27,13 @@ const (
 	traversalsPerUser = 5
 )
 
+// latestPackageLateral selects a production's latest package. An unpublished
+// production (unpublished_at set by an admin) has none here, so it is left
+// out of the catalog, the player, favorites and history alike.
 const latestPackageLateral = `JOIN LATERAL (
   SELECT pk.id, pk.duration_ms, pk.accompaniment_mode, pk.created_at
   FROM packages pk
-  WHERE pk.production_id = p.id
+  WHERE pk.production_id = p.id AND p.unpublished_at IS NULL
   ORDER BY pk.created_at DESC, pk.id DESC
   LIMIT 1
 ) latest ON true`
@@ -213,8 +216,12 @@ func readTraversalPage(ctx context.Context, db queryer, actorID, traversalID, fi
 		args = append(args, value)
 		return fmt.Sprintf("$%d", len(args))
 	}
+	// A traversal is a snapshot, but a production unpublished or deleted
+	// since then must not be served from it: entries are re-checked against
+	// the live catalog state. Keyset paging stays exact (only filtering).
 	where := []string{
 		"t.user_id = $1::uuid", "t.id = $2::uuid", "t.filter_fingerprint = $3", "t.expires_at > statement_timestamp()",
+		"EXISTS (SELECT 1 FROM productions lp WHERE lp.id = entry.production_id AND lp.unpublished_at IS NULL)",
 	}
 	if cursor != nil {
 		id := argument(cursor.ProductionID)

@@ -27,6 +27,17 @@ describe('ProductionsPage', () => {
     expect(screen.getByText(new Date('2026-11-25T11:30:00Z').toLocaleString('ru-RU'))).toBeInTheDocument()
   })
 
+  it('marks a production taken out of the catalog', async () => {
+    stubFetch({ 'GET /v1/productions': { status: 200, body: { items: [{
+      id: 'p1', title: 'Калинка', artist: 'Народная', language: 'ru', status: 'published', created_by: 'u1',
+      source_id: 's1', created_at: '2026-11-25T10:00:00Z', updated_at: '2026-11-25T11:30:00Z',
+      has_packages: true, unpublished_at: '2026-12-17T09:30:00Z',
+    }] } } })
+    renderPage()
+    expect(await screen.findByText('Снята с публикации')).toBeInTheDocument()
+    expect(screen.queryByText('Опубликовано')).toBeNull()
+  })
+
   it('shows the empty state', async () => {
     stubFetch({ 'GET /v1/productions': { status: 200, body: { items: [] } } })
     renderPage()

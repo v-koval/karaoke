@@ -28,6 +28,9 @@ func (h *Handler) Register(mux *http.ServeMux) {
 	mux.Handle("POST /v1/productions/{id}/source-upload", staff(h.sourceUpload))
 	mux.Handle("POST /v1/productions/{id}/source-complete", staff(h.sourceComplete))
 	mux.Handle("DELETE /v1/productions/{id}/source", auth.RequireRole(auth.RoleAdmin)(http.HandlerFunc(h.deleteSource)))
+	mux.Handle("POST /v1/productions/{id}/unpublish", auth.RequireRole(auth.RoleAdmin)(http.HandlerFunc(h.unpublish)))
+	mux.Handle("POST /v1/productions/{id}/republish", auth.RequireRole(auth.RoleAdmin)(http.HandlerFunc(h.republish)))
+	mux.Handle("DELETE /v1/productions/{id}", auth.RequireRole(auth.RoleAdmin)(http.HandlerFunc(h.deleteProduction)))
 	mux.Handle("GET /v1/productions/{id}/source-url", staff(h.sourceURL))
 	mux.Handle("POST /v1/productions/{id}/cover-upload", staff(h.coverUpload))
 	mux.Handle("POST /v1/productions/{id}/cover-complete", staff(h.coverComplete))
@@ -174,6 +177,34 @@ func (h *Handler) deleteSource(w http.ResponseWriter, r *http.Request) {
 	}
 	if res.CleanupPending {
 		writeJSON(w, http.StatusAccepted, res)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (h *Handler) unpublish(w http.ResponseWriter, r *http.Request) {
+	p, err := h.api.Unpublish(r.Context(), actor(r), r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+func (h *Handler) republish(w http.ResponseWriter, r *http.Request) {
+	p, err := h.api.Republish(r.Context(), actor(r), r.PathValue("id"))
+	if err != nil {
+		writeError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, p)
+}
+
+// deleteProduction answers 204: the rows are gone; storage cleanup finishes
+// in the background (deletion janitor).
+func (h *Handler) deleteProduction(w http.ResponseWriter, r *http.Request) {
+	if _, err := h.api.Delete(r.Context(), actor(r), r.PathValue("id")); err != nil {
+		writeError(w, r, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
