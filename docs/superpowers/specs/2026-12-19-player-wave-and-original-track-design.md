@@ -76,7 +76,12 @@ user settings.
   `karaoke.player.track` (`accompaniment|original`, default `accompaniment`) in
   `localStorage`, accessed through a helper modelled on `web/src/accompaniment.ts`
   (try/catch, in-memory fallback, invalid values ignored).
+- The existing caption size and "Высокий контраст" choices are remembered the
+  same way: `karaoke.player.caption-size` (`small|medium|large|xlarge`, default
+  `medium`) and `karaoke.player.contrast` (`high|normal`, default `normal`).
 - A control is hidden when its files are absent from the descriptor.
+- Implementation note: one `visualizer/waves.json` holds both tracks and the
+  wave colour (instead of two wave files); 64 points per frame.
 
 ## 5. Testing
 
