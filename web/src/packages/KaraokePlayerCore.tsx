@@ -18,7 +18,7 @@ import {
   type TrackChoice,
   type WaveMode,
 } from './playerPrefs'
-import { applyTrack, attachTrackSync } from './trackSync'
+import { useOriginalTrack } from './useOriginalTrack'
 import { parseWaves, type Waves } from './waves'
 import { WaveCanvas } from './WaveCanvas'
 import './player.css'
@@ -351,24 +351,16 @@ export function KaraokePlayerCore({
 
   // ---- original track and wave (both optional: older packages have neither) ----
 
-  // A hidden <audio> plays the original on the video's clock. Both elements
-  // always play; switching only flips `muted`, so it never pauses or seeks
-  // the video. The original is heard only once it can play.
-  const audioRef = useRef<HTMLAudioElement>(null)
   const [waveMode, setWaveMode] = useState<WaveMode>(readWavePreference)
   const [track, setTrack] = useState<TrackChoice>(readTrackPreference)
   const [waves, setWaves] = useState<Waves | null>(null)
-  const [originalUrl, setOriginalUrl] = useState<string | null>(null)
-  const [originalLoad, setOriginalLoad] = useState(0)
-  const [originalFailed, setOriginalFailed] = useState(false)
-  const [audioReady, setAudioReady] = useState(false)
-  // A media error re-resolves the original once; a second error before it
-  // could play again gives it up. A successful load re-arms the retry.
-  const originalRetriedRef = useRef(false)
-  // A URL refreshed while the original plays; swapped in once both are paused.
-  const pendingOriginalRef = useRef<string | null>(null)
-  // Set by the scheduled refresh: its failure keeps the current, still-valid URL.
-  const originalProactiveRef = useRef(false)
+  const { audioRef, originalUrl, originalFailed, audioReady } = useOriginalTrack({
+    sourceId,
+    resolveOriginal,
+    videoRef,
+    track,
+    onUnauthorized: () => expireRef.current?.(),
+  })
 
   // Preferences are written only on the viewer's change, never on read.
   const changeSize = (next: CaptionSize) => {
@@ -401,118 +393,6 @@ export function KaraokePlayerCore({
     )
     return () => ctrl.abort()
   }, [sourceId, loadWaves])
-
-  useEffect(() => {
-    originalRetriedRef.current = false
-    pendingOriginalRef.current = null
-    originalProactiveRef.current = false
-    setOriginalFailed(false)
-    setOriginalUrl(null)
-    setAudioReady(false)
-  }, [sourceId])
-
-  useEffect(() => {
-    if (!resolveOriginal || originalFailed) return
-    const ctrl = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const proactive = originalProactiveRef.current
-    originalProactiveRef.current = false
-    const scheduleRefresh = (expires: number) => {
-      timer = setTimeout(() => {
-        originalProactiveRef.current = true
-        setOriginalLoad((n) => n + 1)
-      }, refreshDelay(expires - Date.now()))
-    }
-    resolveOriginal(ctrl.signal).then(
-      (signed) => {
-        if (ctrl.signal.aborted) return
-        const audio = audioRef.current
-        // A refresh while the original plays keeps the current URL (valid
-        // for the request in flight); the new one is set on the next pause.
-        if (audio && !audio.paused) pendingOriginalRef.current = signed.url
-        else {
-          pendingOriginalRef.current = null
-          setOriginalUrl(signed.url)
-        }
-        const expires = Date.parse(signed.expires_at)
-        if (Number.isFinite(expires)) scheduleRefresh(expires)
-      },
-      (err: unknown) => {
-        if (isAbort(err) || ctrl.signal.aborted) return
-        if (err instanceof ApiError && err.status === 401) expireRef.current?.()
-        // A failed scheduled refresh (e.g. a newer version was published)
-        // keeps the current original; a later media error retries it.
-        if (proactive) return
-        setOriginalFailed(true)
-      },
-    )
-    return () => {
-      ctrl.abort()
-      clearTimeout(timer)
-    }
-  }, [sourceId, resolveOriginal, originalLoad, originalFailed])
-
-  useEffect(() => {
-    const audio = audioRef.current
-    const video = videoRef.current
-    if (!audio) return
-    const ready = () => {
-      originalRetriedRef.current = false
-      setAudioReady(true)
-    }
-    const notReady = () => setAudioReady(false)
-    const onError = () => {
-      setAudioReady(false)
-      pendingOriginalRef.current = null
-      if (!originalRetriedRef.current) {
-        originalRetriedRef.current = true
-        setOriginalUrl(null)
-        setOriginalLoad((n) => n + 1)
-        return
-      }
-      setOriginalFailed(true)
-    }
-    const swapPending = () => {
-      const pending = pendingOriginalRef.current
-      if (pending === null || !audio.paused || (video && !video.paused)) return
-      pendingOriginalRef.current = null
-      setOriginalUrl(pending)
-    }
-    const handlers: [EventTarget, string, () => void][] = [
-      [audio, 'canplay', ready],
-      [audio, 'canplaythrough', ready],
-      [audio, 'loadstart', notReady],
-      [audio, 'emptied', notReady],
-      [audio, 'error', onError],
-      [audio, 'pause', swapPending],
-    ]
-    if (video) handlers.push([video, 'pause', swapPending])
-    for (const [target, type, fn] of handlers) target.addEventListener(type, fn)
-    return () => {
-      for (const [target, type, fn] of handlers) target.removeEventListener(type, fn)
-    }
-  }, [originalUrl, originalFailed])
-
-  useEffect(() => {
-    const video = videoRef.current
-    const audio = audioRef.current
-    if (!video) return
-    if (!audio) {
-      // No original (yet, or any more): the video's own backing track is heard.
-      video.muted = false
-      return
-    }
-    applyTrack(video, audio, track, audioReady)
-  }, [track, audioReady, originalUrl, originalFailed])
-
-  // While the original exists it follows the video; detaching (also on
-  // unmount) pauses it.
-  useEffect(() => {
-    const video = videoRef.current
-    const audio = audioRef.current
-    if (!video || !audio) return
-    return attachTrackSync(video, audio)
-  }, [originalUrl, originalFailed])
 
   const sample = useCallback(() => {
     const el = videoRef.current
