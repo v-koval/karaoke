@@ -86,7 +86,7 @@ export interface Manifest {
   }
   /**
    * @minItems 9
-   * @maxItems 9
+   * @maxItems 11
    */
   files: {
     path: string
@@ -124,7 +124,7 @@ export interface ManifestV2 {
   }
   /**
    * @minItems 9
-   * @maxItems 9
+   * @maxItems 11
    */
   files: File[]
 }

@@ -1,8 +1,8 @@
 """Package manifests (contracts ``manifest`` v1 and ``manifest_v2`` v2).
 
-A package is ``manifest.json`` plus exactly the nine files of
-:data:`PACKAGE_FILES` under ``packages/{production}/{package_id}/``. The
-manifest lists every file except itself (no self-referential hash) with its
+A package is ``manifest.json`` plus the nine required files of
+:data:`PACKAGE_FILES` and any of :data:`OPTIONAL_PACKAGE_FILES` under
+``packages/{production}/{package_id}/``. The manifest lists every file except itself (no self-referential hash) with its
 relative path, MIME type, size and lowercase SHA-256, so the API can re-verify
 every object independently of the worker. V1 records SoundFont synthesis
 provenance; v2 records only public Demucs no-vocals accompaniment provenance.
@@ -35,6 +35,13 @@ PACKAGE_FILES: dict[str, str] = {
     "lyrics/words.json": "application/json",
     "visualizer.json": "application/json",
 }
+
+# Files a package may additionally carry (packages rendered since 2026-12-19).
+OPTIONAL_PACKAGE_FILES: dict[str, str] = {
+    "audio/original.m4a": "audio/mp4",
+    "visualizer/waves.json": "application/json",
+}
+ALL_PACKAGE_FILES: dict[str, str] = {**PACKAGE_FILES, **OPTIONAL_PACKAGE_FILES}
 
 _SEGMENT = re.compile(r"^[^/\\\x00-\x1f]+$")
 
@@ -70,7 +77,14 @@ def file_entry(root: Path, path: str) -> dict:
     if not local.is_file():
         raise _invalid(f"package file {path} is missing")
     sha, size = file_digest(local)
-    return {"path": path, "mime": PACKAGE_FILES[path], "size_bytes": size, "sha256": sha}
+    return {"path": path, "mime": ALL_PACKAGE_FILES[path], "size_bytes": size, "sha256": sha}
+
+
+def package_file_entries(root: Path) -> list[dict]:
+    """Entries of the nine required files, then of each optional file present under ``root``."""
+    entries = [file_entry(root, path) for path in PACKAGE_FILES]
+    entries += [file_entry(root, path) for path in OPTIONAL_PACKAGE_FILES if _local(root, path).is_file()]
+    return entries
 
 
 def validate_manifest(manifest: Mapping[str, Any]) -> None:
@@ -85,10 +99,10 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
     except ValueError as exc:
         raise _invalid(str(exc)) from None
     paths = [f["path"] for f in manifest["files"]]
-    if sorted(paths) != sorted(PACKAGE_FILES) or len(set(paths)) != len(paths):
-        raise _invalid("manifest files must list exactly the nine package files")
+    if len(set(paths)) != len(paths) or not set(PACKAGE_FILES) <= set(paths) or not set(paths) <= set(ALL_PACKAGE_FILES):
+        raise _invalid("manifest files must list the nine package files and only known optional files")
     for f in manifest["files"]:
-        if not is_safe_path(f["path"]) or f["mime"] != PACKAGE_FILES[f["path"]]:
+        if not is_safe_path(f["path"]) or f["mime"] != ALL_PACKAGE_FILES[f["path"]]:
             raise _invalid(f"package file {f['path']} has an unexpected path or MIME type")
 
 
@@ -104,7 +118,7 @@ def build_manifest(*, package_id: str, revision_id: str, title: str, artist: str
         "duration_ms": duration_ms,
         "soundfont": {"id": soundfont["id"], "version": soundfont["version"], "sha256": soundfont["sha256"]},
         "renderer_versions": dict(renderer_versions),
-        "files": [file_entry(root, path) for path in PACKAGE_FILES],
+        "files": package_file_entries(root),
     }
     validate_manifest(manifest)
     return manifest
@@ -137,7 +151,7 @@ def build_manifest_v2(*, package_id: str, revision_id: str, title: str, artist: 
             "stems": public_stems,
         },
         "renderer_versions": dict(renderer_versions),
-        "files": [file_entry(root, path) for path in PACKAGE_FILES],
+        "files": package_file_entries(root),
     }
     validate_manifest(body)
     return body

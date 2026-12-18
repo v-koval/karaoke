@@ -115,7 +115,7 @@ def test_schema_rejects_invalid_manifests(mutate):
 def test_validate_rejects_wrong_file_set_and_duplicates():
     m = valid_manifest()
     m["files"][1]["path"] = "cover.jpg"
-    with pytest.raises(StageError, match="exactly"):
+    with pytest.raises(StageError, match="nine package files"):
         mf.validate_manifest(m)
     m = valid_manifest()
     m["files"][0]["path"] = "manifest.json"
@@ -316,7 +316,7 @@ def test_validate_manifest_dispatches_v1_and_v2_to_their_own_schemas():
 def test_manifest_v2_shared_validation_rejects_wrong_file_set_and_mime():
     duplicate = valid_manifest_v2()
     duplicate["files"][1]["path"] = "cover.jpg"
-    with pytest.raises(StageError, match="exactly"):
+    with pytest.raises(StageError, match="nine package files"):
         mf.validate_manifest(duplicate)
     wrong_mime = valid_manifest_v2()
     wrong_mime["files"][0]["mime"] = "image/png"
@@ -345,3 +345,41 @@ def test_manifest_v2_lists_piano_and_guitar_when_present(tmp_path):
     m = build_v2(tmp_path, demucs_model="htdemucs_6s", stems=stems)
     validate_contract("manifest_v2", m)
     assert sorted(m["accompaniment"]["stems"]) == ["bass", "drums", "guitar", "other", "piano"]
+
+
+def _write_core(root):
+    for path in mf.PACKAGE_FILES:
+        p = root.joinpath(*path.split("/"))
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x " + path.encode())
+
+
+def test_optional_files_are_listed_when_present(tmp_path):
+    _write_core(tmp_path)
+    (tmp_path / "audio" / "original.m4a").write_bytes(b"orig")
+    (tmp_path / "visualizer").mkdir()
+    (tmp_path / "visualizer" / "waves.json").write_bytes(b"{}")
+    files = mf.package_file_entries(tmp_path)
+    paths = [f["path"] for f in files]
+    assert paths == list(mf.PACKAGE_FILES) + ["audio/original.m4a", "visualizer/waves.json"]
+    assert files[-2]["mime"] == "audio/mp4" and files[-1]["mime"] == "application/json"
+
+
+def test_optional_files_are_omitted_when_absent(tmp_path):
+    _write_core(tmp_path)
+    assert [f["path"] for f in mf.package_file_entries(tmp_path)] == list(mf.PACKAGE_FILES)
+
+
+def test_validate_rejects_unknown_extra_file_and_missing_core_file(tmp_path):
+    _write_core(tmp_path)
+    (tmp_path / "audio" / "original.m4a").write_bytes(b"orig")
+    m = mf.build_manifest(package_id=PKG, revision_id=REV, title="t", artist="a", language="ru", duration_ms=1000,
+                          soundfont={"id": SF, "version": "3.1", "sha256": SHA},
+                          renderer_versions={"fluidsynth": "1", "ffmpeg": "1", "worker_format": "1"}, root=tmp_path)
+    mf.validate_manifest(m)  # core + one optional is valid
+    bad = dict(m, files=m["files"] + [dict(m["files"][0], path="extra.bin")])
+    with pytest.raises(StageError):
+        mf.validate_manifest(bad)
+    missing = dict(m, files=[f for f in m["files"] if f["path"] != "cover.jpg"])
+    with pytest.raises(StageError):
+        mf.validate_manifest(missing)

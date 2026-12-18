@@ -179,8 +179,9 @@ func TestManifestV2Contract(t *testing.T) {
 			m["renderer_versions"].(map[string]any)["worker"] = ""
 		},
 		"eight files": func(m map[string]any) { m["files"] = m["files"].([]any)[:8] },
-		"ten files": func(m map[string]any) {
-			m["files"] = append(m["files"].([]any), m["files"].([]any)[0])
+		"twelve files": func(m map[string]any) {
+			f := m["files"].([]any)
+			m["files"] = append(f, f[0], f[0], f[0])
 		},
 		"file extra": func(m map[string]any) {
 			m["files"].([]any)[0].(map[string]any)["storage_key"] = "internal"

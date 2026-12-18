@@ -25,7 +25,7 @@
       "additionalProperties": {"type": "string", "minLength": 1}
     },
     "files": {
-      "type": "array", "minItems": 9, "maxItems": 9,
+      "type": "array", "minItems": 9, "maxItems": 11,
       "items": {
         "type": "object", "required": ["path", "mime", "size_bytes", "sha256"], "additionalProperties": false,
         "properties": {

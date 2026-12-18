@@ -40,7 +40,7 @@
       "required": ["ffmpeg", "worker_format", "mix"],
       "additionalProperties": {"type": "string", "minLength": 1}
     },
-    "files": {"type": "array", "minItems": 9, "maxItems": 9, "items": {"$ref": "#/$defs/file"}}
+    "files": {"type": "array", "minItems": 9, "maxItems": 11, "items": {"$ref": "#/$defs/file"}}
   },
   "$defs": {
     "publicStem": {
