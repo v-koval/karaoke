@@ -1033,3 +1033,74 @@ describe('original track and wave', () => {
     expect(captions().getAttribute('data-size')).toBe('large')
   })
 })
+
+describe('staff player original track and wave', () => {
+  const ORIGINAL_URL = `GET /v1/packages/${PKG}/file-url/audio/original.m4a`
+  const WAVES = `GET /v1/packages/${PKG}/files/visualizer/waves.json`
+  const ORIGINAL_SRC = 'http://storage.example/karaoke/packages/p/original.m4a?X-Amz-Signature=one'
+  const WAVES_DOC = { version: 1, fps: 30, points: 2, frames: 1, color: '#F4F4F5', tracks: { accompaniment: btoa('\x01\xff') } }
+  const ALL_FILES = ['video/final.mp4', 'lyrics/words.json', 'audio/original.m4a', 'visualizer/waves.json']
+
+  beforeEach(() => {
+    window.localStorage.clear()
+    stubCanvas()
+  })
+
+  it('resolves the original and waves only when the manifest lists them', async () => {
+    const fetchMock = stubFetch({
+      [WORDS]: { status: 200, body: LYRICS },
+      [VIDEO_URL]: signed(VIDEO_SRC),
+      [ORIGINAL_URL]: signed(ORIGINAL_SRC),
+      [WAVES]: { status: 200, body: WAVES_DOC },
+    })
+    const { unmount } = render(<KaraokePlayer packageId={PKG} files={ALL_FILES} />)
+    await settle()
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Волна')).toBeInTheDocument()
+    expect(screen.getByTestId('karaoke-original').getAttribute('src')).toBe(ORIGINAL_SRC)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/audio/original.m4a`)).toHaveLength(1)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/files/visualizer/waves.json`)).toHaveLength(1)
+    unmount()
+
+    fetchMock.mockClear()
+    render(<KaraokePlayer packageId={PKG} files={['video/final.mp4', 'lyrics/words.json']} />)
+    await settle()
+    expect(screen.queryByRole('radiogroup', { name: 'Звук' })).toBeNull()
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/file-url/audio/original.m4a`)).toHaveLength(0)
+    expect(callsTo(fetchMock, 'GET', `/v1/packages/${PKG}/files/visualizer/waves.json`)).toHaveLength(0)
+  })
+
+  it('package page passes the manifest files to the player', async () => {
+    const pkg: Package = {
+      id: PKG, production_id: PRODUCTION, revision_id: REV, version: 4, render_config_hash: 'h'.repeat(64),
+      accompaniment_mode: 'demucs_no_vocals', duration_ms: 5000, created_by: 'u1', created_at: '2026-11-26T10:00:00Z',
+      manifest: {
+        format_version: 2, package_id: PKG, revision_id: REV, title: 'Катюша', artist: 'Народная', language: 'ru', duration_ms: 5000,
+        accompaniment: {
+          mode: 'demucs_no_vocals', demucs_model: 'htdemucs', mix_version: 'demucs-no-vocals-f32sum-alimiter-1db-v1',
+          stems: {
+            drums: { sha256: 'c'.repeat(64), size_bytes: 10 },
+            bass: { sha256: 'd'.repeat(64), size_bytes: 10 },
+            other: { sha256: 'e'.repeat(64), size_bytes: 10 },
+          },
+        },
+        renderer_versions: { ffmpeg: '6.1', worker_format: '2', mix: '1' },
+        files: ALL_FILES.map((path) => ({ path, mime: 'application/octet-stream', size_bytes: 10, sha256: 'b'.repeat(64) })),
+      },
+    }
+    stubFetch({
+      'GET /v1/auth/me': { status: 200, body: { id: 'u1', email: 'e@example.com', role: 'editor' } },
+      [`GET /v1/packages/${PKG}`]: { status: 200, body: pkg },
+      [WORDS]: { status: 200, body: LYRICS },
+      [VIDEO_URL]: signed(VIDEO_SRC),
+      [ORIGINAL_URL]: signed(ORIGINAL_SRC),
+      [WAVES]: { status: 200, body: WAVES_DOC },
+    })
+    const router = createMemoryRouter(routes, { initialEntries: [`/packages/${PKG}`] })
+    render(<RouterProvider router={router} />)
+    await settle()
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Волна')).toBeInTheDocument()
+  })
+})

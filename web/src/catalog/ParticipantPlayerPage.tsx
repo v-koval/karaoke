@@ -34,7 +34,8 @@ function abortError(): DOMException {
 
 /**
  * /catalog/:productionId — participant playback of the latest published
- * package of a production. Only the descriptor's two signed files are used;
+ * package of a production. Only the descriptor's signed files are used (the
+ * video and words, plus the original track and the wave when published);
  * no staff package routes, no package details, no stored playback position.
  * A package published while playing never replaces the current media pair by
  * itself: the viewer loads the new version explicitly, from the beginning.
@@ -65,6 +66,10 @@ function ParticipantPlayer({ productionId }: { productionId: string }) {
   // Package and freshest signed words URL of the media pair being played.
   const packageIdRef = useRef('')
   const wordsRef = useRef<SignedUrl | null>(null)
+  // The loaded descriptor's original-track URL, handed to the core exactly
+  // once, and the freshest signed waves URL.
+  const initialOriginalRef = useRef<SignedUrl | null>(null)
+  const wavesRef = useRef<SignedUrl | null>(null)
   const generationRef = useRef(0)
   const descriptorLoadRef = useRef<DescriptorLoad | null>(null)
   const reloadCtrlRef = useRef<AbortController | null>(null)
@@ -81,6 +86,8 @@ function ParticipantPlayer({ productionId }: { productionId: string }) {
     initialVideoRef.current = descriptor.video
     packageIdRef.current = descriptor.package_id
     wordsRef.current = descriptor.words
+    initialOriginalRef.current = descriptor.original ?? null
+    wavesRef.current = descriptor.waves ?? null
     generationRef.current += 1
     setUpdateAvailable(false)
     setVersionGone(false)
@@ -155,6 +162,7 @@ function ParticipantPlayer({ productionId }: { productionId: string }) {
           throw new SourceSupersededError('package_version_changed')
         }
         wordsRef.current = next.words
+        wavesRef.current = next.waves ?? null
         return next
       } catch (err) {
         // The core itself expires the session on 401.
@@ -191,6 +199,40 @@ function ParticipantPlayer({ productionId }: { productionId: string }) {
       if (Number.isFinite(expires) && Date.now() >= expires - URL_EXPIRY_MARGIN_MS) words = (await refreshCurrent(signal)).words
       const response = await fetch(words.url, { credentials: 'omit', signal })
       if (!response.ok) throw new Error('words_unavailable')
+      return response.json()
+    },
+    [refreshCurrent],
+  )
+
+  const resolveOriginal = useCallback(
+    async (signal?: AbortSignal): Promise<SignedUrl> => {
+      const initial = initialOriginalRef.current
+      if (initial) {
+        // A run aborted right away (StrictMode) must not use up the initial URL.
+        await Promise.resolve()
+        if (signal?.aborted) throw abortError()
+        initialOriginalRef.current = null
+        return initial
+      }
+      const next = await refreshCurrent(signal)
+      if (!next.original) throw new Error('original_unavailable')
+      return next.original
+    },
+    [refreshCurrent],
+  )
+
+  const loadWaves = useCallback(
+    async (signal?: AbortSignal): Promise<unknown> => {
+      let waves = wavesRef.current
+      if (!waves) throw new Error('waves_unavailable')
+      const expires = Date.parse(waves.expires_at)
+      // An expired signed URL cannot succeed (e.g. a source restarted long after opening).
+      if (Number.isFinite(expires) && Date.now() >= expires - URL_EXPIRY_MARGIN_MS) {
+        waves = (await refreshCurrent(signal)).waves ?? null
+        if (!waves) throw new Error('waves_unavailable')
+      }
+      const response = await fetch(waves.url, { credentials: 'omit', signal })
+      if (!response.ok) throw new Error('waves_unavailable')
       return response.json()
     },
     [refreshCurrent],
@@ -278,7 +320,14 @@ function ParticipantPlayer({ productionId }: { productionId: string }) {
               Не удалось загрузить новую версию. Повторите попытку.
             </p>
           )}
-          <KaraokePlayerCore sourceId={sourceId} resolveVideo={resolveVideo} loadWords={loadWords} onSuperseded={onSuperseded} />
+          <KaraokePlayerCore
+            sourceId={sourceId}
+            resolveVideo={resolveVideo}
+            loadWords={loadWords}
+            resolveOriginal={descriptor.original ? resolveOriginal : undefined}
+            loadWaves={descriptor.waves ? loadWaves : undefined}
+            onSuperseded={onSuperseded}
+          />
           {historyFailed && (
             <p className="muted" role="status">
               Песня воспроизводится, но историю обновить не удалось.

@@ -366,6 +366,8 @@ export function KaraokePlayerCore({
   const originalRetriedRef = useRef(false)
   // A URL refreshed while the original plays; swapped in once both are paused.
   const pendingOriginalRef = useRef<string | null>(null)
+  // Set by the scheduled refresh: its failure keeps the current, still-valid URL.
+  const originalProactiveRef = useRef(false)
 
   // Preferences are written only on the viewer's change, never on read.
   const changeSize = (next: CaptionSize) => {
@@ -402,6 +404,7 @@ export function KaraokePlayerCore({
   useEffect(() => {
     originalRetriedRef.current = false
     pendingOriginalRef.current = null
+    originalProactiveRef.current = false
     setOriginalFailed(false)
     setOriginalUrl(null)
     setAudioReady(false)
@@ -411,6 +414,14 @@ export function KaraokePlayerCore({
     if (!resolveOriginal || originalFailed) return
     const ctrl = new AbortController()
     let timer: ReturnType<typeof setTimeout> | undefined
+    const proactive = originalProactiveRef.current
+    originalProactiveRef.current = false
+    const scheduleRefresh = (expires: number) => {
+      timer = setTimeout(() => {
+        originalProactiveRef.current = true
+        setOriginalLoad((n) => n + 1)
+      }, refreshDelay(expires - Date.now()))
+    }
     resolveOriginal(ctrl.signal).then(
       (signed) => {
         if (ctrl.signal.aborted) return
@@ -423,11 +434,14 @@ export function KaraokePlayerCore({
           setOriginalUrl(signed.url)
         }
         const expires = Date.parse(signed.expires_at)
-        if (Number.isFinite(expires)) timer = setTimeout(() => setOriginalLoad((n) => n + 1), refreshDelay(expires - Date.now()))
+        if (Number.isFinite(expires)) scheduleRefresh(expires)
       },
       (err: unknown) => {
         if (isAbort(err) || ctrl.signal.aborted) return
         if (err instanceof ApiError && err.status === 401) expireRef.current?.()
+        // A failed scheduled refresh (e.g. a newer version was published)
+        // keeps the current original; a later media error retries it.
+        if (proactive) return
         setOriginalFailed(true)
       },
     )

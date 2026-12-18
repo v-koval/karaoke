@@ -8,6 +8,7 @@ import type { Lyrics } from '../editor/types'
 import { callsTo, json, stubFetch, type RouteReply } from '../test/fetchRoutes'
 import { participantUser, playerDescriptor, renderWithAuth, videoElement, wordsFixture } from '../test/participantFixtures'
 import { settle } from '../test/settle'
+import { stubCanvas } from '../editor/testCanvas'
 import { ParticipantPlayerPage } from './ParticipantPlayerPage'
 
 const BASE = new Date('2026-12-03T10:15:00Z').getTime()
@@ -514,5 +515,91 @@ describe('ParticipantPlayerPage', () => {
     expect(screen.getByRole('heading', { name: 'Song One' })).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'Каталог' })).toBeInTheDocument()
     expect(videoElement().getAttribute('src')).toBe(d.video.url)
+  })
+})
+
+describe('original track and wave', () => {
+  const WAVES_DOC = {
+    version: 1, fps: 30, points: 2, frames: 1, color: '#F4F4F5', tracks: { accompaniment: btoa('\x01\xff') },
+  }
+  const withExtras = (packageId: string, signature = 'one', issuedAt = BASE) => {
+    const expires_at = new Date(issuedAt + 10 * 60_000).toISOString()
+    return descriptorFor(packageId, signature, issuedAt, {
+      original: { url: `https://storage.example/${packageId}/original.m4a?signature=${signature}`, expires_at },
+      waves: { url: `https://storage.example/${packageId}/waves.json?signature=${signature}`, expires_at },
+    })
+  }
+  const audio = () => screen.queryByTestId('karaoke-original') as HTMLAudioElement | null
+
+  beforeEach(() => {
+    stubCanvas()
+  })
+
+  it('offers the original track and wave modes when the descriptor has them', async () => {
+    const d = withExtras('package-v2')
+    const { fetchMock } = await openPlayer({ [PLAYER]: ok(d), [wordsRoute(d)]: ok(wordsFixture()), [`GET ${d.waves!.url}`]: ok(WAVES_DOC) })
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+    expect(screen.getByLabelText('Волна')).toBeInTheDocument()
+    expect(screen.getByTestId('karaoke-wave')).toBeInTheDocument()
+    expect(audio()!.getAttribute('src')).toBe(d.original!.url)
+    // The descriptor's signed URLs are used as given: one descriptor request,
+    // the waves fetched without credentials, no staff routes.
+    expect(playerCalls(fetchMock)).toHaveLength(1)
+    const wavesCalls = fetchMock.mock.calls.filter(([url]) => String(url) === d.waves!.url)
+    expect(wavesCalls).toHaveLength(1)
+    expect((wavesCalls[0][1] as RequestInit).credentials).toBe('omit')
+    expect(staffCalls(fetchMock)).toHaveLength(0)
+    expect(window.localStorage.length).toBe(0)
+  })
+
+  it('shows no new controls for an old descriptor', async () => {
+    const d = descriptorFor('package-v1')
+    await openPlayer({ [PLAYER]: ok(d), [wordsRoute(d)]: ok(wordsFixture()) })
+    expect(screen.getByRole('group', { name: 'Управление плеером' })).toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup', { name: 'Звук' })).toBeNull()
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(document.querySelectorAll('video, audio')).toHaveLength(1)
+  })
+
+  it('leaves the wave out when its file cannot be loaded', async () => {
+    const d = withExtras('package-v2')
+    await openPlayer({ [PLAYER]: ok(d), [wordsRoute(d)]: ok(wordsFixture()), [`GET ${d.waves!.url}`]: failure(403, 'forbidden') })
+    expect(screen.queryByLabelText('Волна')).toBeNull()
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+  })
+
+  it('re-signs the original through the descriptor after a media error', async () => {
+    const d = withExtras('package-v2', 'one')
+    const d2 = withExtras('package-v2', 'two')
+    const { fetchMock } = await openPlayer({
+      [PLAYER]: [ok(d), ok(d2)],
+      [wordsRoute(d)]: ok(wordsFixture()),
+      [`GET ${d.waves!.url}`]: ok(WAVES_DOC),
+    })
+    act(() => { audio()!.dispatchEvent(new Event('error')) })
+    await settle()
+    expect(playerCalls(fetchMock)).toHaveLength(2)
+    expect(audio()!.getAttribute('src')).toBe(d2.original!.url)
+    expect(screen.queryByText('Оригинальный трек недоступен — играет минусовка.')).toBeNull()
+  })
+
+  it('keeps the current original playing when a newer version appears at its scheduled refresh', async () => {
+    const v1 = withExtras('package-v1', 'one')
+    const v2 = withExtras('package-v2', 'one', BASE + 9 * 60_000)
+    await openPlayer({
+      [PLAYER]: [ok(v1), ok(v2)],
+      [wordsRoute(v1)]: ok(wordsFixture()),
+      [`GET ${v1.waves!.url}`]: ok(WAVES_DOC),
+    })
+    await startPlaying()
+    fire('playing')
+    expect(audio()!.paused).toBe(false)
+    await settle(9 * 60_000)
+    expect(screen.getByText('Доступна новая версия')).toBeInTheDocument()
+    expect(audio()!.getAttribute('src')).toBe(v1.original!.url)
+    expect(audio()!.paused).toBe(false)
+    expect(videoElement().getAttribute('src')).toBe(v1.video.url)
+    expect(screen.queryByText('Оригинальный трек недоступен — играет минусовка.')).toBeNull()
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
   })
 })

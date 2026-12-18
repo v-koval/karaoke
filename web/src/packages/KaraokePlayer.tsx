@@ -1,7 +1,17 @@
 import { useCallback, useEffect, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { ApiError, isAbort } from '../api/client'
-import { getPackage, getPackageFileSignedUrl, getPackageWords, packageDownloadUrl, VIDEO_PATH, type Package } from '../api/packages'
+import {
+  getPackage,
+  getPackageFileSignedUrl,
+  getPackageWaves,
+  getPackageWords,
+  ORIGINAL_PATH,
+  packageDownloadUrl,
+  VIDEO_PATH,
+  WAVES_PATH,
+  type Package,
+} from '../api/packages'
 import { accompanimentLabels } from '../accompaniment'
 import { useOptionalAuth } from '../auth/AuthProvider'
 import { formatDateTime, LANGUAGE_LABELS } from '../productions/labels'
@@ -14,12 +24,23 @@ export { findActiveLine, findActiveWord, parseWords } from './KaraokePlayerCore'
 /**
  * Staff karaoke playback of a published package: resolves final.mp4 through
  * the authenticated signed-URL route and words.json through the package file
- * route, and hands both to the shared playback core.
+ * route, and hands both to the shared playback core. The original track and
+ * the wave are offered only when the manifest lists their files.
  */
-export function KaraokePlayer({ packageId }: { packageId: string }) {
+export function KaraokePlayer({ packageId, files }: { packageId: string; files?: readonly string[] }) {
   const resolveVideo = useCallback((signal?: AbortSignal) => getPackageFileSignedUrl(packageId, VIDEO_PATH, signal), [packageId])
   const loadWords = useCallback((signal?: AbortSignal) => getPackageWords(packageId, signal), [packageId])
-  return <KaraokePlayerCore sourceId={packageId} resolveVideo={resolveVideo} loadWords={loadWords} />
+  const resolveOriginal = useCallback((signal?: AbortSignal) => getPackageFileSignedUrl(packageId, ORIGINAL_PATH, signal), [packageId])
+  const loadWaves = useCallback((signal?: AbortSignal) => getPackageWaves(packageId, signal), [packageId])
+  return (
+    <KaraokePlayerCore
+      sourceId={packageId}
+      resolveVideo={resolveVideo}
+      loadWords={loadWords}
+      resolveOriginal={files?.includes(ORIGINAL_PATH) ? resolveOriginal : undefined}
+      loadWaves={files?.includes(WAVES_PATH) ? loadWaves : undefined}
+    />
+  )
 }
 
 // ---- page ----
@@ -69,7 +90,7 @@ export function PackagePlayerPage() {
             {accompanimentLabels[state.pkg.accompaniment_mode]} · Версия {state.pkg.version} · {formatDuration(state.pkg.duration_ms)} · опубликовано{' '}
             {formatDateTime(state.pkg.created_at)}
           </p>
-          <KaraokePlayer packageId={state.pkg.id} />
+          <KaraokePlayer packageId={state.pkg.id} files={manifest?.files.map((f) => f.path)} />
           <details className="card package-details">
             <summary>Сведения о пакете</summary>
             <ul>
