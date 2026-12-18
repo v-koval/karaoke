@@ -1,10 +1,10 @@
-import type { TrackChoice } from './playerPrefs'
-
 /** Drift (s) below which the audio simply follows the video rate. */
 export const SYNC_TOLERANCE_S = 0.04
 /** Drift (s) above which the audio is re-seeked instead of nudged. */
 export const SEEK_THRESHOLD_S = 0.15
 const NUDGE = 0.03
+/** HTMLMediaElement.HAVE_FUTURE_DATA (not defined on every test double). */
+const HAVE_FUTURE_DATA = 3
 
 /** One correction of the original-track audio against the video clock. */
 export function driftStep(videoTime: number, audioTime: number, videoRate: number): { rate: number; seek?: number } {
@@ -15,24 +15,36 @@ export function driftStep(videoTime: number, audioTime: number, videoRate: numbe
 }
 
 /**
- * Which element is heard. Only `muted` is used (iOS ignores `volume`), so the
- * switch never interrupts playback. The original is heard only once it can play.
+ * Which element is muted. Only `muted` is used (iOS ignores `volume`), so the
+ * switch never interrupts playback. `heard`: the original is selected and
+ * can play; `viewerMuted`: the viewer muted the player (native control).
  */
-export function applyTrack(video: HTMLMediaElement, audio: HTMLMediaElement, track: TrackChoice, audioReady: boolean): void {
-  const original = track === 'original' && audioReady
-  video.muted = original
-  audio.muted = !original
+export function trackMutes(heard: boolean, viewerMuted: boolean): { video: boolean; audio: boolean } {
+  return { video: viewerMuted || heard, audio: viewerMuted || !heard }
+}
+
+/** True for a play() rejection caused by a later pause or load (not a refusal). */
+export const isInterrupted = (err: unknown) => (err as { name?: unknown } | null)?.name === 'AbortError'
+
+export type TrackSyncOptions = {
+  /** A play() of the audio was rejected for another reason than an interruption (e.g. NotAllowedError). */
+  onPlayRejected?: (err: unknown) => void
 }
 
 /**
  * Keeps the original-track <audio> on the <video> clock. The video is the
  * master: this never plays, pauses or seeks it. Returns the detach function.
  */
-export function attachTrackSync(video: HTMLMediaElement, audio: HTMLMediaElement): () => void {
+export function attachTrackSync(video: HTMLMediaElement, audio: HTMLMediaElement, opts: TrackSyncOptions = {}): () => void {
+  const play = () => {
+    void audio.play()?.catch((err: unknown) => {
+      if (!isInterrupted(err)) opts.onPlayRejected?.(err)
+    })
+  }
   const follow = () => {
     audio.currentTime = video.currentTime
     audio.playbackRate = video.playbackRate
-    if (!video.paused) void audio.play()?.catch(() => {})
+    if (!video.paused) play()
   }
   const stop = () => {
     if (!audio.paused) audio.pause()
@@ -43,13 +55,17 @@ export function attachTrackSync(video: HTMLMediaElement, audio: HTMLMediaElement
   const correct = () => {
     if (video.paused) return
     const step = driftStep(video.currentTime, audio.currentTime, video.playbackRate)
-    if (step.seek !== undefined) audio.currentTime = step.seek
+    // An audio still seeking or waiting for data is not seeked again on every
+    // timeupdate (that would restart its loading forever); it is resynced
+    // once it can play.
+    if (step.seek !== undefined && !audio.seeking && audio.readyState >= HAVE_FUTURE_DATA) audio.currentTime = step.seek
     audio.playbackRate = step.rate
-    if (audio.paused) void audio.play()?.catch(() => {})
+    if (audio.paused) play()
   }
   const volume = () => {
     audio.volume = video.volume
   }
+  volume()
   const handlers: [string, () => void][] = [
     ['playing', follow],
     ['pause', stop],

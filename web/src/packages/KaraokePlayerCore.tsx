@@ -354,7 +354,7 @@ export function KaraokePlayerCore({
   const [waveMode, setWaveMode] = useState<WaveMode>(readWavePreference)
   const [track, setTrack] = useState<TrackChoice>(readTrackPreference)
   const [waves, setWaves] = useState<Waves | null>(null)
-  const { audioRef, originalUrl, originalFailed, audioReady } = useOriginalTrack({
+  const original = useOriginalTrack({
     sourceId,
     resolveOriginal,
     videoRef,
@@ -378,7 +378,10 @@ export function KaraokePlayerCore({
   const changeTrack = (next: TrackChoice) => {
     setTrack(next)
     writeTrackPreference(next)
+    const el = videoRef.current
+    original.gesture(next, !!el && !el.paused)
   }
+  const { audioRef, originalUrl, originalFailed, audioReady, blocked: originalBlocked, heard: originalHeard } = original
 
   useEffect(() => {
     setWaves(null)
@@ -569,6 +572,8 @@ export function KaraokePlayerCore({
       if (!el.paused) el.pause()
     } else {
       setWantPlay(true)
+      // The original starts inside this click too (Safari/iOS refuse an audible play() outside a gesture).
+      original.gesture(track, true)
       void el.play()?.catch(() => {})
     }
   }
@@ -591,7 +596,7 @@ export function KaraokePlayerCore({
         <div className="karaoke-stage">
           <video ref={videoRef} className="karaoke-video" src={videoUrl ?? undefined} controls playsInline preload="metadata" controlsList="nofullscreen" disablePictureInPicture />
           {originalUrl && !originalFailed && <audio ref={audioRef} src={originalUrl} preload="auto" muted data-testid="karaoke-original" />}
-          {waves && <WaveCanvas waves={waves} track={track} ms={ms} mode={waveMode} video={videoRef.current} />}
+          {waves && <WaveCanvas waves={waves} track={originalHeard ? 'original' : 'accompaniment'} ms={ms} mode={waveMode} video={videoRef.current} />}
           {lyrics.status === 'ready' && <Captions lyrics={lyrics.lyrics} ms={ms} size={size} />}
         </div>
       </div>
@@ -634,10 +639,20 @@ export function KaraokePlayerCore({
                 {value === 'accompaniment' ? 'Минусовка' : 'Оригинал'}
               </label>
             ))}
-            {track === 'original' && !audioReady && (
+            {track === 'original' && !audioReady && !originalBlocked && (
               <span className="muted" role="status">
                 Загрузка оригинала…
               </span>
+            )}
+            {track === 'original' && originalBlocked && (
+              <>
+                <span className="muted" role="status">
+                  Не удалось включить оригинал. Играет минусовка.
+                </span>
+                <button type="button" onClick={() => original.gesture('original', !!videoRef.current && !videoRef.current.paused)}>
+                  Включить оригинал
+                </button>
+              </>
             )}
           </div>
         )}

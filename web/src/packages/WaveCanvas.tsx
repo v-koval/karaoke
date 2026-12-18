@@ -40,5 +40,5 @@ export function WaveCanvas({ waves, track, ms, mode, video }: Props): ReactEleme
   }, [waves, track, ms, mode, video])
 
   if (mode === 'off') return null
-  return <canvas ref={ref} className="karaoke-wave" data-testid="karaoke-wave" data-mode={mode} aria-hidden="true" style={{ opacity: OPACITY[mode] }} />
+  return <canvas ref={ref} className="karaoke-wave" data-testid="karaoke-wave" data-mode={mode} data-track={track} aria-hidden="true" style={{ opacity: OPACITY[mode] }} />
 }

@@ -1042,6 +1042,202 @@ describe('original track and wave', () => {
     expect(audio()!.getAttribute('src')).toBe(ORIGINAL_SRC_2)
   })
 
+  describe('audibility of the original', () => {
+    const playSpy = () => vi.mocked(HTMLMediaElement.prototype.play)
+    const audioPlays = () => playSpy().mock.contexts.filter((el) => el instanceof HTMLAudioElement).length
+    const resolveOriginal = () => Promise.resolve(signedUrl(ORIGINAL_SRC))
+    const refuseAudio = () =>
+      playSpy().mockImplementation(function (this: HTMLMediaElement) {
+        if (this instanceof HTMLAudioElement) return Promise.reject(new DOMException('gesture required', 'NotAllowedError'))
+        media.paused.set(this, false)
+        this.dispatchEvent(new Event('play'))
+        return Promise.resolve()
+      })
+    const REFUSED = 'Не удалось включить оригинал.'
+
+    it('starts the original inside the Play gesture', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      const before = audioPlays()
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      expect(audioPlays()).toBeGreaterThan(before)
+      expect(audio()!.paused).toBe(false)
+      expect(audio()!.muted).toBe(false)
+      expect(video().muted).toBe(true)
+    })
+
+    it('starts a paused original inside the switch gesture while the video plays', async () => {
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      // An engine paused the original (WebKit pauses muted-started media on unmute).
+      act(() => media.paused.set(audio()!, true))
+      const before = audioPlays()
+      fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+      expect(audioPlays()).toBeGreaterThan(before)
+      expect(audio()!.paused).toBe(false)
+      expect(video().paused).toBe(false)
+    })
+
+    it('restarts the original paused by the engine once it becomes heard while the video plays', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal })
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      act(() => media.paused.set(audio()!, true))
+      fireAudio('canplay')
+      expect(audio()!.paused).toBe(false)
+    })
+
+    it('keeps the backing track audible when the browser refuses the original and retries on the next gesture', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      refuseAudio()
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      await settle()
+      expect(video().muted).toBe(false)
+      expect(audio()!.muted).toBe(true)
+      expect(video().paused).toBe(false)
+      expect(screen.getByRole('radio', { name: 'Оригинал' })).toBeChecked()
+      expect(screen.getByText(REFUSED, { exact: false })).toBeInTheDocument()
+      expect(screen.queryByText(FALLBACK)).toBeNull()
+
+      fakeMedia()
+      fireEvent.click(screen.getByRole('button', { name: 'Включить оригинал' }))
+      await settle()
+      expect(audio()!.paused).toBe(false)
+      expect(audio()!.muted).toBe(false)
+      expect(video().muted).toBe(true)
+      expect(screen.queryByText(REFUSED, { exact: false })).toBeNull()
+    })
+
+    it('a refused play of the muted original does not block it', async () => {
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      refuseAudio()
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      await settle()
+      expect(screen.queryByText(REFUSED, { exact: false })).toBeNull()
+      fakeMedia()
+      fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+      await settle()
+      expect(audio()!.paused).toBe(false)
+      expect(audio()!.muted).toBe(false)
+      expect(video().muted).toBe(true)
+    })
+
+    it('keeps the viewer native mute across track switches', async () => {
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      act(() => {
+        video().muted = true
+      })
+      fireEvent.click(screen.getByRole('radio', { name: 'Оригинал' }))
+      expect(video().muted).toBe(true)
+      expect(audio()!.muted).toBe(true)
+      fireEvent.click(screen.getByRole('radio', { name: 'Минусовка' }))
+      expect(video().muted).toBe(true)
+      expect(audio()!.muted).toBe(true)
+      act(() => {
+        video().muted = false
+      })
+      expect(video().muted).toBe(false)
+      expect(audio()!.muted).toBe(true)
+    })
+
+    it('native mute and unmute act on the original while it is heard', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      expect([video().muted, audio()!.muted]).toEqual([true, false])
+      // The native button of the (muted) video is pressed: the original is muted.
+      act(() => {
+        video().muted = false
+      })
+      expect([video().muted, audio()!.muted]).toEqual([true, true])
+      // Pressed again: the original is heard again, the backing track stays muted.
+      act(() => {
+        video().muted = false
+      })
+      expect([video().muted, audio()!.muted]).toEqual([true, false])
+      // Switching back keeps the viewer unmuted.
+      fireEvent.click(screen.getByRole('radio', { name: 'Минусовка' }))
+      expect([video().muted, audio()!.muted]).toEqual([false, true])
+    })
+
+    it('copies the video volume to the original when it is attached', async () => {
+      let resolveNext!: (v: ReturnType<typeof signedUrl>) => void
+      await renderCore({ resolveOriginal: () => new Promise((r) => (resolveNext = r)) })
+      act(() => {
+        video().volume = 0.3
+      })
+      resolveNext(signedUrl(ORIGINAL_SRC))
+      await settle()
+      expect(audio()!.volume).toBe(0.3)
+    })
+
+    it('a stalled original lets the backing track be heard until it can play, then resyncs once', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      expect([video().muted, audio()!.muted]).toEqual([true, false])
+      fireAudio('waiting')
+      expect([video().muted, audio()!.muted]).toEqual([false, true])
+      act(() => {
+        video().currentTime = 4
+        audio()!.currentTime = 2
+      })
+      fireAudio('canplay')
+      expect([video().muted, audio()!.muted]).toEqual([true, false])
+      expect(audio()!.currentTime).toBe(4)
+      // Only once: a later canplay without a stall does not seek.
+      act(() => {
+        video().currentTime = 4.5
+      })
+      fireAudio('canplay')
+      expect(audio()!.currentTime).toBe(4)
+    })
+
+    it('draws the wave of the track actually heard', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal, loadWaves: () => Promise.resolve(wavesDoc) })
+      const drawn = () => screen.getByTestId('karaoke-wave').getAttribute('data-track')
+      expect(drawn()).toBe('accompaniment')
+      fireAudio('canplay')
+      expect(drawn()).toBe('original')
+      fireAudio('waiting')
+      expect(drawn()).toBe('accompaniment')
+      fireAudio('canplay')
+      fireEvent.click(screen.getByRole('radio', { name: 'Минусовка' }))
+      expect(drawn()).toBe('accompaniment')
+    })
+  })
+
+  it.each([
+    ['refresh first', true],
+    ['error first', false],
+  ])('a media-error retry batched with the scheduled refresh still falls back when the resolve fails (%s)', async (_, refreshFirst) => {
+    const resolveOriginal = vi
+      .fn<KaraokePlayerCoreProps['resolveVideo']>()
+      .mockResolvedValueOnce(signedUrl(ORIGINAL_SRC))
+      .mockRejectedValue(new Error('original_unavailable'))
+    window.localStorage.setItem('karaoke.player.track', 'original')
+    await renderCore({ resolveOriginal })
+    act(() => {
+      const el = audio()!
+      if (!refreshFirst) el.dispatchEvent(new Event('error'))
+      vi.advanceTimersByTime(9 * 60_000)
+      if (refreshFirst) el.dispatchEvent(new Event('error'))
+    })
+    await settle()
+    expect(resolveOriginal).toHaveBeenCalledTimes(2)
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(screen.queryByText('Загрузка оригинала…')).toBeNull()
+    expect(video().muted).toBe(false)
+  })
+
   it('remembers the caption size and high contrast across players', async () => {
     const first = await renderCore()
     fireEvent.change(screen.getByLabelText('Размер субтитров'), { target: { value: 'large' } })

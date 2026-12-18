@@ -1,9 +1,12 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react'
 import { ApiError, isAbort } from '../api/client'
 import type { SignedUrl } from '../api/productions'
 import { refreshDelay } from '../api/signedUrl'
 import type { TrackChoice } from './playerPrefs'
-import { applyTrack, attachTrackSync } from './trackSync'
+import { attachTrackSync, isInterrupted, SEEK_THRESHOLD_S, trackMutes } from './trackSync'
+
+/** HTMLMediaElement.HAVE_FUTURE_DATA. */
+const HAVE_FUTURE_DATA = 3
 
 export type OriginalTrackOptions = {
   sourceId: string
@@ -25,6 +28,16 @@ export type OriginalTrack = {
   originalFailed: boolean
   /** The <audio> can play; until then the backing track is heard. */
   audioReady: boolean
+  /** The browser refused to play the original outside a user gesture; the backing track is heard until the next gesture. */
+  blocked: boolean
+  /** The original is what the viewer hears (selected, ready, not refused, not failed). */
+  heard: boolean
+  /**
+   * To be called synchronously inside a user gesture (click) that selects a
+   * track or starts playback: applies the choice at once and starts the
+   * original within the gesture (Safari/iOS allow audible play() only there).
+   */
+  gesture: (track: TrackChoice, videoPlaying: boolean) => void
 }
 
 /**
@@ -36,15 +49,39 @@ export type OriginalTrack = {
  * Its short-lived signed URL is resolved, refreshed before expiry (swapped in
  * only while both elements are paused), re-resolved once after a media error
  * and given up after a second error before it could play again.
+ *
+ * The viewer's own mute (the video's native control) is kept apart from the
+ * track switch: while the original is heard the video is muted by the player,
+ * and pressing the native mute button toggles the original instead.
  */
 export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, onUnauthorized }: OriginalTrackOptions): OriginalTrack {
   const onUnauthorizedRef = useRef(onUnauthorized)
   onUnauthorizedRef.current = onUnauthorized
   const audioRef = useRef<HTMLAudioElement>(null)
   const [originalUrl, setOriginalUrl] = useState<string | null>(null)
+  const originalUrlRef = useRef(originalUrl)
+  originalUrlRef.current = originalUrl
   const [originalLoad, setOriginalLoad] = useState(0)
   const [originalFailed, setOriginalFailed] = useState(false)
-  const [audioReady, setAudioReady] = useState(false)
+  const [audioReady, setAudioReadyState] = useState(false)
+  const audioReadyRef = useRef(false)
+  const setAudioReady = useCallback((ready: boolean) => {
+    audioReadyRef.current = ready
+    setAudioReadyState(ready)
+  }, [])
+  const [blocked, setBlockedState] = useState(false)
+  const blockedRef = useRef(false)
+  const setBlocked = useCallback((value: boolean) => {
+    blockedRef.current = value
+    setBlockedState(value)
+  }, [])
+  // The latest choice; a gesture updates it before the re-render.
+  const trackRef = useRef(track)
+  trackRef.current = track
+  // The viewer's own mute, and the muted value the player last wrote to the
+  // video (a volumechange that disagrees with it is the viewer's).
+  const viewerMutedRef = useRef(false)
+  const writtenVideoMutedRef = useRef<boolean | null>(null)
   // A media error re-resolves the original once; a second error before it
   // could play again gives it up. A successful load re-arms the retry.
   const originalRetriedRef = useRef(false)
@@ -52,15 +89,52 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
   const pendingOriginalRef = useRef<string | null>(null)
   // Set by the scheduled refresh: its failure keeps the current, still-valid URL.
   const originalProactiveRef = useRef(false)
+  // Set when the original stalls: once it can play again it is resynced once.
+  const resyncRef = useRef(false)
+
+  const heardNow = () => !!audioRef.current && trackRef.current === 'original' && audioReadyRef.current && !blockedRef.current
+
+  const applyRef = useRef<() => void>(() => {})
+  const playAudioRef = useRef<(audio: HTMLMediaElement) => void>(() => {})
+  const onPlayRejected = (err: unknown) => {
+    // A refusal (autoplay policy) while the original should be heard: the
+    // backing track stays audible and the next gesture tries again. With the
+    // backing track selected a refused (muted) play changes nothing audible;
+    // the next Play or switch gesture starts the original anyway.
+    if (isInterrupted(err) || (err as { name?: unknown } | null)?.name !== 'NotAllowedError') return
+    if (trackRef.current !== 'original' || blockedRef.current) return
+    setBlocked(true)
+    applyRef.current()
+  }
+  const onPlayRejectedRef = useRef(onPlayRejected)
+  onPlayRejectedRef.current = onPlayRejected
+  playAudioRef.current = (audio) => {
+    void audio.play()?.catch(onPlayRejected)
+  }
+  applyRef.current = () => {
+    const video = videoRef.current
+    if (!video) return
+    const audio = audioRef.current
+    const heard = heardNow()
+    const mutes = trackMutes(heard, viewerMutedRef.current)
+    writtenVideoMutedRef.current = mutes.video
+    video.muted = mutes.video
+    if (!audio) return
+    audio.muted = mutes.audio
+    // WebKit may pause a muted-started audio when it is unmuted by script.
+    if (heard && !mutes.audio && audio.paused && !video.paused) playAudioRef.current(audio)
+  }
 
   useEffect(() => {
     originalRetriedRef.current = false
     pendingOriginalRef.current = null
     originalProactiveRef.current = false
+    resyncRef.current = false
     setOriginalFailed(false)
     setOriginalUrl(null)
     setAudioReady(false)
-  }, [sourceId])
+    setBlocked(false)
+  }, [sourceId, setAudioReady, setBlocked])
 
   useEffect(() => {
     if (!resolveOriginal || originalFailed) return
@@ -92,8 +166,9 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
         if (isAbort(err) || ctrl.signal.aborted) return
         if (err instanceof ApiError && err.status === 401) onUnauthorizedRef.current?.()
         // A failed scheduled refresh (e.g. a newer version was published)
-        // keeps the current original; a later media error retries it.
-        if (proactive) return
+        // keeps the current original; a later media error retries it. With
+        // no current URL (a media error dropped it) there is nothing to keep.
+        if (proactive && originalUrlRef.current !== null) return
         setOriginalFailed(true)
       },
     )
@@ -109,12 +184,29 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
     if (!audio) return
     const ready = () => {
       originalRetriedRef.current = false
+      if (resyncRef.current) {
+        resyncRef.current = false
+        if (video && Math.abs(audio.currentTime - video.currentTime) > SEEK_THRESHOLD_S) audio.currentTime = video.currentTime
+      }
       setAudioReady(true)
     }
     const notReady = () => setAudioReady(false)
+    const stalled = () => {
+      resyncRef.current = true
+      setAudioReady(false)
+    }
+    // Waiting caused by a resync seek of its own is short; it stays heard.
+    const onWaiting = () => {
+      if (!audio.seeking) stalled()
+    }
+    const onStalled = () => {
+      if (audio.readyState < HAVE_FUTURE_DATA) stalled()
+    }
     const onError = () => {
       setAudioReady(false)
       pendingOriginalRef.current = null
+      // An error-driven retry is never a scheduled refresh (whose failure is ignored).
+      originalProactiveRef.current = false
       if (!originalRetriedRef.current) {
         originalRetriedRef.current = true
         setOriginalUrl(null)
@@ -132,8 +224,11 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
     const handlers: [EventTarget, string, () => void][] = [
       [audio, 'canplay', ready],
       [audio, 'canplaythrough', ready],
+      [audio, 'playing', ready],
       [audio, 'loadstart', notReady],
       [audio, 'emptied', notReady],
+      [audio, 'waiting', onWaiting],
+      [audio, 'stalled', onStalled],
       [audio, 'error', onError],
       [audio, 'pause', swapPending],
     ]
@@ -142,19 +237,31 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
     return () => {
       for (const [target, type, fn] of handlers) target.removeEventListener(type, fn)
     }
-  }, [videoRef, originalUrl, originalFailed])
+  }, [videoRef, originalUrl, originalFailed, setAudioReady])
 
+  // The viewer's native mute: a volumechange whose muted value differs from
+  // the player's last write. While the original is heard the video shows as
+  // muted, so pressing its mute button toggles the original instead (raising
+  // the volume from muted unmutes it).
   useEffect(() => {
     const video = videoRef.current
-    const audio = audioRef.current
     if (!video) return
-    if (!audio) {
-      // No original (yet, or any more): the video's own backing track is heard.
-      video.muted = false
-      return
+    let lastVolume = video.volume
+    const onVolume = () => {
+      const volumeChanged = video.volume !== lastVolume
+      lastVolume = video.volume
+      if (writtenVideoMutedRef.current === null || video.muted === writtenVideoMutedRef.current) return
+      if (heardNow()) viewerMutedRef.current = volumeChanged && !video.muted ? false : !viewerMutedRef.current
+      else viewerMutedRef.current = video.muted
+      applyRef.current()
     }
-    applyTrack(video, audio, track, audioReady)
-  }, [videoRef, track, audioReady, originalUrl, originalFailed])
+    video.addEventListener('volumechange', onVolume)
+    return () => video.removeEventListener('volumechange', onVolume)
+  }, [videoRef])
+
+  useEffect(() => {
+    applyRef.current()
+  }, [track, audioReady, blocked, originalUrl, originalFailed])
 
   // While the original exists it follows the video; detaching (also on
   // unmount) pauses it.
@@ -162,8 +269,25 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
     const video = videoRef.current
     const audio = audioRef.current
     if (!video || !audio) return
-    return attachTrackSync(video, audio)
+    return attachTrackSync(video, audio, { onPlayRejected: (err) => onPlayRejectedRef.current(err) })
   }, [videoRef, originalUrl, originalFailed])
 
-  return { audioRef, originalUrl, originalFailed, audioReady }
+  const gesture = (next: TrackChoice, videoPlaying: boolean) => {
+    trackRef.current = next
+    if (blockedRef.current) setBlocked(false)
+    applyRef.current()
+    const video = videoRef.current
+    const audio = audioRef.current
+    if (!video || !audio || !videoPlaying) return
+    if (audio.paused) {
+      if (Math.abs(audio.currentTime - video.currentTime) > SEEK_THRESHOLD_S) audio.currentTime = video.currentTime
+      audio.playbackRate = video.playbackRate
+    }
+    // Also when it already plays (muted): a play() inside the gesture lets
+    // WebKit keep it playing once it is unmuted.
+    playAudioRef.current(audio)
+  }
+
+  const heard = !!originalUrl && !originalFailed && track === 'original' && audioReady && !blocked
+  return { audioRef, originalUrl, originalFailed, audioReady, blocked, heard, gesture }
 }

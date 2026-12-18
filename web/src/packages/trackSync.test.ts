@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { applyTrack, attachTrackSync, driftStep } from './trackSync'
+import { attachTrackSync, driftStep, trackMutes } from './trackSync'
 
 class FakeMedia extends EventTarget {
   currentTime = 0
@@ -8,6 +8,7 @@ class FakeMedia extends EventTarget {
   muted = false
   volume = 1
   readyState = 4
+  seeking = false
   play = vi.fn(() => {
     this.paused = false
     return Promise.resolve()
@@ -34,16 +35,12 @@ describe('driftStep', () => {
   })
 })
 
-describe('applyTrack', () => {
-  it('mutes the video only when the original is selected and ready', () => {
-    const v = new FakeMedia()
-    const a = new FakeMedia()
-    applyTrack(asMedia(v), asMedia(a), 'original', true)
-    expect([v.muted, a.muted]).toEqual([true, false])
-    applyTrack(asMedia(v), asMedia(a), 'original', false)
-    expect([v.muted, a.muted]).toEqual([false, true])
-    applyTrack(asMedia(v), asMedia(a), 'accompaniment', true)
-    expect([v.muted, a.muted]).toEqual([false, true])
+describe('trackMutes', () => {
+  it('mutes the video only while the original is heard, and both for a muted viewer', () => {
+    expect(trackMutes(true, false)).toEqual({ video: true, audio: false })
+    expect(trackMutes(false, false)).toEqual({ video: false, audio: true })
+    expect(trackMutes(true, true)).toEqual({ video: true, audio: true })
+    expect(trackMutes(false, true)).toEqual({ video: true, audio: true })
   })
 })
 
@@ -81,5 +78,49 @@ describe('attachTrackSync', () => {
     v.volume = 0.4
     v.fire('volumechange')
     expect(a.volume).toBe(0.4)
+  })
+
+  it('copies the volume when attached', () => {
+    const v = new FakeMedia()
+    const a = new FakeMedia()
+    v.volume = 0.25
+    attachTrackSync(asMedia(v), asMedia(a))
+    expect(a.volume).toBe(0.25)
+  })
+
+  it('does not re-seek an original that is still seeking or cannot play yet', () => {
+    const v = new FakeMedia()
+    const a = new FakeMedia()
+    attachTrackSync(asMedia(v), asMedia(a))
+    v.paused = false
+    v.currentTime = 10
+    a.currentTime = 8
+    a.readyState = 2
+    v.fire('timeupdate')
+    expect(a.currentTime).toBe(8)
+    a.readyState = 4
+    a.seeking = true
+    v.fire('timeupdate')
+    expect(a.currentTime).toBe(8)
+    a.seeking = false
+    v.fire('timeupdate')
+    expect(a.currentTime).toBe(10)
+  })
+
+  it('reports a refused play of the original, but not an interrupted one', async () => {
+    const v = new FakeMedia()
+    const a = new FakeMedia()
+    const refused = new DOMException('gesture required', 'NotAllowedError')
+    a.play.mockImplementationOnce(() => Promise.reject(refused))
+    a.play.mockImplementationOnce(() => Promise.reject(new DOMException('interrupted', 'AbortError')))
+    const onPlayRejected = vi.fn()
+    attachTrackSync(asMedia(v), asMedia(a), { onPlayRejected })
+    v.paused = false
+    v.fire('playing')
+    v.fire('timeupdate')
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(onPlayRejected).toHaveBeenCalledTimes(1)
+    expect(onPlayRejected).toHaveBeenCalledWith(refused)
   })
 })
