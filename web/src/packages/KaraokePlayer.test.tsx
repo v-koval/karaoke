@@ -933,6 +933,29 @@ describe('original track and wave', () => {
     expect(resolveOriginal).toHaveBeenCalledTimes(2)
   })
 
+  it('retries the original again after it loaded successfully', async () => {
+    const resolveOriginal = vi.fn(() => Promise.resolve(signedUrl(ORIGINAL_SRC)))
+    await renderCore({ resolveOriginal })
+    fireAudio('error')
+    await settle()
+    expect(resolveOriginal).toHaveBeenCalledTimes(2)
+    fireAudio('canplay')
+    fireAudio('error')
+    await settle()
+    expect(resolveOriginal).toHaveBeenCalledTimes(3)
+    expect(screen.queryByText(FALLBACK)).toBeNull()
+    expect(screen.getByRole('radiogroup', { name: 'Звук' })).toBeInTheDocument()
+    expect(audio()).not.toBeNull()
+
+    fireAudio('error')
+    await settle()
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(screen.queryByRole('radiogroup', { name: 'Звук' })).toBeNull()
+    expect(audio()).toBeNull()
+    expect(video().muted).toBe(false)
+    expect(resolveOriginal).toHaveBeenCalledTimes(3)
+  })
+
   it('falls back when the original URL cannot be resolved', async () => {
     await renderCore({ resolveOriginal: () => Promise.reject(new Error('original_unavailable')) })
     expect(screen.getByText(FALLBACK)).toBeInTheDocument()

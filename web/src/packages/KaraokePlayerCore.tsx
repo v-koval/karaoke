@@ -362,7 +362,8 @@ export function KaraokePlayerCore({
   const [originalLoad, setOriginalLoad] = useState(0)
   const [originalFailed, setOriginalFailed] = useState(false)
   const [audioReady, setAudioReady] = useState(false)
-  // A media error re-resolves the original once per source, then it is given up.
+  // A media error re-resolves the original once; a second error before it
+  // could play again gives it up. A successful load re-arms the retry.
   const originalRetriedRef = useRef(false)
   // A URL refreshed while the original plays; swapped in once both are paused.
   const pendingOriginalRef = useRef<string | null>(null)
@@ -455,7 +456,10 @@ export function KaraokePlayerCore({
     const audio = audioRef.current
     const video = videoRef.current
     if (!audio) return
-    const ready = () => setAudioReady(true)
+    const ready = () => {
+      originalRetriedRef.current = false
+      setAudioReady(true)
+    }
     const notReady = () => setAudioReady(false)
     const onError = () => {
       setAudioReady(false)
