@@ -431,10 +431,8 @@ func (e *env) renderPackage(t *testing.T, jobID string, mutate func(r *rendered)
 	if mutate != nil {
 		mutate(&r)
 	}
+	e.stageFiles(t, jobs.StagingPrefix(prodID, jobID), r.files)
 	prefix := jobs.StagingPrefix(prodID, jobID)
-	for _, p := range paths {
-		e.putObject(t, prefix+p, packageMIMEs[p], r.files[p])
-	}
 	mb, _ := json.Marshal(r.manifest)
 	e.putObject(t, prefix+"manifest.json", "application/json", mb)
 	r.output, _ = json.Marshal(map[string]any{"package_id": jobID, "revision_id": in["revision_id"], "render_config_hash": in["render_config_hash"],
@@ -480,16 +478,43 @@ func (e *env) renderSeparatedPackage(t *testing.T, jobID string, mutate func(r *
 	if mutate != nil {
 		mutate(&r)
 	}
+	e.stageFiles(t, jobs.StagingPrefix(prodID, jobID), r.files)
 	prefix := jobs.StagingPrefix(prodID, jobID)
-	for _, p := range paths {
-		e.putObject(t, prefix+p, packageMIMEs[p], r.files[p])
-	}
 	mb, _ := json.Marshal(r.manifest)
 	e.putObject(t, prefix+"manifest.json", "application/json", mb)
 	r.output, _ = json.Marshal(map[string]any{"package_id": jobID, "revision_id": in["revision_id"], "render_config_hash": in["render_config_hash"],
 		"duration_ms": production["duration_ms"], "manifest": map[string]any{"kind": "package_manifest", "storage_key": prefix + "manifest.json",
 			"mime": "application/json", "size_bytes": len(mb), "sha256": sha(mb)}, "renderer_versions": r.manifest["renderer_versions"]})
 	return r
+}
+
+// stageFiles uploads every file in files (sorted) under prefix with its
+// package MIME type, so mutators can stage optional or unknown extra files.
+func (e *env) stageFiles(t *testing.T, prefix string, files map[string][]byte) {
+	t.Helper()
+	uploads := make([]string, 0, len(files))
+	for p := range files {
+		uploads = append(uploads, p)
+	}
+	sort.Strings(uploads)
+	for _, p := range uploads {
+		mime, ok := packageMIME(p)
+		if !ok {
+			mime = "application/octet-stream"
+		}
+		e.putObject(t, prefix+p, mime, files[p])
+	}
+}
+
+// withOptionalFiles stages audio/original.m4a and visualizer/waves.json and
+// lists them in the manifest.
+func withOptionalFiles(r *rendered) {
+	files := r.manifest["files"].([]any)
+	for _, f := range OptionalPackageFiles {
+		r.files[f.Path] = []byte("optional " + f.Path)
+		files = append(files, map[string]any{"path": f.Path, "mime": f.MIME, "size_bytes": len(r.files[f.Path]), "sha256": sha(r.files[f.Path])})
+	}
+	r.manifest["files"] = files
 }
 
 func (e *env) requestRender(t *testing.T, u auth.User, revision string, body map[string]any) (*httptest.ResponseRecorder, RenderResult) {

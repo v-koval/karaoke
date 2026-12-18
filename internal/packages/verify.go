@@ -16,8 +16,9 @@ import (
 	"karaoke/internal/storage"
 )
 
-// PackageFiles are the nine non-manifest package files, in manifest order,
-// with their MIME types. The manifest lists exactly these.
+// PackageFiles are the nine required non-manifest package files, in manifest
+// order, with their MIME types. The manifest lists all of these plus any of
+// OptionalPackageFiles.
 var PackageFiles = []struct{ Path, MIME string }{
 	{"cover.jpg", "image/jpeg"},
 	{"audio/accompaniment.flac", "audio/flac"},
@@ -30,6 +31,19 @@ var PackageFiles = []struct{ Path, MIME string }{
 	{"visualizer.json", "application/json"},
 }
 
+// Paths of the optional package files.
+const (
+	OriginalAudioPath = "audio/original.m4a"
+	WavesPath         = "visualizer/waves.json"
+)
+
+// OptionalPackageFiles may additionally be listed (packages rendered since
+// 2026-12-19): the original track and the browser-drawn wave data.
+var OptionalPackageFiles = []struct{ Path, MIME string }{
+	{OriginalAudioPath, "audio/mp4"},
+	{WavesPath, "application/json"},
+}
+
 // ManifestName is the package manifest's path; it is not listed in itself.
 const ManifestName = "manifest.json"
 
@@ -39,9 +53,11 @@ const MaxManifestBytes = 1 << 20
 var hex64 = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
 func packageMIME(path string) (string, bool) {
-	for _, f := range PackageFiles {
-		if f.Path == path {
-			return f.MIME, true
+	for _, list := range [][]struct{ Path, MIME string }{PackageFiles, OptionalPackageFiles} {
+		for _, f := range list {
+			if f.Path == path {
+				return f.MIME, true
+			}
 		}
 	}
 	return "", false
@@ -159,8 +175,9 @@ type manifestDoc struct {
 // input, in this order: output identity (package = job, revision, config hash,
 // manifest key = the job's staging prefix + manifest.json); the staged
 // manifest (size and SHA-256 as reported, the manifest contract, identity,
-// metadata and SoundFont equal to the job input, exactly the nine package
-// files with their MIME types and safe relative paths); then every staged
+// metadata and SoundFont equal to the job input, the nine package files plus
+// any known optional files, each once, with their MIME types and safe
+// relative paths); then every staged
 // file (HEAD size and content type, streamed SHA-256 conditional on the HEAD
 // ETag). Only then is a publication returned. Its Finalize copies each staged
 // object with CopySourceIfMatch on the verified ETag to
@@ -278,19 +295,24 @@ func (v *Verifier) Verify(ctx context.Context, job jobs.PackageJob, output json.
 			return nil, badOutput("the manifest renderer provenance does not match the separated mix")
 		}
 	}
-	if len(doc.Files) != len(PackageFiles) {
-		return nil, badOutput("the manifest must list exactly the nine package files")
+	if len(doc.Files) < len(PackageFiles) || len(doc.Files) > len(PackageFiles)+len(OptionalPackageFiles) {
+		return nil, badOutput("the manifest must list the nine package files and only known optional files")
 	}
 	seen := map[string]bool{}
 	files := make([]jobs.PackageFile, 0, len(doc.Files))
 	for _, f := range doc.Files {
 		mime, ok := packageMIME(f.Path)
 		if !ok || seen[f.Path] || !safePath(f.Path) || f.MIME != mime {
-			return nil, badOutput("the manifest must list exactly the nine package files with their MIME types")
+			return nil, badOutput("the manifest must list the nine package files and only known optional files, with their MIME types")
 		}
 		seen[f.Path] = true
 		files = append(files, jobs.PackageFile{Path: f.Path, MIME: f.MIME, StorageKey: final + f.Path, SourceKey: prefix + f.Path,
 			SizeBytes: f.SizeBytes, SHA256: f.SHA256})
+	}
+	for _, f := range PackageFiles {
+		if !seen[f.Path] {
+			return nil, badOutput("the manifest must list the nine package files and only known optional files")
+		}
 	}
 	for i := range files {
 		etag, err := v.verifyObject(ctx, files[i].SourceKey, files[i])
