@@ -14,6 +14,13 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 // Versioned name: the fixture's encoding (keyframe every second) is part of it.
 const VIDEO = path.resolve(here, '..', '.output', 'final-5s-k1.mp4')
+// The audio-only original track of packages that publish one (media.ts).
+const ORIGINAL = path.resolve(here, '..', '.output', 'original-5s.wav')
+// Storage objects served with byte ranges: path -> [file, content type].
+const MEDIA = new Map([
+  ['/storage/final.mp4', [VIDEO, 'video/mp4']],
+  ['/storage/original.wav', [ORIGINAL, 'audio/wav']],
+])
 const PORT = Number(process.env.E2E_STORAGE_PORT ?? 4180)
 const VIDEO_ROUTE = /^\/v1\/packages\/[0-9a-f-]{36}\/files\/video\/final\.mp4$/
 
@@ -39,6 +46,12 @@ const server = http.createServer((req, res) => {
     res.end('<Error><Code>AccessDenied</Code><Message>Request has been revoked</Message></Error>')
     return
   }
+  // An "original track" that is not media at all: the player must fall back.
+  if (req.method === 'GET' && url.pathname === '/storage/broken.wav') {
+    res.writeHead(200, { 'Content-Type': 'audio/wav', 'Cache-Control': 'no-store' })
+    res.end('this is not a wave file')
+    return
+  }
   if (req.method === 'GET' && url.pathname === '/healthz') {
     res.writeHead(200, { 'Content-Type': 'text/plain' })
     res.end('ok')
@@ -51,14 +64,15 @@ const server = http.createServer((req, res) => {
   }
   // Like a presigned URL: refused once its expiry (ms since epoch) has passed.
   const exp = Number(url.searchParams.get('exp') ?? Infinity)
-  if (url.pathname === '/storage/final.mp4' && Date.now() > exp) {
+  const media = MEDIA.get(url.pathname)
+  if (media && Date.now() > exp) {
     res.writeHead(403, { 'Content-Type': 'application/xml' })
     res.end('<Error><Code>AccessDenied</Code><Message>Request has expired</Message></Error>')
     return
   }
-  if ((req.method === 'GET' || req.method === 'HEAD') && url.pathname === '/storage/final.mp4' && existsSync(VIDEO)) {
-    const data = readFileSync(VIDEO)
-    const headers = { 'Content-Type': 'video/mp4', 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' }
+  if ((req.method === 'GET' || req.method === 'HEAD') && media && existsSync(media[0])) {
+    const data = readFileSync(media[0])
+    const headers = { 'Content-Type': media[1], 'Accept-Ranges': 'bytes', 'Cache-Control': 'no-store' }
     const m = /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '')
     if (!m) {
       res.writeHead(200, { ...headers, 'Content-Length': data.length })

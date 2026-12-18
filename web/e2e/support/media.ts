@@ -38,3 +38,26 @@ export function ensureVideoFixture(): string {
   }
   return VIDEO_FIXTURE
 }
+
+// Audio-only original track of the same length, a different tone. PCM WAV:
+// the Linux Playwright Firefox build cannot decode AAC in an audio element.
+export const ORIGINAL_FIXTURE = path.join(OUTPUT_DIR, 'original-5s.wav')
+
+/** Generates the five-second original-track fixture with FFmpeg (a 660 Hz sine, 16-bit PCM, mono). */
+export function ensureOriginalFixture(): string {
+  if (existsSync(ORIGINAL_FIXTURE) && statSync(ORIGINAL_FIXTURE).size > 0) return ORIGINAL_FIXTURE
+  mkdirSync(OUTPUT_DIR, { recursive: true })
+  const ffmpeg = process.env.FFMPEG || 'ffmpeg'
+  const args = [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', `sine=frequency=660:sample_rate=44100:duration=${FIXTURE_SECONDS}`,
+    '-c:a', 'pcm_s16le', '-ac', '1',
+    ORIGINAL_FIXTURE,
+  ]
+  try {
+    execFileSync(ffmpeg, args, { stdio: ['ignore', 'inherit', 'inherit'] })
+  } catch (err) {
+    throw new Error(`E2E needs FFmpeg to generate ${ORIGINAL_FIXTURE} (set FFMPEG to its path): ${String(err)}`)
+  }
+  return ORIGINAL_FIXTURE
+}

@@ -80,6 +80,8 @@ interface Production {
   language: Language
   mode: AccompanimentMode
   packages: Array<{ id: string; published_at: string; firstWord: string }>
+  /** Storage object of the original track the latest package publishes (storage-server.mjs). */
+  original?: 'original.wav' | 'broken.wav'
 }
 
 interface Session {
@@ -344,6 +346,11 @@ export class FakeParticipantApi {
     const pkg = { id: randomUUID(), published_at: new Date(this.now()).toISOString(), firstWord: 'Снова' }
     production.packages.push(pkg)
     return pkg.id
+  }
+
+  /** The production's packages publish the original track; `broken.wav` is not playable media. */
+  publishOriginal(productionId: string, file: 'original.wav' | 'broken.wav' = 'original.wav') {
+    this.productions.find((p) => p.id === productionId)!.original = file
   }
 
   /** As an administrator's reset: temporary password, forced change, every session revoked. */
@@ -771,6 +778,9 @@ export class FakeParticipantApi {
         language: production.language, duration_ms: DURATION_MS, accompaniment_mode: production.mode,
         video: { url: sign(`${STORAGE_ORIGIN}/storage/final.mp4`), expires_at: new Date(expires).toISOString() },
         words: { url: sign(`${STORAGE_ORIGIN}/words/${pkg.id}.json`), expires_at: new Date(expires).toISOString() },
+        ...(production.original
+          ? { original: { url: sign(`${STORAGE_ORIGIN}/storage/${production.original}`), expires_at: new Date(expires).toISOString() } }
+          : {}),
       }
       this.playerDescriptors.push({ production_id: production.id, package_id: pkg.id, words_url: descriptor.words.url })
       await call.json(200, descriptor)
