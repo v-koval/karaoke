@@ -2,6 +2,17 @@
 
 Decoded to the same exact-length 44.1 kHz stereo s16 WAV as the
 accompaniment, so both tracks share one timeline in the player.
+
+Timeline: the production timeline is the ingest WAV (``ffmpeg.ingest``), which
+transcription, separation and the score all read. Ingest decodes the first
+audio stream from its first sample and ignores its ``start_time`` relative to
+the picture (no seek, no ``-copyts``, no ``aresample=async`` padding), so an
+audio stream that starts after the picture loses that lead-in. The original is
+decoded with the same input/stream options (``ffmpeg.audio_input_args``) and
+only sample-counting filters (resample, pad/trim to the production length), so
+its sample 0 is ingest's sample 0: it lines up with the captions and the
+backing track. Verified with real FFmpeg: an MP4 whose audio starts 1.5 s
+after the picture decodes bit-identically through both commands.
 """
 
 from __future__ import annotations
@@ -21,7 +32,7 @@ def has_audio(probe: Mapping[str, Any]) -> bool:
 
 def decode_command(source: Path, out: Path, *, duration_ms: int) -> list[str]:
     frames = frames_for(duration_ms)
-    return ["ffmpeg", "-nostdin", "-y", "-i", str(source), "-map", "0:a:0", "-vn", "-af",
+    return ["ffmpeg", "-nostdin", "-y", *ffmpeg.audio_input_args(source), "-vn", "-af",
             f"aresample={SAMPLE_RATE},aformat=sample_fmts=s16:channel_layouts=stereo,"
             f"apad=whole_len={frames},atrim=end_sample={frames}",
             "-ar", str(SAMPLE_RATE), "-ac", "2", "-c:a", "pcm_s16le", str(out)]

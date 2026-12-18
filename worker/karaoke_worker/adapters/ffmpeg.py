@@ -125,6 +125,19 @@ def summarize(body: dict) -> tuple[int, str, dict]:
     return ms, ("video" if video is not None else "audio"), technical
 
 
+def audio_input_args(source: Path) -> list[str]:
+    """Input and stream selection of every decode of a source's audio onto the production timeline.
+
+    The source's first audio stream, decoded from its first sample: no seek,
+    no ``-copyts`` and no timestamp-based padding, so the stream's
+    ``start_time`` (e.g. audio that begins after the picture) is not honoured
+    and sample 0 of the output is the stream's first decoded sample. Ingest
+    defines the production timeline this way; the original track
+    (``original.decode_command``) must decode identically to line up with it.
+    """
+    return ["-i", str(source), "-map", "0:a:0"]
+
+
 def ingest(source: Path, workdir: Path, *, max_duration_ms: int, max_source_bytes: int, timeout: float,
            cancel_event: threading.Event | None) -> IngestResult:
     """Validate ``source`` and normalize its first audio stream to ``workdir/working.wav``."""
@@ -145,7 +158,7 @@ def ingest(source: Path, workdir: Path, *, max_duration_ms: int, max_source_byte
     # Output-side cap: decoding stops at limit + 1 s even when the header lies,
     # so an over-limit source yields a decoded duration above the limit.
     cap = f"{(max_duration_ms + DECODE_MARGIN_MS) / 1000:.3f}"
-    run_bounded(["ffmpeg", "-nostdin", "-y", "-i", str(source), "-map", "0:a:0", "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS),
+    run_bounded(["ffmpeg", "-nostdin", "-y", *audio_input_args(source), "-ar", str(SAMPLE_RATE), "-ac", str(CHANNELS),
                  "-sample_fmt", "s16", "-t", cap, str(working)], timeout, cancel_event, failure_code="decode_failed", max_capture=MAX_CAPTURE)
     if not working.is_file() or working.stat().st_size == 0:
         raise StageError("invalid_output", "FFmpeg produced no working audio", False)
