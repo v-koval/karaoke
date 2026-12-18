@@ -956,6 +956,36 @@ describe('original track and wave', () => {
     expect(resolveOriginal).toHaveBeenCalledTimes(3)
   })
 
+  it('falls back at once on a decode error of the original (a new URL cannot help)', async () => {
+    window.localStorage.setItem('karaoke.player.track', 'original')
+    const resolveOriginal = vi.fn(() => Promise.resolve(signedUrl(ORIGINAL_SRC)))
+    await renderCore({ resolveOriginal })
+    fireAudio('canplay')
+    act(() => {
+      const el = audio()!
+      Object.defineProperty(el, 'error', { configurable: true, value: { code: 3, message: 'Failed to decode media' } })
+      el.dispatchEvent(new Event('error'))
+    })
+    await settle()
+    expect(resolveOriginal).toHaveBeenCalledTimes(1)
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(audio()).toBeNull()
+    expect(video().muted).toBe(false)
+  })
+
+  it('stops retrying an original that errors again after every successful load', async () => {
+    const resolveOriginal = vi.fn(() => Promise.resolve(signedUrl(ORIGINAL_SRC)))
+    await renderCore({ resolveOriginal })
+    for (let i = 0; i < 6 && audio(); i++) {
+      fireAudio('canplay')
+      fireAudio('error')
+      await settle()
+    }
+    expect(resolveOriginal).toHaveBeenCalledTimes(4)
+    expect(screen.getByText(FALLBACK)).toBeInTheDocument()
+    expect(audio()).toBeNull()
+  })
+
   it('falls back when the original URL cannot be resolved', async () => {
     await renderCore({ resolveOriginal: () => Promise.reject(new Error('original_unavailable')) })
     expect(screen.getByText(FALLBACK)).toBeInTheDocument()
@@ -1198,6 +1228,25 @@ describe('original track and wave', () => {
       })
       fireAudio('canplay')
       expect(audio()!.currentTime).toBe(4)
+    })
+
+    it('a stalled original that resumes without a new canplay is heard again once its time advances', async () => {
+      window.localStorage.setItem('karaoke.player.track', 'original')
+      await renderCore({ resolveOriginal })
+      fireAudio('canplay')
+      fireEvent.click(screen.getByRole('button', { name: 'Воспроизвести' }))
+      act(() => {
+        audio()!.currentTime = 1
+      })
+      fireAudio('stalled')
+      expect([video().muted, audio()!.muted]).toEqual([false, true])
+      fireAudio('timeupdate')
+      expect([video().muted, audio()!.muted]).toEqual([false, true])
+      act(() => {
+        audio()!.currentTime = 1.3
+      })
+      fireAudio('timeupdate')
+      expect([video().muted, audio()!.muted]).toEqual([true, false])
     })
 
     it('draws the wave of the track actually heard', async () => {

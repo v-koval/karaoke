@@ -7,6 +7,10 @@ import { attachTrackSync, isInterrupted, SEEK_THRESHOLD_S, trackMutes } from './
 
 /** HTMLMediaElement.HAVE_FUTURE_DATA. */
 const HAVE_FUTURE_DATA = 3
+/** MediaError.MEDIA_ERR_DECODE: the file (or the audio output) is unusable; a new URL cannot help. */
+const MEDIA_ERR_DECODE = 3
+/** Automatic re-resolves of the original per source, even when each one loaded before failing again. */
+const MAX_ORIGINAL_RETRIES = 3
 
 export type OriginalTrackOptions = {
   sourceId: string
@@ -83,8 +87,11 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
   const viewerMutedRef = useRef(false)
   const writtenVideoMutedRef = useRef<boolean | null>(null)
   // A media error re-resolves the original once; a second error before it
-  // could play again gives it up. A successful load re-arms the retry.
+  // could play again gives it up. A successful load re-arms the retry, at
+  // most MAX_ORIGINAL_RETRIES times per source (no endless error/reload
+  // cycle); a decode error gives it up at once.
   const originalRetriedRef = useRef(false)
+  const originalRetriesRef = useRef(0)
   // A URL refreshed while the original plays; swapped in once both are paused.
   const pendingOriginalRef = useRef<string | null>(null)
   // Set by the scheduled refresh: its failure keeps the current, still-valid URL.
@@ -127,6 +134,7 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
 
   useEffect(() => {
     originalRetriedRef.current = false
+    originalRetriesRef.current = 0
     pendingOriginalRef.current = null
     originalProactiveRef.current = false
     resyncRef.current = false
@@ -191,9 +199,16 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
       setAudioReady(true)
     }
     const notReady = () => setAudioReady(false)
+    let stalledAt = 0
     const stalled = () => {
       resyncRef.current = true
+      stalledAt = audio.currentTime
       setAudioReady(false)
+    }
+    // Some engines (WebKit/GStreamer) resume a stalled audio without a new
+    // canplay and keep reporting HAVE_CURRENT_DATA: advancing time proves it plays.
+    const onTimeUpdate = () => {
+      if (resyncRef.current && !audio.paused && audio.currentTime > stalledAt + 0.1) ready()
     }
     // Waiting caused by a resync seek of its own is short; it stays heard.
     const onWaiting = () => {
@@ -207,8 +222,10 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
       pendingOriginalRef.current = null
       // An error-driven retry is never a scheduled refresh (whose failure is ignored).
       originalProactiveRef.current = false
-      if (!originalRetriedRef.current) {
+      const retryable = audio.error?.code !== MEDIA_ERR_DECODE && originalRetriesRef.current < MAX_ORIGINAL_RETRIES
+      if (retryable && !originalRetriedRef.current) {
         originalRetriedRef.current = true
+        originalRetriesRef.current += 1
         setOriginalUrl(null)
         setOriginalLoad((n) => n + 1)
         return
@@ -229,6 +246,7 @@ export function useOriginalTrack({ sourceId, resolveOriginal, videoRef, track, o
       [audio, 'emptied', notReady],
       [audio, 'waiting', onWaiting],
       [audio, 'stalled', onStalled],
+      [audio, 'timeupdate', onTimeUpdate],
       [audio, 'error', onError],
       [audio, 'pause', swapPending],
     ]
