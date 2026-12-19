@@ -215,7 +215,7 @@ func TestLoadRenderDefaultsAndOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.MaxSoundFontBytes != 2147483648 || cfg.RendererVersion != "karaoke-render-3" {
+	if cfg.MaxSoundFontBytes != 2147483648 || cfg.RendererVersion != "karaoke-render-4" {
 		t.Fatalf("render defaults %+v", cfg)
 	}
 	t.Setenv("MAX_SOUNDFONT_BYTES", "1000")

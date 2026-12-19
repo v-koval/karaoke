@@ -2346,9 +2346,10 @@ func TestPackageFileURLAsJSONForMediaElements(t *testing.T) {
 	}
 }
 
-func TestDefaultRendererVersionIsRender3(t *testing.T) {
-	// karaoke-render-3: overlay covers and frame backgrounds from background search.
-	if DefaultRendererVersion != "karaoke-render-3" {
-		t.Fatalf("DefaultRendererVersion = %q, want karaoke-render-3", DefaultRendererVersion)
+func TestDefaultRendererVersionIsRender4(t *testing.T) {
+	// karaoke-render-4: packages carry audio/original.m4a and visualizer/waves.json;
+	// the wave is no longer burned into the video.
+	if DefaultRendererVersion != "karaoke-render-4" {
+		t.Fatalf("DefaultRendererVersion = %q, want karaoke-render-4", DefaultRendererVersion)
 	}
 }

@@ -69,7 +69,7 @@ type Config struct {
 	// MaxSoundFontBytes caps SoundFont uploads (MAX_SOUNDFONT_BYTES, default 2 GiB).
 	MaxSoundFontBytes int64
 	// RendererVersion is part of every render configuration hash
-	// (RENDERER_VERSION, default karaoke-render-3); change it to re-render.
+	// (RENDERER_VERSION, default karaoke-render-4); change it to re-render.
 	RendererVersion string
 	// WebDist is the built SPA directory the API serves (WEB_DIST, default
 	// ./web/dist; "off" disables it). WebDistRequired is true when WEB_DIST
@@ -318,7 +318,7 @@ func Load() (Config, error) {
 	if c.MaxSoundFontBytes, err = positiveInt("MAX_SOUNDFONT_BYTES", 2147483648); err != nil {
 		return Config{}, err
 	}
-	c.RendererVersion = withDefault("RENDERER_VERSION", "karaoke-render-3")
+	c.RendererVersion = withDefault("RENDERER_VERSION", "karaoke-render-4")
 	if !rendererVersionRe.MatchString(c.RendererVersion) {
 		return Config{}, fmt.Errorf("RENDERER_VERSION must be 1-64 letters, digits, dots, underscores or hyphens")
 	}

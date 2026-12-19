@@ -160,9 +160,10 @@ title and artist in DejaVu Sans. Nothing is sent to external services.
   from system folders).
 - DejaVu Sans covers Latin and Cyrillic. Characters it lacks (CJK, emoji) are
   drawn as empty boxes on the generated cover; upload a cover for such titles.
-- The API's `RENDERER_VERSION` default is `karaoke-render-3` (generated and
-  overlay covers, frame background). Rendering an unchanged revision again
-  builds a new package; published packages keep their covers.
+- The API's `RENDERER_VERSION` default is `karaoke-render-4` (generated and
+  overlay covers, frame background, original track and browser-drawn wave).
+  Rendering an unchanged revision again builds a new package; published
+  packages keep their covers.
 - `cover_style` of the visualizer document (`image`, the default, or `overlay`)
   decides how a chosen cover is drawn. `image` letterboxes the picture onto the
   theme background, as before. `overlay` (only with a `cover_asset`; ignored
